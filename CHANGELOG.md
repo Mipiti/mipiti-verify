@@ -9,6 +9,13 @@ Every merged change is released: a version's section is written by its
 release, from the changelog entry in the description of each pull request it
 ships.
 
+## [0.59.1] - 2026-12-02
+
+### Changed
+
+- Bump python from `5e2bdb1` to `191083c` (#472)
+- Bump actions/create-github-app-token from 3.3.0 to 3.4.0 in the github-actions group (#473)
+
 ## [0.59.0] - 2026-11-21
 
 ### Added
