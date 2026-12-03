@@ -68,6 +68,9 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The tests import this checkout's source, never an installed copy of the
+# package (tests/test_source_under_test.py).
+pythonpath = ["src"]
 
 # Transitive CVE floors (pinned at compile time only — uv's
 # constraint-dependencies don't ship in the published wheel's metadata,
