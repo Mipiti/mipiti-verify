@@ -120,6 +120,16 @@ def test_a_required_signature_by_a_key_not_held_fails(pair):
     assert got.failed
 
 
+def test_require_post_quantum_refuses_a_classically_signed_artifact(monkeypatch):
+    monkeypatch.setitem(PQ.REQUIRE, "on", True)
+    assert PQ.check(MSG, ecdsa_kid="older").failed
+    private, _raw, kid = _key()
+    assert PQ.check(MSG, ecdsa_kid="older", signature_b64=_sig(private, MSG),
+                    kid=kid).failed  # unchecked is refused too
+    monkeypatch.setitem(PQ.REQUIRE, "on", False)
+    assert PQ.check(MSG, ecdsa_kid="older").status == PQ.CLASSICAL
+
+
 def test_an_unknown_algorithm_fails(pair):
     private, _raw, kid, trusted = pair
     got = PQ.check(MSG, ecdsa_kid="ec1", signature_b64=_sig(private, MSG), kid=kid,

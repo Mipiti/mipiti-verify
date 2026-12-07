@@ -35,6 +35,11 @@ from typing import Optional
 #: The algorithm the platform's post-quantum signatures use.
 ML_DSA_87 = "ML-DSA-87"
 
+#: Set by ``--require-post-quantum``: an artifact with no ML-DSA-87 signature
+#: that verifies is refused, whatever the key set says, so a classically
+#: signed artifact (one an ECDSA break alone could forge) is never accepted.
+REQUIRE = {"on": False}
+
 #: What a check found.
 DUAL = "dual"            # both signatures verify
 CLASSICAL = "classical"  # ECDSA alone, and nothing requires more
@@ -156,7 +161,18 @@ class Check:
         return self.status == FAILED
 
 
-def check(message: bytes, *, ecdsa_kid: str = "", signature_b64: str = "",
+def check(message: bytes, **kwargs) -> Check:
+    """:func:`_check`, with ``--require-post-quantum`` turning a classically
+    signed or unchecked artifact into a failure."""
+    result = _check(message, **kwargs)
+    if REQUIRE["on"] and result.status in (CLASSICAL, UNCHECKED):
+        return Check(FAILED, "no verifying ML-DSA-87 signature, and "
+                             "--require-post-quantum refuses a classically signed "
+                             f"artifact ({result.detail})", kid=result.kid)
+    return result
+
+
+def _check(message: bytes, *, ecdsa_kid: str = "", signature_b64: str = "",
           kid: str = "", algorithm: str = "", named: Optional[dict] = None,
           trusted: Optional[TrustedKeys] = None, embedded_key_b64: str = "") -> Check:
     """Check the ML-DSA signature an artifact carries over ``message``.

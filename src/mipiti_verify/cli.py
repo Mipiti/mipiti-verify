@@ -1995,6 +1995,13 @@ def _github_output(report: dict, model_title: str | None = None) -> None:
         click.echo("::endgroup::")
 
 
+def _set_require_post_quantum(value: bool) -> None:
+    """``--require-post-quantum``: every post-quantum check this run makes
+    refuses a classically signed artifact (``post_quantum.REQUIRE``)."""
+    from . import post_quantum
+    post_quantum.REQUIRE["on"] = bool(value)
+
+
 #: Each JWKS fetched in this run, by URL: the ECDSA keys are resolved from it,
 #: and the post-quantum companions are read from the same document, so a
 #: report's two signatures are checked against one key set.
@@ -4579,6 +4586,20 @@ def _verify_contributing_runs(
         "companion of the --platform-pubkey key. Every signature by that key "
         "is then required to carry an ML-DSA-87 signature by this one, with "
         "no JWKS or anchor consulted. Wins over the anchors and the JWKS."
+    ),
+)
+@click.option(
+    "--require-post-quantum",
+    is_flag=True,
+    default=False,
+    expose_value=False,
+    callback=lambda _ctx, _param, value: _set_require_post_quantum(value),
+    help=(
+        "Refuse every platform signature that does not carry a verifying "
+        "ML-DSA-87 signature, including artifacts signed before the platform "
+        "held a post-quantum key: such an artifact is protected by ECDSA "
+        "alone, which a break of ECDSA could forge under a key retired before "
+        "the cutover."
     ),
 )
 @click.option(
@@ -7428,6 +7449,10 @@ def _audit_impl(
               help="The platform's ML-DSA-87 public key (PEM, raw, or base64), held "
                    "by the auditor, beside --platform-pubkey: the bundle's "
                    "post-quantum signature is checked against it.")
+@click.option("--require-post-quantum", is_flag=True, default=False, expose_value=False,
+              callback=lambda _ctx, _param, value: _set_require_post_quantum(value),
+              help="Refuse the bundle unless its manifest carries a verifying "
+                   "ML-DSA-87 signature.")
 @click.option("--recheck", is_flag=True, default=False,
               help="Run Apalache on every certificate and tlapm on every proof.")
 @click.option("--tools", "tools_mode", type=click.Choice(["auto", "local", "image"]),
