@@ -9,7 +9,9 @@ platform over every file's hash.
 
 - the signature over ``manifest.json``, by the key ``signature.json``
   embeds, which must be the key the caller trusts (the platform's JWKS, or a
-  key the auditor holds);
+  key the auditor holds); and its ML-DSA-87 signature where the manifest
+  names a post-quantum key or the trusted key set pairs the ECDSA key with
+  one (``post_quantum.check``);
 - every file the manifest names, by its hash, and no file it does not name;
 - the coverage the manifest states, counted again from ``obligations.json``;
 - each obligation a certificate or proof decides: the certificate and proof
@@ -104,6 +106,9 @@ class Result:
     problems: list = field(default_factory=list)
     #: The key the manifest was signed with, its fingerprint.
     key_fingerprint: str = ""
+    #: The check of its ML-DSA-87 signature (``post_quantum.Check``), once
+    #: the ECDSA signature verified.
+    post_quantum: Optional[object] = None
     coverage: dict = field(default_factory=dict)
     objectives: dict = field(default_factory=dict)
     #: The re-checks, one per certificate and proof checked.
@@ -175,7 +180,7 @@ def embedded_fingerprint(bundle: Bundle) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _check_signature(bundle: Bundle, trusted_key, result: Result) -> None:
+def _check_signature(bundle: Bundle, trusted_key, result: Result, pq_trust=None) -> None:
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -202,6 +207,41 @@ def _check_signature(bundle: Bundle, trusted_key, result: Result) -> None:
         trusted_key.verify(der, bundle.files["manifest.json"], ec.ECDSA(hashes.SHA256()))
     except InvalidSignature:
         result.problems.append("the signature does not verify over manifest.json")
+        return
+    _check_post_quantum(bundle, result, pq_trust)
+
+
+def _check_post_quantum(bundle: Bundle, result: Result, pq_trust) -> None:
+    """The ML-DSA-87 signature over the same ``manifest.json``
+    (``signature.json``'s ``post_quantum``). The manifest names its key, so a
+    bundle whose ML-DSA signature is stripped fails against its own
+    manifest; the key comes from ``pq_trust`` where the auditor holds a key
+    set (a set, or a function of the ECDSA kid giving one), else from the
+    bundle's own copy of the key the manifest names."""
+    from . import post_quantum as PQ
+
+    record = bundle.signature.get("post_quantum")
+    record = record if isinstance(record, dict) else {}
+    manifest = bundle.manifest
+
+    def _text(name: str) -> str:
+        value = record.get(name, "")
+        return value if isinstance(value, str) else ""
+
+    if record and _text("signed") != "manifest.json":
+        result.problems.append("signature.json's post-quantum signature is not of "
+                               "manifest.json")
+        return
+    if callable(pq_trust):
+        pq_trust = pq_trust(result.key_fingerprint)
+    result.post_quantum = PQ.check(
+        bundle.files["manifest.json"], ecdsa_kid=result.key_fingerprint,
+        signature_b64=_text("signature_b64"), kid=_text("key_fingerprint"),
+        algorithm=_text("algorithm"),
+        named=manifest.get("post_quantum") if "post_quantum" in manifest else None,
+        trusted=pq_trust, embedded_key_b64=_text("public_key_b64"))
+    if result.post_quantum.failed:
+        result.problems.append(f"post-quantum signature: {result.post_quantum.detail}")
 
 
 def _check_files(bundle: Bundle, manifest: dict, result: Result) -> None:
@@ -319,10 +359,11 @@ def _check_decisions(obligations: dict, certificates: dict, proofs: dict,
 
 def check(bundle: Bundle, trusted_key, *, recheck: bool = False, tools=None,
           timeout: float = 600.0, jobs: int = 1, sample: int = 0,
-          seed: Optional[int] = None) -> Result:
+          seed: Optional[int] = None, pq_trust=None) -> Result:
     """Everything the bundle states, checked; with ``recheck`` the checkers
     run on every certificate and proof through ``tools``, or on those of
-    ``sample`` obligations drawn with ``seed``."""
+    ``sample`` obligations drawn with ``seed``. ``pq_trust`` is the
+    post-quantum half of the key set trusted (``_check_post_quantum``)."""
     result = Result()
     try:
         manifest = bundle.manifest
@@ -335,7 +376,7 @@ def check(bundle: Bundle, trusted_key, *, recheck: bool = False, tools=None,
                                f"verifier reads format {FORMAT}")
         return result
     try:
-        _check_signature(bundle, trusted_key, result)
+        _check_signature(bundle, trusted_key, result, pq_trust)
     except BundleError as e:
         result.problems.append(str(e))
     _check_files(bundle, manifest, result)

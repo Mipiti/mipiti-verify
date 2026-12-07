@@ -102,10 +102,16 @@ def test_hash_of_changes_when_a_non_whitespace_byte_changes(text, data):
 
 def _properly_nested(blocks) -> bool:
     """Blocks either nest or are disjoint; a crossing pair would mean the
-    scanner's depth accounting went inconsistent."""
+    scanner's depth accounting went inconsistent. Spans are in lines, so a
+    block that opens on the line where the one before it closed
+    (``end ... initial begin``) touches it and follows it; a block that opens
+    strictly inside another and ends past it crosses it."""
     open_stack: list = []
     for b in sorted(blocks, key=lambda b: (b.start_line, -b.end_line)):
-        while open_stack and open_stack[-1].end_line < b.start_line:
+        while open_stack and (
+                open_stack[-1].end_line < b.start_line
+                or (open_stack[-1].end_line == b.start_line
+                    and b.end_line > open_stack[-1].end_line)):
             open_stack.pop()
         if open_stack and b.end_line > open_stack[-1].end_line:
             return False
