@@ -189,6 +189,7 @@ A record that disagrees with itself, or with the status its control was served, 
 | Check | Anchor | Fails when | What it defends against |
 |-------|--------|-----------|------------------------|
 | **Document signature** (PDF/HTML) | JWKS-published platform key (`/.well-known/jwks`) or Rekor anchor / snapshot | PDF body bytes were modified after signing | Tampering with the rendered report |
+| **Post-quantum signature** (reports, manifests, runs, bundle bindings, design bundles) | The ML-DSA-87 key the JWKS or the Rekor anchors pair with the platform's ECDSA key, a key pinned with `--platform-pq-pubkey`, or the key the ECDSA-signed content names | The ECDSA key has a published companion, or the signed content names one, and the ML-DSA-87 signature is missing, by another key, or does not verify | A forgery needing only a break of ECDSA, and a removed ML-DSA signature passing a new artifact off as an older, classically signed one |
 | **Bundle signature** (Sigstore) | Fulcio root via Sigstore TUF | DSSE signature invalid or cert chain broken | Forgery of the customer-CI-side evidence |
 | **Rekor inclusion proof** | Rekor public log Merkle root | Inclusion proof can't be reconstructed | Off-log signing (impersonation outside the public transparency log) |
 | **Bundle bind** | `bundle_bind_hash` ↔ bundle in-toto Subject digest (compared directly, no rehashing) | Subject digest doesn't equal `bundle_bind_hash` | Bundle/envelope swap (a real bundle paired with a different envelope's content) |
@@ -242,7 +243,7 @@ There is no `--allow-unsigned`, no soft-fail, and no fallback that treats a miss
 Every published audit can be re-checked offline using only:
 
 - The Sigstore TUF root (cacheable; pinnable via `--sigstore-trust-config <path>`).
-- The Mipiti instance's JWKS (`/.well-known/jwks`; pinnable via `--platform-pubkey <pem>` for fully offline runs).
+- The Mipiti instance's JWKS (`/.well-known/jwks`; pinnable via `--platform-pubkey <pem>` for fully offline runs, with `--platform-pq-pubkey <key>` for its ML-DSA-87 companion).
 - The customer's workspace key fingerprint (auditor's out-of-band knowledge).
 - The customer's CI workflow identity (auditor's out-of-band knowledge).
 - For the customer-keyed offline DSSE path: the customer's public key, pinned out-of-band by the auditor via `--expected-customer-key`.
