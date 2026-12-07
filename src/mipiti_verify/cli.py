@@ -2036,7 +2036,7 @@ def _print_pq(result, indent: str = "  ") -> bool:
         console.print(f"{label}[green]VALID[/green] (ML-DSA-87, key {result.kid[:16]}… "
                       f"from {where})")
         return False
-    console.print(f"{label}[red]FAILED — {result.detail}[/red]")
+    console.print(f"{label}[red]FAILED: {result.detail}[/red]")
     _remediation_hint(_HINT_DOC_SIGNATURE_INVALID, indent=indent)
     return True
 
@@ -2764,7 +2764,7 @@ def _audit_pdf_report(
             algorithm, pq_kid, pq_sig = pdf_bytes[
                 pq_start + len(_PDF_PQ_START):pq_end].decode("ascii").split(":", 2)
         except (UnicodeDecodeError, ValueError):
-            console.print("  Post-quantum:    [red]FAILED — the ML-DSA-87 block is "
+            console.print("  Post-quantum:    [red]FAILED: the ML-DSA-87 block is "
                           "malformed[/red]")
             raise SystemExit(1)
         pq = PQ.check(pdf_bytes[:pq_start], ecdsa_kid=fingerprint, signature_b64=pq_sig,
@@ -6390,7 +6390,7 @@ def _audit_impl(
                                                 pq_trust=pq_trust)
                 if ci_pq_failure:
                     content_verified = False
-                    console.print(f"  Post-quantum:    [red]FAILED — {ci_pq_failure}[/red]")
+                    console.print(f"  Post-quantum:    [red]FAILED: {ci_pq_failure}[/red]")
                     has_failure = True
                 if claimed_fp and claimed_fp != computed_fp:
                     console.print(
