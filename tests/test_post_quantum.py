@@ -57,7 +57,8 @@ def test_a_stripped_signature_fails_where_the_signed_content_names_a_key(pair):
 def test_an_ecdsa_key_with_no_companion_and_nothing_named_is_classical(pair):
     *_, trusted = pair
     assert PQ.check(MSG, ecdsa_kid="older", trusted=trusted).status == PQ.CLASSICAL
-    assert PQ.check(MSG, ecdsa_kid="older").status == PQ.CLASSICAL
+    unknown = PQ.check(MSG, ecdsa_kid="older")
+    assert unknown.status == PQ.CLASSICAL and "not established" in unknown.detail
 
 
 def test_a_signature_by_another_key_fails(pair):

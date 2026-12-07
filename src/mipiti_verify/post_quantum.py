@@ -213,6 +213,15 @@ def _check(message: bytes, *, ecdsa_kid: str = "", signature_b64: str = "",
                    f"its ECDSA key has a post-quantum companion in {trusted.source}")
             return Check(FAILED, f"no ML-DSA-87 signature, though {why}: a stripped "
                                  "signature is refused", kid=required)
+        if trusted is None:
+            # No key set to say whether this ECDSA key has a companion: an
+            # artifact signed before the cutover and one an ECDSA break forged
+            # under a key that has one look the same here.
+            return Check(CLASSICAL, "signed with ECDSA alone; no trusted key set was "
+                                    "consulted to say whether its key has a post-quantum "
+                                    "companion, so post-quantum protection is not "
+                                    "established (use the JWKS, the anchors, or "
+                                    "--platform-pq-pubkey)")
         return Check(CLASSICAL, "signed with ECDSA alone (before the post-quantum key)")
     if algorithm and algorithm != ML_DSA_87:
         return Check(FAILED, f"post-quantum signature algorithm {algorithm!r} is not "
