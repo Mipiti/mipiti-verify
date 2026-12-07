@@ -9,6 +9,12 @@ Every merged change is released: a version's section is written by its
 release, from the changelog entry in the description of each pull request it
 ships.
 
+## [0.60.0] - 2026-12-07
+
+### Added
+
+- Added: the platform's ML-DSA-87 signatures are verified beside its ECDSA signatures, with `--platform-pq-pubkey` to pin the ML-DSA key offline and `--require-post-quantum` to refuse classically signed artifacts. (#479)
+
 ## [0.59.1] - 2026-12-02
 
 ### Changed
