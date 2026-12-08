@@ -274,4 +274,24 @@ class MipitiClient:
         _raise_for_status_with_body(resp)
         return resp.json()
 
+    def get_cited_spans(self, model_id: str) -> dict[str, Any] | None:
+        """GET /api/models/{id}/behavioural-model/cited-spans: the code spans the
+        model's answers cite. ``None`` where the model has no behavioural
+        model, or the server offers no such read (404)."""
+        resp = self._client.get(f"/api/models/{_seg(model_id)}/behavioural-model/cited-spans")
+        if resp.status_code == 404:
+            return None
+        _raise_for_status_with_body(resp)
+        return resp.json()
+
+    def report_cited_spans(self, model_id: str, spans: list[dict[str, Any]],
+                           commit: str = "") -> dict[str, Any]:
+        """POST /api/models/{id}/behavioural-model/cited-spans/report: what this
+        checkout holds at each cited span."""
+        resp = self._client.post(
+            f"/api/models/{_seg(model_id)}/behavioural-model/cited-spans/report",
+            json={"commit": commit, "spans": spans})
+        _raise_for_status_with_body(resp)
+        return resp.json()
+
 

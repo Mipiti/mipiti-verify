@@ -1004,8 +1004,45 @@ class Runner:
             )
         self.project_root = new_root
 
+    def _report_cited_spans(self, model_id: str, root: Path,
+                            pipeline: dict[str, Any]) -> dict[str, Any]:
+        """Read every code span the model's answers cite on this checkout and
+        report what stands there (``cited_spans``): ``{checked, unchanged,
+        moved, changed, missing, unconfirmed}``, empty where the model has no
+        spans. A failure to read or report them is shown and leaves the run's
+        verdicts as they are."""
+        from .cited_spans import check_all
+
+        try:
+            got = self.client.get_cited_spans(model_id)
+        except Exception as e:  # noqa: BLE001
+            console.print(f"  [yellow]Cited code not checked: {e}[/yellow]")
+            return {}
+        spans = (got or {}).get("spans") or []
+        if not spans:
+            return {}
+        report = check_all(root, spans)
+        counts = {s: sum(1 for r in report if r["status"] == s)
+                  for s in ("unchanged", "moved", "changed", "missing")}
+        try:
+            out = self.client.report_cited_spans(
+                model_id, report, commit=str(pipeline.get("commit_sha") or ""))
+        except Exception as e:  # noqa: BLE001
+            console.print(f"  [yellow]Cited code checked but not reported: {e}[/yellow]")
+            return {"checked": len(report), **counts}
+        unconfirmed = list(out.get("unconfirmed") or [])
+        if counts["changed"] or counts["missing"]:
+            console.print(
+                f"  [yellow]Cited code changed:[/yellow] {counts['changed'] + counts['missing']} "
+                f"of {len(report)} span(s); {len(unconfirmed)} answer(s) to re-confirm or "
+                "correct")
+        return {"checked": len(report), **counts, "unconfirmed": unconfirmed}
+
     def run(self, model_id: str) -> dict[str, Any]:
         """Execute full verification pipeline. Returns summary report."""
+        # Cited spans are repository-relative: read them from the checkout's
+        # root, not a component's directory.
+        repo_root = self.project_root
         self._resolve_component_path(model_id)
         self._repo_bound_assertions = 0
         details: list[dict[str, Any]] = []
@@ -1047,6 +1084,9 @@ class Runner:
         except Exception:
             pass
 
+        cited = {} if self.dry_run or self._developer_key else \
+            self._report_cited_spans(model_id, repo_root, pipeline)
+
         # Compute combined content hash across both tiers for attestation
         all_verified = t1_assertions + t2_assertions
         all_results = t1_results + t2_results
@@ -1073,6 +1113,7 @@ class Runner:
             "developer_key": self._developer_key,
             "details": details,
             "suff_details": suff_all,
+            "cited_spans": cited,
             "repo_bound_assertions": getattr(self, "_repo_bound_assertions", 0),
         }
 
