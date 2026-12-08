@@ -680,7 +680,8 @@ class Runner:
         # token) is refused here rather than submitted with the companion's
         # signature alone, since an ML-DSA-87 signature by itself names no CI
         # identity and the platform would refuse the run anyway. The key is a
-        # PEM file, or ``awskms:<key ARN>`` for one held in AWS KMS.
+        # PEM file, or a key held in a key service (``awskms:``, ``gcpkms:``,
+        # ``vault-transit:``; :mod:`.pq_key_services`).
         pq_path = workspace_pq_signing_key_path or os.environ.get(
             "MIPITI_WORKSPACE_PQ_SIGNING_KEY", ""
         ) or None
