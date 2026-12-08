@@ -66,6 +66,18 @@ def test_the_variable_set_to_0_accepts_it(tmp_path, requires_post_quantum_by_def
     assert result.exit_code == 0, result.output
 
 
+def test_a_program_calling_the_checks_starts_with_the_requirement_on():
+    """The library's own default, read in a fresh interpreter (this suite turns
+    it off for its classically signed fixtures)."""
+    import subprocess
+    import sys
+    out = subprocess.run(
+        [sys.executable, "-c",
+         "from mipiti_verify import post_quantum as P; print(P.REQUIRE['on'])"],
+        capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "True"
+
+
 def test_a_report_carrying_both_signatures_passes_by_default(tmp_path, requires_post_quantum_by_default):
     private = mldsa.MLDSA87PrivateKey.generate()
     raw = private.public_key().public_bytes_raw()

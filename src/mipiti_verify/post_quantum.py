@@ -37,10 +37,10 @@ ML_DSA_87 = "ML-DSA-87"
 
 #: Whether an artifact with no ML-DSA-87 signature that verifies is refused,
 #: whatever the key set says, so a classically signed artifact (one an ECDSA
-#: break alone could forge) is never accepted. The command line sets it on
-#: every run, on unless ``--allow-classical`` (``--require-post-quantum`` is
-#: its default); a program calling these checks directly starts with it off.
-REQUIRE = {"on": False}
+#: break alone could forge) is never accepted. On unless turned off: the
+#: command line sets it on every run (``--allow-classical`` turns it off), and
+#: a program calling these checks directly starts with it on too.
+REQUIRE = {"on": True}
 
 #: What a check found.
 DUAL = "dual"            # both signatures verify
