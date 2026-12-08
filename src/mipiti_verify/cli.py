@@ -1306,10 +1306,11 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
     envvar="MIPITI_WORKSPACE_PQ_SIGNING_KEY",
     help=(
         "The workspace's post-quantum companion: the path of a PEM ML-DSA-87 "
-        "private key, or awskms:<key ARN> for an ML_DSA_87 key held in AWS "
-        "KMS (needs mipiti-verify[aws]; credentials from the AWS default "
-        "chain, such as a role assumed through GitHub OIDC), so CI holds no "
-        "key material. "
+        "private key, or a key held in a key service so CI holds no key "
+        "material: awskms:<key ARN> (AWS KMS, mipiti-verify[aws]), "
+        "gcpkms:<key version name> (Google Cloud KMS, mipiti-verify[gcp]), or "
+        "vault-transit:<mount>/<key> (Vault Enterprise or OpenBao transit, "
+        "VAULT_ADDR with VAULT_TOKEN or VAULT_ROLE). "
         "Every attested submission then also carries an ML-DSA-87 signature "
         "by it: over the same bytes as a workspace-key signature "
         "(--workspace-signing-key) or customer DSSE bundle (--customer-key), "

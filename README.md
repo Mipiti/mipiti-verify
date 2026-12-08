@@ -295,11 +295,22 @@ Sigstore still proves the CI identity of a keyless run, and that proof is classi
 
 An auditor pins the companion with `--expected-workspace-pq-key`: every run in the package must then carry its signature, whatever else signed it. The signature is what ties a run to the pinned workspace; the package's own workspace fields are unsigned and never read for it. Pin it for runs made after the companion was registered.
 
-#### Holding the companion in AWS KMS
+#### Holding the companion in a key service
 
-So that CI holds no post-quantum key material, the companion can be an AWS KMS key with key spec `ML_DSA_87` and usage `SIGN_VERIFY`. Pass `awskms:<key ARN>` in place of the PEM path (needs `pip install 'mipiti-verify[aws]'`; the action image includes it). Each signature is made in KMS (`kms:Sign` with `MessageType=EXTERNAL_MU` over the message's FIPS 204 `mu`, so any message length is signed), and the result is a standard ML-DSA-87 signature over the message. Register the public half on the workspace from `aws kms get-public-key --key-id <ARN>`.
+So that CI holds no post-quantum key material, the companion can be a key held in a service that signs with ML-DSA-87 and never releases the key. Pass a URI in place of the PEM path:
 
-Credentials come from the AWS SDK's default chain. In GitHub Actions, assume a role through the job's OIDC token, a role whose trust policy admits only your repository (and, better, one environment of it), with a policy allowing only `kms:Sign`, `kms:GetPublicKey` and `kms:DescribeKey` on that key:
+| Service | `--workspace-pq-signing-key` | Key | Install |
+|---|---|---|---|
+| AWS KMS | `awskms:<key ARN>` | key spec `ML_DSA_87`, usage `SIGN_VERIFY` | `mipiti-verify[aws]` |
+| Google Cloud KMS | `gcpkms:projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>/cryptoKeyVersions/<n>` | algorithm `PQ_SIGN_ML_DSA_87_EXTERNAL_MU` (any message length) or `PQ_SIGN_ML_DSA_87` (messages up to 64 KiB) | `mipiti-verify[gcp]`, or an access token in `GOOGLE_OAUTH_ACCESS_TOKEN` |
+| HashiCorp Vault Enterprise, transit | `vault-transit:<mount>/<key>` | type `ml-dsa`, `parameter_set` `87` (ML-DSA keys in transit are an Enterprise feature) | nothing extra |
+| OpenBao, transit | `vault-transit:<mount>/<key>` | type `mldsa-87` | nothing extra |
+
+The action image includes every extra. Before signing anything, mipiti-verify checks the key is ML-DSA-87 (another algorithm or parameter set is refused), and it verifies each signature the service returns against the key's public half over the very message before using it. Register the key's public half on the workspace: `aws kms get-public-key --key-id <ARN>`, `gcloud kms keys versions get-public-key <n> ... --public-key-format=nist-pqc`, or the `public_key` of the transit key's latest version.
+
+Azure Key Vault and Managed HSM offer no ML-DSA keys yet, so they cannot hold the companion; use a PEM key held as a CI secret there, or one of the services above.
+
+**AWS KMS.** Each signature is `kms:Sign` with `MessageType=EXTERNAL_MU` over the message's FIPS 204 `mu`, so any message length is signed. Credentials come from the AWS SDK's default chain. In GitHub Actions, assume a role through the job's OIDC token, a role whose trust policy admits only your repository (and, better, one environment of it), with a policy allowing only `kms:Sign`, `kms:GetPublicKey` and `kms:DescribeKey` on that key:
 
 ```yaml
 jobs:
@@ -319,6 +330,34 @@ jobs:
         with:
           api-key: ${{ secrets.MIPITI_API_KEY }}
           workspace-pq-signing-key: awskms:arn:aws:kms:<region>:<account>:key/<key-id>
+```
+
+**Google Cloud KMS.** An external-mu key version is sent the message's `mu` (`digest.externalMu`); a pure one is sent the message itself, up to Cloud KMS's 64 KiB limit, so prefer the external-mu variant. The public key is read in `NIST_PQC` format. Credentials are Application Default Credentials; in GitHub Actions, authenticate through Workload Identity Federation as a service account granted only `cloudkms.cryptoKeyVersions.useToSign` and `cloudkms.cryptoKeyVersions.viewPublicKey` on that key:
+
+```yaml
+    steps:
+      - uses: actions/checkout@<pinned-sha> # vX.Y.Z
+      - uses: google-github-actions/auth@<pinned-sha> # vX.Y.Z
+        with:
+          workload_identity_provider: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
+          service_account: <companion-signer>@<project>.iam.gserviceaccount.com
+      - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
+        with:
+          api-key: ${{ secrets.MIPITI_API_KEY }}
+          workspace-pq-signing-key: gcpkms:projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>/cryptoKeyVersions/1
+```
+
+**Vault or OpenBao transit.** The message is signed as it is (pure ML-DSA-87) by the key's latest version, at `VAULT_ADDR` (`VAULT_NAMESPACE` is sent where set). The token is `VAULT_TOKEN` where set, else a JWT login at `auth/<VAULT_AUTH_PATH, default jwt>/login` with `VAULT_ROLE` and a JWT from `VAULT_JWT`, or the CI's own OIDC token minted for audience `VAULT_JWT_AUDIENCE`. The token's policy needs only `read` on `<mount>/keys/<key>` and `update` on `<mount>/sign/<key>`:
+
+```yaml
+      - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
+        env:
+          VAULT_ADDR: https://vault.example.com
+          VAULT_ROLE: mipiti-verify          # a jwt role bound to this repository
+          VAULT_JWT_AUDIENCE: https://vault.example.com
+        with:
+          api-key: ${{ secrets.MIPITI_API_KEY }}
+          workspace-pq-signing-key: vault-transit:transit/mipiti-companion
 ```
 
 ## API Key Scopes
@@ -683,7 +722,7 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 | `sigstore-tuf-url` | No | `""` | Custom Sigstore TUF root URL for private deployments (default public `sigstore.dev`) |
 | `sigstore-trust-config` | No | `""` | Path to a pre-downloaded Sigstore ClientTrustConfig JSON for fully air-gapped CI (skips all TUF fetches) |
 | `workspace-signing-key` | No | `""` | PEM ECDSA P-256 private key for workspace-attested submission. Used when no OIDC token is available (Jenkins, Buildkite, self-managed GitLab without ID tokens) or when `signing-prefer=workspace` |
-| `workspace-pq-signing-key` | No | `""` | The workspace's post-quantum companion, a PEM ML-DSA-87 private key or `awskms:<key ARN>` for a key held in AWS KMS: every attested submission (workspace key, customer key or keyless) also carries an ML-DSA-87 signature by it |
+| `workspace-pq-signing-key` | No | `""` | The workspace's post-quantum companion, a PEM ML-DSA-87 private key, or a key held in a key service (`awskms:`, `gcpkms:`, `vault-transit:`; see "Holding the companion in a key service"): every attested submission (workspace key, customer key or keyless) also carries an ML-DSA-87 signature by it |
 | `signing-prefer` | No | `sigstore` | When both an OIDC token and a workspace key are available, prefer this signer (`sigstore` or `workspace`) |
 | `require-attestation` | No | `false` | Fail the run when no attestation is produced. Default behaviour is to log a warning and submit unsigned when both Sigstore and workspace-ECDSA signing are unavailable; set to `true` for security-sensitive CI gates that should fail-close on missing attestation |
 | `junit-report` | No | `""` | JUnit XML report(s) your test step wrote, relative to `project-root`; recorded as a signed test-result attestation before verifying |
