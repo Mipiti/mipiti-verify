@@ -4059,6 +4059,45 @@ def _workspace_pq_pin_failure(ci: dict, results_hash: str, pin: str) -> str:
             if result.status != PQ.DUAL else "")
 
 
+def _contributing_dsse_failure(rci: dict, bundle_raw: str, results_hash: str,
+                               expected_customer_key_path: str, workspace_pq_pin: str) -> str:
+    """Why a contributing customer DSSE run fails, or ``""``: its bundle
+    verified as the latest run's is (``verify_customer_dsse_bundle``)
+    against the auditor-pinned customer key, the Statement bound to the
+    run's ``bundle_bind_hash`` (else its results hash), its ML-DSA-87
+    companion paired with the workspace pin where there is one. A run
+    with no bundle, or audited without ``--expected-customer-key``, fails
+    closed: the bundle's own key proves nothing."""
+    from pathlib import Path
+
+    from .customer_dsse_verifier import (
+        CustomerDsseVerificationError,
+        key_fingerprint,
+        verify_customer_dsse_bundle,
+    )
+
+    if not bundle_raw:
+        return "customer DSSE run carries no dsse_bundle: nothing to verify."
+    if not expected_customer_key_path:
+        return ("customer DSSE run, and --expected-customer-key was not supplied: the "
+                "bundle's embedded key cannot be trusted without the pinned customer key.")
+    try:
+        expected_fp = key_fingerprint(
+            Path(expected_customer_key_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return f"--expected-customer-key could not be read ({e})."
+    bind_hash = rci.get("bundle_bind_hash", "")
+    if not isinstance(bind_hash, str) or not bind_hash:
+        bind_hash = results_hash
+    try:
+        verify_customer_dsse_bundle(bundle_raw, content_hash=bind_hash,
+                                    expected_fingerprint=expected_fp,
+                                    expected_pq_fingerprint=workspace_pq_pin or "")
+    except CustomerDsseVerificationError as e:
+        return f"customer DSSE bundle failed to verify ({e})."
+    return ""
+
+
 def _dsse_pq_fields(bundle_raw) -> tuple:
     """``(bundle, PAE)`` of a customer DSSE bundle as the row carries it,
     ``({}, None)`` where it carries none it can be read from: the message
@@ -4093,9 +4132,17 @@ def _verify_contributing_runs(
     sigstore_trust_config_path: str | None,
     pq_trust=None,
     workspace_pq_pin: str = "",
+    expected_customer_key_path: str = "",
 ) -> dict:
     """Verify each ``contributing_runs`` entry independently and
     reconstruct the report's verification state from the verified runs.
+
+    A customer DSSE run (``key_source`` ``customer_dsse``, or a
+    ``dsse_bundle`` present) is verified as the latest run's is: its bundle
+    against the auditor-pinned customer key (``--expected-customer-key``),
+    its Statement bound to the run's hash, its ML-DSA-87 companion paired
+    with the workspace pin where there is one. Without the pinned key, or
+    without a bundle, the run fails closed.
 
     Per-run verification, in order:
 
@@ -4316,6 +4363,20 @@ def _verify_contributing_runs(
                     signature_ok = False
                     tamper = True
                     notes.append((pq_failure, _HINT_RUN_TAMPER))
+
+        # 2b. A customer DSSE run: its bundle is its signature, verified as
+        # the latest run's is, against the auditor-pinned customer key.
+        dsse_raw = rci.get("dsse_bundle", "")
+        if not isinstance(dsse_raw, str):
+            dsse_raw = ""
+        if not tamper and (rci.get("key_source") == "customer_dsse" or dsse_raw):
+            dsse_failure = _contributing_dsse_failure(
+                rci, dsse_raw, results_hash, expected_customer_key_path, workspace_pq_pin)
+            if dsse_failure:
+                tamper = True
+                notes.append((dsse_failure, _HINT_RUN_TAMPER))
+            else:
+                signature_ok = True
 
         # 3. Sigstore bundle — canonical trust anchor when present.
         # Binding is against the run entry's bundle_bind_hash (the
@@ -6974,6 +7035,7 @@ def _audit_impl(
             sigstore_trust_config_path=sigstore_trust_config_path,
             pq_trust=pq_trust,
             workspace_pq_pin=expected_workspace_pq_fingerprint or "",
+            expected_customer_key_path=expected_customer_key_path or "",
         )
         if run_prov["failed"]:
             has_failure = True
