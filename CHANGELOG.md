@@ -9,6 +9,13 @@ Every merged change is released: a version's section is written by its
 release, from the changelog entry in the description of each pull request it
 ships.
 
+## [0.61.0] - 2026-12-08
+
+### Added
+
+- Platform signatures by P-384 and P-521 keys verify, each under its curve's digest (SHA-384, SHA-512), beside P-256. (#490)
+- `audit` and `design-bundle` now refuse an artifact signed with ECDSA alone unless `--allow-classical` (or `MIPITI_REQUIRE_POST_QUANTUM=0`) is given: post-quantum protection is the default. (#490)
+
 ## [0.60.2] - 2026-12-08
 
 ### Changed
