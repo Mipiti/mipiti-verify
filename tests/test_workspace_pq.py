@@ -259,6 +259,57 @@ def test_a_classical_bundle_is_refused_where_post_quantum_is_required(tmp_path, 
                                     expected_fingerprint=_fp(ec_key))
 
 
+def test_a_bundle_s_own_key_is_refused_where_post_quantum_is_required(tmp_path, monkeypatch):
+    """A dual-signed bundle whose ML-DSA-87 key only the bundle names is what
+    an ECDSA forger writes with a key of their own: required, the companion
+    is pinned, or the bundle is refused."""
+    ec_key, ec_path = _ec(tmp_path)
+    pq_key, pq_path = _pq(tmp_path)
+    bundle = _bundle(ec_path, pq_path)
+    monkeypatch.setitem(PQ.REQUIRE, "on", True)
+    with pytest.raises(CustomerDsseVerificationError, match="step 5: .*only the artifact names"):
+        verify_customer_dsse_bundle(bundle, content_hash=CONTENT_HASH,
+                                    expected_fingerprint=_fp(ec_key))
+    result = verify_customer_dsse_bundle(
+        bundle, content_hash=CONTENT_HASH, expected_fingerprint=_fp(ec_key),
+        expected_pq_fingerprint=PQ.fingerprint(pq_key.public_key().public_bytes_raw()))
+    assert result.post_quantum.status == PQ.DUAL and result.post_quantum.anchored
+
+
+def test_a_key_the_trusted_set_holds_is_anchored_and_one_named_only_by_content_is_not(
+        monkeypatch):
+    key = mldsa.MLDSA87PrivateKey.generate()
+    raw = key.public_key().public_bytes_raw()
+    message = b"an artifact"
+    sig = base64.b64encode(key.sign(message)).decode()
+    named = {"algorithm": PQ.ML_DSA_87, "key_fingerprint": PQ.fingerprint(raw)}
+    monkeypatch.setitem(PQ.REQUIRE, "on", True)
+    own = PQ.check(message, ecdsa_kid="ec", signature_b64=sig, named=named,
+                   embedded_key_b64=base64.b64encode(raw).decode())
+    assert own.failed and "only the artifact names" in own.detail
+    held = PQ.check(message, ecdsa_kid="ec", signature_b64=sig, named=named,
+                    trusted=PQ.TrustedKeys.pinned(raw, "ec", "the key set"))
+    assert held.status == PQ.DUAL and held.anchored
+
+
+def test_the_pin_holds_a_customer_dsse_row_over_its_bundle(tmp_path):
+    """A customer DSSE row, latest or contributing, passes the workspace pin
+    only with the pinned companion's signature over its bundle's PAE."""
+    from mipiti_verify.cli import _workspace_pq_pin_failure
+
+    _ec_key, ec_path = _ec(tmp_path)
+    pq_key, pq_path = _pq(tmp_path)
+    pin = PQ.fingerprint(pq_key.public_key().public_bytes_raw())
+    signed = {"key_source": "customer_dsse", "dsse_bundle": _bundle(ec_path, pq_path)}
+    assert _workspace_pq_pin_failure(signed, "", pin) == ""
+    stripped = {"key_source": "customer_dsse", "dsse_bundle": _bundle(ec_path, None)}
+    assert "stripped" in _workspace_pq_pin_failure(stripped, "", pin)
+    assert "no bundle" in _workspace_pq_pin_failure({"key_source": "customer_dsse"}, "", pin)
+    _other, other_path = _pq(tmp_path, "other.pem")
+    by_other = {"key_source": "customer_dsse", "dsse_bundle": _bundle(ec_path, other_path)}
+    assert _workspace_pq_pin_failure(by_other, "", pin) != ""
+
+
 # --- the audit pin on a workspace row ----------------------------------------
 
 def _workspace_package(tmp_path: Path, *, with_pq: bool, key_source: str = "workspace",

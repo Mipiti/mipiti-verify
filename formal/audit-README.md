@@ -51,6 +51,63 @@ present.
   (KS_PLATFORM / KS_WORKSPACE — the two classes where the manifest
   signature is the trust anchor; Sigstore and customer_dsse cover
   the whole body via DSSE and don't need the manifest).
+- `AuditPostQuantum.tla` — TLA+ module for the **post-quantum half** of
+  acceptance: what accepting an ML-DSA-87 signature guarantees apart
+  from ECDSA, against an attacker who can forge any ECDSA signature,
+  writes every claim in the package and holds an ML-DSA-87 key of their
+  own. Two specifications:
+  - one artifact (`Spec_artifact`), as `post_quantum.check` judges it: the
+    companion the trusted key set pairs with its ECDSA key and whether
+    the set holds that key, the key ECDSA-signed content names, who made
+    the signature and over what, the key the artifact claims and the key
+    it carries, the algorithm it names, and `--require-post-quantum`
+    (default) or `--allow-classical`. Properties: with the requirement
+    on, an accepted artifact carries the genuine companion's signature
+    over its own message (`RequireMeansCompanion`: a key only the
+    artifact names or carries is refused, since a forger writes that
+    name); under the trusted pairing a stripped, swapped or invalid
+    companion signature is refused whatever the requirement
+    (`PairingRefusesStrip`); a key ECDSA-signed content names holds
+    (`NamedKeyHolds`); a classical artifact is accepted only where the
+    auditor allowed it and nothing pairs or names a companion
+    (`ClassicalOnlyWhenAllowed`).
+  - a package (`Spec_package`): a latest run and a contributing run, each
+    keyless, workspace-signed or a customer DSSE bundle, as the audit
+    command accepts it (`PackageAccept`), under every auditor setting:
+    the platform key set's pairing, the workspace pin
+    (`--expected-workspace-pq-key`), the requirement, the customer's DSSE
+    key (`--expected-customer-key`). Each row's own check (a DSSE row's
+    bundle against the pinned customer key, then the row's post-quantum
+    check, paired by the platform's key set or, for a workspace-signed
+    row, by the pin) composes with the pin on every row. Properties:
+    under the pin every row of an accepted package carries the pinned
+    companion's signature over its own results hash or bundle PAE
+    (`PinEveryRow`); with the requirement on every row carries the
+    genuine companion's (`PackageRequireMeansCompanion`); a DSSE row,
+    latest or contributing, is accepted only with its ECDSA signature
+    verified against the pinned customer key (`DsseRowVerified`); a
+    package of genuine workspace-signed and DSSE runs is accepted under
+    the pin whatever the requirement, with no platform key set
+    (`GenuinePinnedAccepted`, the completeness that catches the pin not
+    pairing a workspace-signed row, an over-refusal no safety property
+    sees); the verdict reads nothing the package says of its workspace
+    (`PinReadsNoMetadata`).
+- `AuditPostQuantumProofs.tla` — the TLAPS proof of every property above
+  for the shipped verifier (106 obligations).
+- `audit_pq_artifact.cfg` / `audit_pq_package.cfg` — TLC configs (4,320
+  and 331,776 states, seconds each). CI runs each, then each mutant
+  against the property its guard keeps (`pairing_ignored`,
+  `require_ignored`, `require_unanchored`; `pin_latest_only`,
+  `pin_reads_metadata`, `pin_not_paired`, `contrib_dsse_unchecked`),
+  each of which must be violated, and each witness, which must be
+  reached.
+- `check_post_quantum.py` — conformance: with real ML-DSA-87 keys it
+  builds every artifact and row of the module and drives the shipped
+  `post_quantum.check`, `cli._workspace_pq_pin_failure`,
+  `cli._verify_contributing_runs` and `cli._contributing_dsse_failure`;
+  every verdict must be the module's, and six code regressions, one per
+  guard, must each be caught. Its `package_accept` transcribes
+  `PackageAccept` for the BFS. Run by `tests/test_spec_invariants.py`.
 - `../tests/test_spec_invariants.py` — Python BFS. Enumerates the
   same finite cross-product `Package × Pins` once per session, runs
   the actual Python `audit()` Click command on each materialised
@@ -74,6 +131,11 @@ java -cp tla2tools.jar tlc2.TLC -config audit_main_platform.cfg audit.tla
 # Manifest signature path (one per key_source class):
 java -cp tla2tools.jar tlc2.TLC -config audit_manifest_platform.cfg audit_manifest.tla
 java -cp tla2tools.jar tlc2.TLC -config audit_manifest_workspace.cfg audit_manifest.tla
+# Post-quantum acceptance (one artifact; a package):
+java -cp tla2tools.jar tlc2.TLC -config audit_pq_artifact.cfg AuditPostQuantum.tla
+java -cp tla2tools.jar tlc2.TLC -config audit_pq_package.cfg AuditPostQuantum.tla
+# Its proof:
+tlapm AuditPostQuantumProofs.tla
 ```
 
 State spaces are small to medium (manifest sub-configs ~221K
@@ -97,6 +159,29 @@ py -m pytest tests/test_spec_invariants.py -v
 The BFS does *not* require TLC. It is a self-contained pytest
 file. The TLA+ spec exists as documentation of the
 invariants and as a separate, mechanically-checkable artefact.
+
+The BFS has a post-quantum dimension (`test_post_quantum_bfs_*`): a
+package with a latest run and a contributing run, each of every kind
+(workspace-signed, a customer DSSE bundle, and a row the workspace key
+did not sign, which stands for keyless rows: their classical Fulcio
+bundle cannot be minted offline, and the post-quantum checks treat them
+alike), each in every companion-signature state (genuine over its own
+message, none, by another key, over another message, invalid) and, for a
+DSSE row, with its ECDSA signature valid or not, with real ML-DSA-87
+keys, audited by the real command under every auditor setting the
+module ranges over: the platform key set's pairing (`--platform-pubkey`
+with `--platform-pq-pubkey`) or none, the workspace pin
+(`--expected-workspace-pq-key`) or none, `--require-post-quantum` or
+`--allow-classical` (set on each command, overriding the suite's
+default), and the customer's DSSE key (`--expected-customer-key`) or
+none. That is 20 × 20 rows × 16 settings = 6,400 audits. Its verdict
+must be VERIFIED where the module's `PackageAccept` holds
+(`check_post_quantum.package_accept` transcribes it), FAILED otherwise;
+a disagreement is reported as `(pkg, pins, expected, got)`. Apart from
+a DSSE row's signature, the classical side is held where every row
+passes it: no post-quantum check reads anything else of a row, and the
+classical invariants are swept above. The key ECDSA-signed content
+names reaches no run row and is covered by `check_post_quantum.py`.
 
 ## Threat model and assumptions
 

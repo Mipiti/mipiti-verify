@@ -277,36 +277,52 @@ jobs:
           # young-gen, ParallelGC for throughput. State-space verdict
           # is unchanged.
           JAVA_OPTS="-Xmx8g -XX:+UseParallelGC"
+          # Every TLC run gets a metadirectory of its own: TLC names its
+          # default one by the second, so two runs in the same second
+          # collide and the second crashes.
+          tlc() { java $JAVA_OPTS -jar tla2tools.jar -metadir "$(mktemp -d)" -workers auto "$@"; }
+          # A mutant or witness run must report its property violated. A
+          # run that completes without violating it has not reached it; a
+          # run that does neither crashed, and its result is no verdict.
+          expect_violation() {  # cfg module property label
+            local out rc
+            out=$(tlc -config "$1" "$2" 2>&1); rc=$?
+            if echo "$out" | grep -q "Invariant $3 is violated"; then
+              echo "  $4: $3 violated, as it must be"; return 0
+            fi
+            if echo "$out" | grep -q "Model checking completed. No error has been found"; then
+              echo "::error::$4: $3 not reached (TLC completed without violating it)"
+            else
+              echo "::error::$4: TLC did not complete (exit $rc): no verdict on $3"
+            fi
+            echo "$out" | tail -30; return 1
+          }
           echo "--- TLC: VerificationPipeline reverify=false ---"
-          java $JAVA_OPTS -jar tla2tools.jar -config VerificationPipeline.cfg -workers auto VerificationPipeline.tla
+          tlc -config VerificationPipeline.cfg VerificationPipeline.tla
           echo "--- TLC: VerificationPipeline reverify=true ---"
-          java $JAVA_OPTS -jar tla2tools.jar -config VerificationPipeline_reverify.cfg -workers auto VerificationPipeline.tla
+          tlc -config VerificationPipeline_reverify.cfg VerificationPipeline.tla
           echo "--- TLC: KeySourceResolver (issuer-side resolver invariants R1-R6, R10, R12 + R3a) ---"
-          java $JAVA_OPTS -jar tla2tools.jar -config KeySourceResolver.cfg -workers auto KeySourceResolver.tla
+          tlc -config KeySourceResolver.cfg KeySourceResolver.tla
           echo "--- TLC: Tier2RunnerSide (runner-side tier-2 rendering invariants T1-T5) ---"
-          java $JAVA_OPTS -jar tla2tools.jar -config Tier2RunnerSide.cfg -workers auto Tier2RunnerSide.tla
+          tlc -config Tier2RunnerSide.cfg Tier2RunnerSide.tla
           echo "--- TLC: ChunkedSubmission (Partition, Bounded, HashBinds, AllSubmitted) ---"
-          java $JAVA_OPTS -jar tla2tools.jar -config ChunkedSubmission.cfg -workers auto ChunkedSubmission.tla
+          tlc -config ChunkedSubmission.cfg ChunkedSubmission.tla
           # Each mutant must break its property; each witness must be reached.
           for pair in all_assertions:HashBinds no_split:Bounded drop_last:AllSubmitted \
                       none:WitSeveral none:WitAlone; do
             m=${pair%%:*}; p=${pair##*:}
             sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' ChunkedSubmission.cfg > cs_check.cfg
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> cs_check.cfg
-            out=$(java $JAVA_OPTS -jar tla2tools.jar -config cs_check.cfg -workers auto ChunkedSubmission.tla 2>&1 || true)
-            echo "$out" | grep -q "Invariant $p is violated" || { echo "$m/$p not reached"; echo "$out" | tail -20; exit 1; }
-            echo "  $m: $p violated, as it must be"
+            expect_violation cs_check.cfg ChunkedSubmission.tla "$p" "$m" || exit 1
           done
           echo "--- TLC: RepoContainment (Contained) ---"
-          java $JAVA_OPTS -jar tla2tools.jar -config RepoContainment.cfg -workers auto RepoContainment.tla
+          tlc -config RepoContainment.cfg RepoContainment.tla
           for pair in file:Contained mechanism:Contained component:Contained \
                       glob_match:Contained none:WitRefused none:WitMoved; do
             m=${pair%%:*}; p=${pair##*:}
             sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' RepoContainment.cfg > rc_check.cfg
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> rc_check.cfg
-            out=$(java $JAVA_OPTS -jar tla2tools.jar -config rc_check.cfg -workers auto RepoContainment.tla 2>&1 || true)
-            echo "$out" | grep -q "Invariant $p is violated" || { echo "$m/$p not reached"; echo "$out" | tail -20; exit 1; }
-            echo "  $m: $p violated, as it must be"
+            expect_violation rc_check.cfg RepoContainment.tla "$p" "$m" || exit 1
           done
         working-directory: formal
 
@@ -386,6 +402,13 @@ jobs:
           - audit_main_orphan_results_allowed
           - audit_main_model_only
           - audit_main_sufficiency
+          # Post-quantum acceptance (formal/AuditPostQuantum.tla): one
+          # artifact under the trusted pairing, the key it names and the
+          # requirement, and a package of a latest and a contributing run
+          # under every auditor setting. Each runs in seconds, with its
+          # mutants and witnesses.
+          - audit_pq_artifact
+          - audit_pq_package
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -443,9 +466,43 @@ jobs:
           JAVA_OPTS="-Xmx8g -XX:+UseParallelGC"
           case "$CFG" in
             audit_manifest_*) TLA_MODULE=audit_manifest.tla ;;
+            audit_pq_*)       TLA_MODULE=AuditPostQuantum.tla ;;
             *)                TLA_MODULE=audit.tla ;;
           esac
-          java $JAVA_OPTS -jar tla2tools.jar -config "$CFG.cfg" -workers auto "$TLA_MODULE"
+          # Every TLC run gets a metadirectory of its own: TLC names its
+          # default one by the second, so two runs in the same second
+          # collide and the second crashes.
+          tlc() { java $JAVA_OPTS -jar tla2tools.jar -metadir "$(mktemp -d)" -workers auto "$@"; }
+          # A mutant or witness run must report its property violated. A
+          # run that completes without violating it has not reached it; a
+          # run that does neither crashed, and its result is no verdict.
+          expect_violation() {  # cfg module property label
+            local out rc
+            out=$(tlc -config "$1" "$2" 2>&1); rc=$?
+            if echo "$out" | grep -q "Invariant $3 is violated"; then
+              echo "  $4: $3 violated, as it must be"; return 0
+            fi
+            if echo "$out" | grep -q "Model checking completed. No error has been found"; then
+              echo "::error::$4: $3 not reached (TLC completed without violating it)"
+            else
+              echo "::error::$4: TLC did not complete (exit $rc): no verdict on $3"
+            fi
+            echo "$out" | tail -30; return 1
+          }
+          tlc -config "$CFG.cfg" "$TLA_MODULE"
+          # Each post-quantum mutant must break the property its guard
+          # keeps, and each witness must be reached.
+          case "$CFG" in
+            audit_pq_artifact) CHECKS="pairing_ignored:PairingRefusesStrip require_ignored:RequireMeansCompanion require_unanchored:RequireMeansCompanion none:WitDual none:WitClassical" ;;
+            audit_pq_package)  CHECKS="pin_latest_only:PinEveryRow pin_reads_metadata:PinReadsNoMetadata pin_not_paired:GenuinePinnedAccepted contrib_dsse_unchecked:DsseRowVerified none:WitPackagePass" ;;
+            *)                 CHECKS="" ;;
+          esac
+          for pair in $CHECKS; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' "$CFG.cfg" > pq_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> pq_check.cfg
+            expect_violation pq_check.cfg "$TLA_MODULE" "$p" "$m" || exit 1
+          done
         working-directory: formal
 
   # One context standing for the whole audit-tlc matrix.

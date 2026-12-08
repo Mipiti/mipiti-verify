@@ -3971,18 +3971,27 @@ def _fingerprint_of_key(public_key) -> str:
 
 
 def _run_pq_failure(ci: dict, signed_hash: str, ecdsa_kid: str, key_url: str,
-                    field: str = "signature", pq_trust=None) -> str:
+                    field: str = "signature", pq_trust=None, workspace_pin: str = "") -> str:
     """Why a run's ML-DSA-87 signature over ``signed_hash`` (its
     ``post_quantum`` block's ``field``) fails, or ``""`` where it verifies or
     nothing requires one. Checked against ``pq_trust`` (a key set, or a
     function of the ECDSA kid giving one), else the JWKS this run fetched,
-    where it fetched one, else the run's own copy of the key."""
+    where it fetched one, else the run's own copy of the key. A
+    workspace-signed run whose ECDSA key that set pairs with nothing is
+    paired with the auditor's pin of the workspace's companion
+    (``workspace_pin``, ``--expected-workspace-pq-key``): the pin is the key
+    set the auditor holds for that workspace."""
     from . import post_quantum as PQ
 
     if callable(pq_trust):
         pq_trust = pq_trust(ecdsa_kid)
     if pq_trust is None:
         pq_trust = _pq_trust_from_jwks(key_url)
+    if workspace_pin and (ci or {}).get("key_source") == "workspace" and not (
+            pq_trust is not None and pq_trust.companion_of(ecdsa_kid)):
+        pq_trust = PQ.TrustedKeys(
+            source="--expected-workspace-pq-key", companions={ecdsa_kid: workspace_pin},
+            keys=dict(pq_trust.keys) if pq_trust is not None else {})
 
     block = ci.get("post_quantum")
     block = block if isinstance(block, dict) else {}
@@ -4006,35 +4015,109 @@ def _workspace_pq_pin_failure(ci: dict, results_hash: str, pin: str) -> str:
     must carry the companion's signature over the row's results hash: a
     workspace-signed row in its ``post_quantum`` block (no other signer's
     record is kept there for it), any other row (keyless, notarized by the
-    platform alone) in its ``workspace_post_quantum`` block. A customer DSSE
-    row is checked inside its bundle, over the PAE, by the bundle check. The
-    key is the pinned one: its copy in the row must hash to the pin, and a
-    row with no signature, one by another key or one that does not verify
-    fails. Nothing here reads which workspace the package says the row
-    belongs to: the signature by the pinned key is what makes it the
-    workspace's."""
+    platform alone) in its ``workspace_post_quantum`` block, and a customer
+    DSSE row in its bundle (``dsse_bundle``), over the bundle's PAE; the
+    latest row and every contributing one alike. The key is the pinned one:
+    its copy in the row must hash to the pin, and a row with no signature,
+    one by another key or one that does not verify fails. Nothing here reads
+    which workspace the package says the row belongs to: the signature by
+    the pinned key is what makes it the workspace's
+    (``formal/AuditPostQuantum.tla``, ``PinEveryRow``)."""
     from . import post_quantum as PQ
 
-    if not pin or (ci or {}).get("key_source") == "customer_dsse":
+    if not pin:
         return ""
-    name = "post_quantum" if ci.get("key_source") == "workspace" else "workspace_post_quantum"
-    block = ci.get(name)
-    block = block if isinstance(block, dict) else {}
+    ci = ci if isinstance(ci, dict) else {}
+    if ci.get("key_source") == "customer_dsse":
+        bundle, message = _dsse_pq_fields(ci.get("dsse_bundle"))
+        if message is None:
+            return ("workspace post-quantum pin: the customer DSSE row carries no "
+                    "bundle for the companion's signature to cover")
+        fields = {"signature": bundle.get("pq_signature"),
+                  "key_fingerprint": bundle.get("pq_key_fingerprint"),
+                  "algorithm": bundle.get("pq_algorithm"),
+                  "public_key": bundle.get("pq_public_key")}
+    else:
+        name = "post_quantum" if ci.get("key_source") == "workspace" else "workspace_post_quantum"
+        fields = ci.get(name)
+        fields = fields if isinstance(fields, dict) else {}
+        if not isinstance(results_hash, str) or not results_hash:
+            return ("workspace post-quantum pin: the row has no results hash for the "
+                    "companion's signature to cover")
+        message = results_hash.encode("utf-8")
 
     def _text(field: str) -> str:
-        value = block.get(field, "")
+        value = fields.get(field, "")
         return value if isinstance(value, str) else ""
 
-    if not isinstance(results_hash, str) or not results_hash:
-        return ("workspace post-quantum pin: the row has no results hash for the "
-                "companion's signature to cover")
     trusted = PQ.TrustedKeys(source="--expected-workspace-pq-key", companions={"row": pin})
-    result = PQ._check(results_hash.encode("utf-8"), ecdsa_kid="row",
+    result = PQ._check(message, ecdsa_kid="row",
                        signature_b64=_text("signature"), kid=_text("key_fingerprint"),
                        algorithm=_text("algorithm"), trusted=trusted,
                        embedded_key_b64=_text("public_key"))
     return (f"workspace post-quantum pin: {result.detail}"
             if result.status != PQ.DUAL else "")
+
+
+def _contributing_dsse_failure(rci: dict, bundle_raw: str, results_hash: str,
+                               expected_customer_key_path: str, workspace_pq_pin: str) -> str:
+    """Why a contributing customer DSSE run fails, or ``""``: its bundle
+    verified as the latest run's is (``verify_customer_dsse_bundle``)
+    against the auditor-pinned customer key, the Statement bound to the
+    run's ``bundle_bind_hash`` (else its results hash), its ML-DSA-87
+    companion paired with the workspace pin where there is one. A run
+    with no bundle, or audited without ``--expected-customer-key``, fails
+    closed: the bundle's own key proves nothing."""
+    from pathlib import Path
+
+    from .customer_dsse_verifier import (
+        CustomerDsseVerificationError,
+        key_fingerprint,
+        verify_customer_dsse_bundle,
+    )
+
+    if not bundle_raw:
+        return "customer DSSE run carries no dsse_bundle: nothing to verify."
+    if not expected_customer_key_path:
+        return ("customer DSSE run, and --expected-customer-key was not supplied: the "
+                "bundle's embedded key cannot be trusted without the pinned customer key.")
+    try:
+        expected_fp = key_fingerprint(
+            Path(expected_customer_key_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return f"--expected-customer-key could not be read ({e})."
+    bind_hash = rci.get("bundle_bind_hash", "")
+    if not isinstance(bind_hash, str) or not bind_hash:
+        bind_hash = results_hash
+    try:
+        verify_customer_dsse_bundle(bundle_raw, content_hash=bind_hash,
+                                    expected_fingerprint=expected_fp,
+                                    expected_pq_fingerprint=workspace_pq_pin or "")
+    except CustomerDsseVerificationError as e:
+        return f"customer DSSE bundle failed to verify ({e})."
+    return ""
+
+
+def _dsse_pq_fields(bundle_raw) -> tuple:
+    """``(bundle, PAE)`` of a customer DSSE bundle as the row carries it,
+    ``({}, None)`` where it carries none it can be read from: the message
+    the bundle's ML-DSA-87 signature covers is its PAE, as for its ECDSA
+    one."""
+    import base64
+    import json
+
+    from .customer_dsse_signer import compute_pae
+
+    if not isinstance(bundle_raw, str) or not bundle_raw:
+        return {}, None
+    try:
+        bundle = json.loads(bundle_raw)
+        payload = base64.b64decode(bundle["payload"], validate=True)
+    except (ValueError, KeyError, TypeError):
+        return {}, None
+    if not isinstance(bundle, dict):
+        return {}, None
+    return bundle, compute_pae(payload)
 
 
 def _verify_contributing_runs(
@@ -4049,9 +4132,17 @@ def _verify_contributing_runs(
     sigstore_trust_config_path: str | None,
     pq_trust=None,
     workspace_pq_pin: str = "",
+    expected_customer_key_path: str = "",
 ) -> dict:
     """Verify each ``contributing_runs`` entry independently and
     reconstruct the report's verification state from the verified runs.
+
+    A customer DSSE run (``key_source`` ``customer_dsse``, or a
+    ``dsse_bundle`` present) is verified as the latest run's is: its bundle
+    against the auditor-pinned customer key (``--expected-customer-key``),
+    its Statement bound to the run's hash, its ML-DSA-87 companion paired
+    with the workspace pin where there is one. Without the pinned key, or
+    without a bundle, the run fails closed.
 
     Per-run verification, in order:
 
@@ -4267,11 +4358,25 @@ def _verify_contributing_runs(
                 # ECDSA key with a companion.
                 pq_failure = _run_pq_failure(
                     rci, results_hash, _fingerprint_of_key(pub_key), key_url,
-                    pq_trust=pq_trust)
+                    pq_trust=pq_trust, workspace_pin=workspace_pq_pin)
                 if pq_failure:
                     signature_ok = False
                     tamper = True
                     notes.append((pq_failure, _HINT_RUN_TAMPER))
+
+        # 2b. A customer DSSE run: its bundle is its signature, verified as
+        # the latest run's is, against the auditor-pinned customer key.
+        dsse_raw = rci.get("dsse_bundle", "")
+        if not isinstance(dsse_raw, str):
+            dsse_raw = ""
+        if not tamper and (rci.get("key_source") == "customer_dsse" or dsse_raw):
+            dsse_failure = _contributing_dsse_failure(
+                rci, dsse_raw, results_hash, expected_customer_key_path, workspace_pq_pin)
+            if dsse_failure:
+                tamper = True
+                notes.append((dsse_failure, _HINT_RUN_TAMPER))
+            else:
+                signature_ok = True
 
         # 3. Sigstore bundle — canonical trust anchor when present.
         # Binding is against the run entry's bundle_bind_hash (the
@@ -4686,10 +4791,13 @@ def _verify_contributing_runs(
     expose_value=False,
     callback=lambda _ctx, _param, value: _set_require_post_quantum(value),
     help=(
-        "By default every platform signature must carry a verifying "
-        "ML-DSA-87 signature, so an artifact signed before the platform held "
-        "a post-quantum key is refused: it is protected by ECDSA alone, which "
-        "a break of ECDSA could forge under a key retired before the cutover. "
+        "By default every signature must carry a verifying ML-DSA-87 "
+        "signature under a key the auditor's key set holds or pairs with the "
+        "ECDSA key (the platform's key set, --platform-pq-pubkey, or "
+        "--expected-workspace-pq-key for a workspace's runs), so an artifact "
+        "signed before the platform held a post-quantum key is refused, and so "
+        "is one whose ML-DSA-87 key only the artifact itself names: each is "
+        "protected by ECDSA alone, which a break of ECDSA could forge. "
         "--allow-classical accepts such an artifact on its ECDSA signature "
         f"(also {REQUIRE_PQ_ENVVAR}=0)."
     ),
@@ -6499,8 +6607,9 @@ def _audit_impl(
                 console.print(f"  Key fingerprint: {computed_fp}")
                 console.print("  Signature:       [green]VALID[/green]")
                 # The platform's ML-DSA-87 signature over the same hash.
-                ci_pq_failure = _run_pq_failure(ci, stored_hash, computed_fp, key_url,
-                                                pq_trust=pq_trust)
+                ci_pq_failure = _run_pq_failure(
+                    ci, stored_hash, computed_fp, key_url, pq_trust=pq_trust,
+                    workspace_pin=expected_workspace_pq_fingerprint or "")
                 if ci_pq_failure:
                     content_verified = False
                     console.print(f"  Post-quantum:    [red]FAILED: {ci_pq_failure}[/red]")
@@ -6571,7 +6680,7 @@ def _audit_impl(
             has_failure = True
 
     # The workspace's post-quantum companion, pinned: the latest run, however
-    # it was signed (a customer DSSE bundle is checked inside its bundle).
+    # it was signed (a customer DSSE row over its bundle's PAE).
     if expected_workspace_pq_fingerprint:
         if not ci:
             console.print("  Workspace PQ pin: [red]FAILED: the package carries no run "
@@ -6584,9 +6693,11 @@ def _audit_impl(
             if _pin_failure:
                 console.print(f"  Workspace PQ pin: [red]FAILED: {_pin_failure}[/red]")
                 has_failure = True
-            elif ci.get("key_source") != "customer_dsse":
+            else:
                 console.print("  Workspace PQ pin: [green]MATCHED[/green] (ML-DSA-87 by the "
-                              "pinned companion over the run's results hash)")
+                              "pinned companion over the run's "
+                              + ("DSSE PAE)" if ci.get("key_source") == "customer_dsse"
+                                 else "results hash)"))
 
     # End of the cryptographic evidence blocks — keep the captured
     # segment for replay after the summary. Everything from here to the
@@ -6924,6 +7035,7 @@ def _audit_impl(
             sigstore_trust_config_path=sigstore_trust_config_path,
             pq_trust=pq_trust,
             workspace_pq_pin=expected_workspace_pq_fingerprint or "",
+            expected_customer_key_path=expected_customer_key_path or "",
         )
         if run_prov["failed"]:
             has_failure = True
@@ -7585,8 +7697,11 @@ def _audit_impl(
               envvar=REQUIRE_PQ_ENVVAR, expose_value=False,
               callback=lambda _ctx, _param, value: _set_require_post_quantum(value),
               help="By default the bundle is refused unless its manifest carries a "
-                   "verifying ML-DSA-87 signature; --allow-classical accepts one "
-                   f"signed with ECDSA alone (also {REQUIRE_PQ_ENVVAR}=0).")
+                   "verifying ML-DSA-87 signature under a key the auditor holds "
+                   "(--platform-pq-pubkey, or the platform's key set): the bundle's "
+                   "own copy of a key its manifest names is what an ECDSA forger "
+                   "could write. --allow-classical accepts the bundle on its ECDSA "
+                   f"signature (also {REQUIRE_PQ_ENVVAR}=0).")
 @click.option("--recheck", is_flag=True, default=False,
               help="Run Apalache on every certificate and tlapm on every proof.")
 @click.option("--tools", "tools_mode", type=click.Choice(["auto", "local", "image"]),
@@ -7654,7 +7769,8 @@ def design_bundle(bundle_file: str, key_url: str, platform_pubkey_path: str | No
         trusted, _, used = _resolve_pubkey_from_jwks(fp, key_url)
         console.print(f"  Platform key:    {fp[:16]}... from {used}")
     # The post-quantum key the auditor holds, else the JWKS's companions (no
-    # fetch of its own), else the bundle's copy of the key its manifest names.
+    # fetch of its own), else the bundle's copy of the key its manifest names,
+    # which the requirement refuses (post_quantum.Check.anchored).
     pq_trust = None
     if platform_pq_pubkey_path:
         from .post_quantum import TrustedKeys
