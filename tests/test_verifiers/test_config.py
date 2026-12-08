@@ -27,10 +27,13 @@ class TestConfigKeyExists:
         r = v.verify({"file": "config.json", "key": "nonexistent"}, project_root)
         assert r.passed is False
 
-    def test_env_key_exists(self, env_file, project_root):
+    def test_an_env_file_is_refused_never_read(self, env_file, project_root):
+        """A .env file holds secrets by convention: the file-access rule
+        refuses it, and the assertion fails naming the rule."""
         v = ConfigKeyExistsVerifier()
         r = v.verify({"file": ".env", "key": "DATABASE_URL"}, project_root)
-        assert r.passed is True
+        assert r.passed is False
+        assert r.details.startswith("file refused by the secret-file list")
 
     def test_yaml_key(self, project_root):
         f = project_root / "config.yaml"

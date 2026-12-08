@@ -1008,7 +1008,8 @@ class Runner:
                             pipeline: dict[str, Any]) -> dict[str, Any]:
         """Read every code span the model's answers cite on this checkout and
         report what stands there (``cited_spans``): ``{checked, unchanged,
-        moved, changed, missing, unconfirmed}``, empty where the model has no
+        moved, changed, missing, refused, unverifiable, unchecked,
+        unconfirmed}``, empty where the model has no
         spans. A failure to read or report them is shown and leaves the run's
         verdicts as they are."""
         from .cited_spans import check_all
@@ -1026,8 +1027,8 @@ class Runner:
         for note in notes:
             console.print(f"  [yellow]Cited code:[/yellow] {note}")
         counts = {s: sum(1 for r in report if r["status"] == s)
-                  for s in ("unchanged", "moved", "changed", "missing", "unverifiable",
-                            "unchecked")}
+                  for s in ("unchanged", "moved", "changed", "missing", "refused",
+                            "unverifiable", "unchecked")}
         try:
             out = self.client.report_cited_spans(
                 model_id, report, commit=str(pipeline.get("commit_sha") or ""))
@@ -1035,9 +1036,10 @@ class Runner:
             console.print(f"  [yellow]Cited code checked but not reported: {e}[/yellow]")
             return {"checked": len(report), **counts}
         unconfirmed = list(out.get("unconfirmed") or [])
-        if counts["changed"] or counts["missing"]:
+        stale = counts["changed"] + counts["missing"] + counts["refused"]
+        if stale:
             console.print(
-                f"  [yellow]Cited code changed:[/yellow] {counts['changed'] + counts['missing']} "
+                f"  [yellow]Cited code changed:[/yellow] {stale} "
                 f"of {len(report)} span(s); {len(unconfirmed)} answer(s) to re-confirm or "
                 "correct")
         return {"checked": len(report), **counts, "unconfirmed": unconfirmed}
@@ -2194,7 +2196,11 @@ def _source_digest(project_root: Path, assertions: list[dict[str, Any]]) -> str:
     entry binds path + content); missing/out-of-root files are recorded as such
     rather than skipped, so a deletion still changes the digest. Empty when no
     assertion is file-scoped (e.g. pattern-only globs); the server then falls back
-    to the revision id."""
+    to the revision id. A file the file-access rule refuses (``file_access``)
+    is never read: it is recorded as refused, so no digest of a secret-bearing
+    file reaches the platform."""
+    from .file_access import OUTSIDE, refusal
+
     files = sorted(_digest_files(project_root, assertions))
     if not files:
         return ""
@@ -2205,7 +2211,11 @@ def _source_digest(project_root: Path, assertions: list[dict[str, Any]]) -> str:
         h.update(b"\0")
         try:
             p = (root / rel).resolve()
-            if p.is_file() and p.is_relative_to(root):
+            rule = refusal(project_root, rel)
+            if rule and not rule.startswith(OUTSIDE):
+                # Outside the root reads as missing, as before.
+                h.update(b"<refused>")
+            elif p.is_file() and p.is_relative_to(root):
                 h.update(hashlib.sha256(p.read_bytes()).hexdigest().encode("ascii"))
             else:
                 h.update(b"<missing>")

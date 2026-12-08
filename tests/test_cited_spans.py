@@ -1,9 +1,8 @@
 """The code an answer cites, read on the checkout and reported: unchanged,
-moved, changed or missing. What leaves the checkout is a status per span,
-never a digest or the code: a span without a digest is never hashed, files
-git does not track are never read, and a run reads a bounded number of
-spans. Where git cannot list the tracked files, every span is unchecked:
-missing is said only on git's word."""
+moved, changed, missing or refused. What leaves the checkout is a status per
+span, never a digest or the code: a span without a digest is never hashed, a
+file the file-access rule refuses is never read, and a run reads a bounded
+number of spans."""
 
 from __future__ import annotations
 
@@ -14,11 +13,20 @@ from unittest.mock import MagicMock
 import pytest
 
 from mipiti_verify import cited_spans as cs
+from mipiti_verify import file_access
 from mipiti_verify.cited_spans import check_all, digest_lines
 
 CODE = ["import os", "", "def check(op):", "    if op.cls != 'admin':", "        raise Denied()",
         "    return True"]
 CITED = CODE[2:5]
+SECRET = digest_lines(["SECRET=hunter2"])
+
+
+@pytest.fixture(autouse=True)
+def _fresh_vcs_answers():
+    file_access.clear_cache()
+    yield
+    file_access.clear_cache()
 
 
 def _git(root: Path, *args: str) -> None:
@@ -27,17 +35,22 @@ def _git(root: Path, *args: str) -> None:
                    check=True, capture_output=True)
 
 
-def _repo(tmp_path: Path, lines=CODE) -> Path:
-    """A git checkout tracking src/auth.py, ignoring .env (which holds a
-    secret), with an untracked scratch file."""
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "auth.py").write_text("\n".join(lines) + "\n")
-    (tmp_path / ".gitignore").write_text(".env\n")
-    (tmp_path / ".env").write_text("A=1\nB=2\nSECRET=hunter2\n")
-    _git(tmp_path, "init", "-q")
-    _git(tmp_path, "add", "src/auth.py", ".gitignore")
-    (tmp_path / "scratch.py").write_text("x = 1\n")
-    return tmp_path
+def _tree(root: Path, lines=CODE) -> Path:
+    """src/auth.py, a .env holding a secret, and an untracked scratch file."""
+    (root / "src").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "auth.py").write_text("\n".join(lines) + "\n")
+    (root / ".env").write_text("A=1\nB=2\nSECRET=hunter2\n")
+    (root / "scratch.py").write_text("x = 1\n")
+    return root
+
+
+def _repo(root: Path, lines=CODE) -> Path:
+    """The same tree as a git checkout tracking src/auth.py, ignoring .env."""
+    _tree(root, lines)
+    (root / ".gitignore").write_text(".env\n")
+    _git(root, "init", "-q")
+    _git(root, "add", "src/auth.py", ".gitignore")
+    return root
 
 
 def _rewrite(root: Path, lines) -> None:
@@ -53,8 +66,9 @@ def _one(root, span):
     return check_all(root, [span])[0]
 
 
-def test_the_lines_at_their_range_are_unchanged(tmp_path):
-    assert _one(_repo(tmp_path), _span()) == {"span_id": "sp-1", "status": "unchanged"}
+@pytest.mark.parametrize("make", [_tree, _repo], ids=["no-vcs", "git"])
+def test_the_lines_at_their_range_are_unchanged(tmp_path, make):
+    assert _one(make(tmp_path), _span()) == {"span_id": "sp-1", "status": "unchanged"}
 
 
 def test_trailing_whitespace_changes_nothing(tmp_path):
@@ -75,97 +89,99 @@ def test_lines_rewritten_are_changed(tmp_path):
     assert _one(root, _span())["status"] == "changed"
 
 
-def test_a_file_gone_or_a_path_leaving_the_checkout_is_missing(tmp_path):
-    root = _repo(tmp_path)
-    assert _one(root, _span(path="src/gone.py"))["status"] == "missing"
-    assert _one(root, _span(path="../outside.py"))["status"] == "missing"
-    assert _one(root, _span(path="/etc/passwd"))["status"] == "missing"
+def test_a_file_gone_is_missing(tmp_path):
+    assert _one(_repo(tmp_path), _span(path="src/gone.py"))["status"] == "missing"
+
+
+def test_a_path_leaving_the_checkout_is_refused(tmp_path):
+    root = _tree(tmp_path / "repo")
+    (tmp_path / "outside.py").write_text("\n".join(CODE) + "\n")
+    for path in ("../outside.py", "/etc/passwd"):
+        assert _one(root, _span(path=path))["status"] == "refused"
 
 
 def test_a_span_with_no_digest_is_never_hashed_and_no_digest_comes_back(tmp_path):
     """A platform asking for the digest of .env's third line learns nothing:
     the span reads unverifiable, with no digest, wherever it points."""
-    root = _repo(tmp_path)
+    root = _tree(tmp_path)
     for path in ("src/auth.py", ".env"):
         got = _one(root, _span(path=path, lines=[3, 3], digest=""))
         assert got == {"span_id": "sp-1", "status": "unverifiable"}
     assert all("digest" not in r for r in check_all(root, [_span(), _span(digest="")]))
 
 
-def test_an_untracked_or_ignored_file_is_never_read(tmp_path):
-    """Even with the right digest, a file git does not track reads missing:
-    its content is never compared, so a run says nothing about it."""
-    root = _repo(tmp_path)
-    secret = digest_lines(["SECRET=hunter2"])
-    assert _one(root, _span(path=".env", lines=[3, 3], digest=secret))["status"] == "missing"
-    scratch = digest_lines(["x = 1"])
-    assert _one(root, _span(path="scratch.py", lines=[1, 1], digest=scratch))["status"] == \
-        "missing"
-
-
-def test_a_link_out_of_the_tree_is_missing(tmp_path):
-    root = _repo(tmp_path)
-    outside = tmp_path.parent / f"{tmp_path.name}-outside.py"
-    outside.write_text("\n".join(CODE) + "\n")
-    (root / "src" / "link.py").symlink_to(outside)
-    _git(root, "add", "src/link.py")
-    assert _one(root, _span(path="src/link.py"))["status"] == "missing"
-
-
-def test_a_tracked_link_to_an_ignored_file_is_never_followed(tmp_path):
-    """git tracks the link, not what it points at: following it would read
-    the ignored .env."""
-    root = _repo(tmp_path)
-    (root / "src" / "settings.py").symlink_to(root / ".env")
-    _git(root, "add", "src/settings.py")
-    secret = digest_lines(["SECRET=hunter2"])
-    assert _one(root, _span(path="src/settings.py", lines=[3, 3], digest=secret))["status"] \
-        == "missing"
-
-
-def test_a_checkout_git_calls_no_repository_reads_unchecked(tmp_path):
-    """A checkout fetched without its .git (an archive): its files may well
-    be tracked, so nothing is read and nothing is called missing."""
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "auth.py").write_text("\n".join(CODE) + "\n")
+@pytest.mark.parametrize("make", [_tree, _repo], ids=["no-vcs", "git"])
+def test_a_secret_bearing_file_is_refused_with_or_without_a_vcs(tmp_path, make):
+    """Even with the right digest, .env is never read: the span is refused,
+    never compared."""
+    root = make(tmp_path)
     notes: list[str] = []
-    report = check_all(tmp_path, [_span(), _span(span_id="sp-2", path="src/gone.py")], notes)
-    assert [r["status"] for r in report] == ["unchecked", "unchecked"]
-    assert len(notes) == 1 and notes[0].startswith("cited code not read: git could not list")
+    report = check_all(root, [_span(path=".env", lines=[3, 3], digest=SECRET)], notes)
+    assert report == [{"span_id": "sp-1", "status": "refused"}]
+    assert notes == ["1 cited span(s) not read: file refused by the secret-file list "
+                     "(environment file, .env*)"]
 
 
-def test_without_git_every_span_is_unchecked_never_missing(tmp_path, monkeypatch):
-    """A runner or image without git: git says nothing, so no span is called
-    missing (which would leave every cited answer unconfirmed on every
-    run)."""
+def test_an_untracked_file_is_refused_where_git_says_so_and_read_where_nothing_does(tmp_path):
+    """The VCS only ever refuses more: without one, the untracked scratch file
+    is read; in a git checkout it is refused."""
+    scratch = _span(path="scratch.py", lines=[1, 1], digest=digest_lines(["x = 1"]))
+    assert _one(_tree(tmp_path / "plain"), scratch)["status"] == "unchanged"
+    notes: list[str] = []
+    assert check_all(_repo(tmp_path / "git"), [scratch], notes)[0]["status"] == "refused"
+    assert notes == ["1 cited span(s) not read: file refused by git (ignored or untracked)"]
+
+
+def test_without_git_installed_nothing_is_unchecked(tmp_path, monkeypatch):
+    """No VCS command: the secret-file list alone applies, and every other
+    span is read as usual."""
     root = _repo(tmp_path)
     empty = tmp_path / "no-git-bin"
     empty.mkdir()
     monkeypatch.setenv("PATH", str(empty))
-    notes: list[str] = []
-    report = check_all(root, [_span(), _span(span_id="sp-2", path="src/gone.py")], notes)
-    assert [r["status"] for r in report] == ["unchecked", "unchecked"]
-    assert notes == ["cited code not read: git is not installed"]
+    report = check_all(root, [_span(), _span(span_id="sp-2", path=".env", lines=[3, 3],
+                                             digest=SECRET)])
+    assert [r["status"] for r in report] == ["unchanged", "refused"]
 
 
-def test_a_checkout_owned_by_another_user_is_read(tmp_path, monkeypatch):
+def test_a_checkout_owned_by_another_user_still_answers(tmp_path, monkeypatch):
     """In the action's container the checkout belongs to the runner's uid,
     and git refuses it as of dubious ownership unless told it is safe. The
-    verifier names that checkout, and only it, as safe."""
+    verifier names that checkout, and only it, as safe, so git's ignore list
+    still applies."""
     root = _repo(tmp_path)
     monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
     plain = subprocess.run(["git", "-C", str(root), "ls-files"], capture_output=True)
     if plain.returncode == 0:
         pytest.skip("this git does not honour GIT_TEST_ASSUME_DIFFERENT_OWNER")
     assert b"dubious ownership" in plain.stderr
-    assert _one(root, _span())["status"] == "unchanged"
-    assert cs.tracked_files(root) == frozenset({"src/auth.py", ".gitignore"})
+    scratch = _span(path="scratch.py", lines=[1, 1], digest=digest_lines(["x = 1"]))
+    assert _one(root, scratch)["status"] == "refused"
+    assert file_access.vcs_view(root).name == "git"
 
 
-def test_a_file_past_the_size_cap_is_not_read(tmp_path, monkeypatch):
+def test_a_link_out_of_the_tree_is_refused(tmp_path):
+    root = _repo(tmp_path / "repo")
+    outside = tmp_path / "outside.py"
+    outside.write_text("\n".join(CODE) + "\n")
+    (root / "src" / "link.py").symlink_to(outside)
+    _git(root, "add", "src/link.py")
+    assert _one(root, _span(path="src/link.py"))["status"] == "refused"
+
+
+def test_a_link_to_a_secret_bearing_file_is_never_followed(tmp_path):
+    """The link's own name is harmless; what it resolves to is .env, and the
+    rule reads the path it resolves to as well."""
+    root = _tree(tmp_path)
+    (root / "src" / "settings.py").symlink_to(root / ".env")
+    assert _one(root, _span(path="src/settings.py", lines=[3, 3], digest=SECRET))["status"] \
+        == "refused"
+
+
+def test_a_file_past_the_size_cap_is_refused(tmp_path, monkeypatch):
     root = _repo(tmp_path)
     monkeypatch.setattr(cs, "MAX_FILE_BYTES", 10)
-    assert _one(root, _span())["status"] == "changed"
+    assert _one(root, _span())["status"] == "refused"
 
 
 def test_spans_past_the_cap_of_a_run_are_unchecked(tmp_path, monkeypatch):
@@ -190,15 +206,16 @@ def test_the_run_reports_every_span_and_counts_them(tmp_path):
     runner = Runner.__new__(Runner)
     runner.client = MagicMock()
     runner.client.get_cited_spans.return_value = {"spans": [
-        _span(), _span(span_id="sp-2", path="src/gone.py"), _span(span_id="sp-3", digest="")]}
+        _span(), _span(span_id="sp-2", path="src/gone.py"), _span(span_id="sp-3", digest=""),
+        _span(span_id="sp-4", path=".env", lines=[3, 3], digest=SECRET)]}
     runner.client.report_cited_spans.return_value = {"unconfirmed": ["Q2"]}
     out = runner._report_cited_spans("m1", root, {"commit_sha": "abc"})
     sent = runner.client.report_cited_spans.call_args
     assert sent.args[0] == "m1" and sent.kwargs["commit"] == "abc"
-    assert [r["status"] for r in sent.args[1]] == ["moved", "missing", "unverifiable"]
+    assert [r["status"] for r in sent.args[1]] == ["moved", "missing", "unverifiable", "refused"]
     assert all("digest" not in r for r in sent.args[1])
-    assert out == {"checked": 3, "unchanged": 0, "moved": 1, "changed": 0, "missing": 1,
-                   "unverifiable": 1, "unchecked": 0, "unconfirmed": ["Q2"]}
+    assert out == {"checked": 4, "unchanged": 0, "moved": 1, "changed": 0, "missing": 1,
+                   "refused": 1, "unverifiable": 1, "unchecked": 0, "unconfirmed": ["Q2"]}
 
 
 def test_a_model_with_no_spans_or_no_such_read_reports_nothing(tmp_path):
@@ -215,3 +232,63 @@ def test_a_model_with_no_spans_or_no_such_read_reports_nothing(tmp_path):
 
 def test_check_all_skips_what_is_not_a_span(tmp_path):
     assert len(check_all(_repo(tmp_path), [_span(), "x", None])) == 1
+
+
+# --- mipiti-verify cite: the digest made on the customer's side ----------
+
+
+def test_the_digest_is_the_one_every_package_computes():
+    """A fixed vector: mipiti-mcp's tests assert the same value, so the two
+    packages hash the same lines the same way (trailing whitespace dropped,
+    lines joined by a line break)."""
+    lines = ["def check(op):", "    if op.cls != 'admin':   ", "        raise Denied()"]
+    assert digest_lines(lines) == \
+        "042f9aed91fb5c80a1a01c4e654c4ffd74f918c63104d43543a0580b5fd7f302"
+
+
+def test_a_citation_carries_the_digest_run_checks_and_no_code(tmp_path):
+    root = _repo(tmp_path)
+    got = cs.cite(root, "src/auth.py:3-5")
+    assert got == {"path": "src/auth.py", "lines": "3-5", "digest": digest_lines(CITED)}
+    assert _one(root, {"span_id": "sp-1", "path": got["path"], "lines": [3, 5],
+                       "digest": got["digest"]})["status"] == "unchanged"
+    assert cs.cite(root, "./src/auth.py:1") == {
+        "path": "src/auth.py", "lines": "1", "digest": digest_lines(["import os"])}
+
+
+@pytest.mark.parametrize("make", [_tree, _repo], ids=["no-vcs", "git"])
+def test_a_secret_bearing_file_is_never_cited(tmp_path, make):
+    root = make(tmp_path)
+    with pytest.raises(cs.CiteRefused, match=r"file refused by the secret-file list"):
+        cs.cite(root, ".env:3")
+
+
+@pytest.mark.parametrize("spec,why", [
+    ("src/auth.py", "<path>:<N>"), ("src/auth.py:0", "range from 1"),
+    ("src/auth.py:5-3", "range from 1"), ("src/auth.py:x", "not N or N-M"),
+    ("src/auth.py:6-9", "has 6 line"), ("src/gone.py:1", "no such file"),
+    ("../outside.py:1", "project-root rule")])
+def test_a_citation_that_cannot_be_made_says_why(tmp_path, spec, why):
+    root = _repo(tmp_path / "repo")
+    (tmp_path / "outside.py").write_text("x = 1\n")
+    with pytest.raises(cs.CiteRefused, match=why):
+        cs.cite(root, spec)
+
+
+def test_the_cite_command_prints_json_and_refuses_a_secret(tmp_path):
+    import json
+
+    from click.testing import CliRunner
+
+    from mipiti_verify.cli import main
+
+    root = _repo(tmp_path)
+    ok = CliRunner().invoke(main, ["cite", "--project-root", str(root), "src/auth.py:3-5",
+                                   "src/auth.py:6"])
+    assert ok.exit_code == 0, ok.output
+    assert json.loads(ok.output) == [
+        {"path": "src/auth.py", "lines": "3-5", "digest": digest_lines(CITED)},
+        {"path": "src/auth.py", "lines": "6", "digest": digest_lines(["    return True"])}]
+    refused = CliRunner().invoke(main, ["cite", "--project-root", str(root), ".env:3"])
+    assert refused.exit_code == 1 and "hunter2" not in refused.output
+    assert "file refused by the secret-file list" in refused.output

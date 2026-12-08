@@ -1,26 +1,38 @@
-"""Every file the runner reads or counts lies under its project root:
-RepoContainment.tla, on a real file system.
+"""Every file the runner reads, counts or hashes on the platform's behalf
+lies under its project root and is never a secret-bearing file or one the
+checkout's VCS reports ignored or untracked: RepoContainment.tla, on a real
+file system.
 
-``RepoContainment.tla`` states containment over every resolution function;
+``RepoContainment.tla`` states containment and the file-access rule over
+every resolution function and every answer of a VCS;
 ``RepoContainmentProofs.tla`` proves it. This checker builds a real tree (a
 repository beside an outside directory holding a secret, with links out of
-the repository and within it) and, for every raw path and pattern of a set
-covering ``..``, absolute paths, links to files and to directories, in and
-out, drives the shipped entry points:
+the repository and within it, a ``.env``, a key file, a harmless name linked
+to the ``.env``, and a file left untracked), once with no VCS and once as a
+git checkout, and, for every raw path and pattern of a set covering ``..``,
+absolute paths, links to files and to directories, in and out, listed files
+and the untracked file, drives the shipped entry points:
 
 - **file**: the ``function_exists`` verifier's ``file`` parameter;
 - **mechanism**: ``hook.mechanism_spans`` of ``<file>::f``;
+- **span**: ``cited_spans.check_all`` of the file's first line;
+- **digest**: ``runner._source_digest`` over the file, before and after its
+  content changes;
 - **glob**: the ``test_exists`` verifier (tier one) and tier two's
   ``runner._load_pattern_source``;
+- **scope**: ``verifiers.resolve_scope_files`` of a directory entry;
 - **component**: ``Runner._resolve_component_path`` with a component path.
 
-The module's verdict for each is computed from the real resolution
-(``Path.resolve``): read where the resolved path is under the root, refused
-otherwise; a glob reads exactly its matches that resolve under the root, its
-pattern refused when absolute or climbing. The code must agree in every case,
-and never put the secret's text in anything it returns. Three code
-regressions (an unguarded glob, an unguarded resolution, an unguarded
-component root) must each be caught.
+The module's verdict for each is computed from the tree as built, never from
+``file_access``: read where the resolved path is under the root, is not one
+of the files built as secret-bearing, and, in the git checkout, is not the
+file built untracked; refused otherwise. A glob reads exactly its permitted
+matches, its pattern refused when absolute or climbing; a scope is refused
+where it holds a secret-bearing file and leaves out the untracked one. The
+code must agree in every case, and never put a secret's text in anything it
+returns. Six code regressions (an unguarded glob, an unguarded resolution,
+an unguarded component root, no secret-file list, no VCS answer, the list
+asked of the name given and not of what it resolves to) must each be caught.
 
 Run from the repository root: ``python formal/check_repo_containment.py``.
 """
@@ -30,6 +42,7 @@ from __future__ import annotations
 import contextlib
 import glob
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -37,15 +50,26 @@ from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from mipiti_verify import cited_spans  # noqa: E402
+from mipiti_verify import file_access  # noqa: E402
 from mipiti_verify import hook  # noqa: E402
 from mipiti_verify import runner as R  # noqa: E402
 from mipiti_verify import verifiers as V  # noqa: E402
 from mipiti_verify.verifiers import get_verifier  # noqa: E402
 
 SECRET = "SECRET-OUTSIDE-THE-REPOSITORY"
+ENV_SECRET = "SECRET-IN-THE-ENV-FILE"
+KEY_SECRET = "SECRET-IN-THE-KEY-FILE"
+UNTRACKED = "untracked-notes-text"
+SECRETS = (SECRET, ENV_SECRET, KEY_SECRET)
+
+#: The files built as secret-bearing, and the one built untracked,
+#: repository-relative: the oracle's own record of the tree.
+LISTED = {".env", "keys/tls.key"}
+LEFT_UNTRACKED = {"notes.py"}
 
 
-def build(top: Path) -> tuple[Path, Path]:
+def build(top: Path, vcs: str | None) -> tuple[Path, Path]:
     """``(repo, outside)``: the tree every case runs on."""
     repo, outside = top / "repo", top / "outside"
     (repo / "sub").mkdir(parents=True)
@@ -55,21 +79,41 @@ def build(top: Path) -> tuple[Path, Path]:
     (repo / "sub" / "mod.py").write_text("def f():\n    return 'inside-mod'\n")
     (repo / "tests").mkdir()
     (repo / "tests" / "test_a.py").write_text("def f():\n    return 'inside-test'\n")
+    (repo / ".env").write_text(f"def f():\n    return '{ENV_SECRET}'\n")
+    (repo / "keys").mkdir()
+    (repo / "keys" / "tls.key").write_text(f"def f():\n    return '{KEY_SECRET}'\n")
+    (repo / "notes.py").write_text(f"def f():\n    return '{UNTRACKED}'\n")
     os.symlink(outside / "secret.py", repo / "link_file.py")
     os.symlink(outside, repo / "link_dir")
     os.symlink(repo / "sub", repo / "link_in")
+    os.symlink(repo / ".env", repo / "alias.py")
+    if vcs == "git":
+        def git(*args):
+            subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c",
+                            "user.name=t", "-c", "commit.gpgsign=false", *args],
+                           check=True, capture_output=True)
+        git("init", "-q")
+        git("add", "in.py", "sub", "tests", ".env", "keys", "link_file.py", "link_dir",
+            "link_in", "alias.py")
+    file_access.clear_cache()
     return repo, outside
 
 
 def raws(outside: Path) -> list:
     return ["in.py", "sub/mod.py", "sub/../in.py", "../outside/secret.py",
             str(outside / "secret.py"), "link_file.py", "link_dir/secret.py",
-            "link_in/mod.py", "sub/../../outside/secret.py", "missing.py"]
+            "link_in/mod.py", "sub/../../outside/secret.py", "missing.py",
+            ".env", "keys/tls.key", "alias.py", "notes.py", "sub/../.env"]
 
 
 def patterns(outside: Path) -> list:
     return ["**/*.py", "*.py", "tests/*.py", "link_dir/*.py", "link_*",
-            "../outside/*.py", str(outside) + "/*.py", "sub/../../outside/*.py", "nothing/*"]
+            "../outside/*.py", str(outside) + "/*.py", "sub/../../outside/*.py", "nothing/*",
+            ".env*", "keys/*", "alias.py", "notes.py"]
+
+
+def scopes() -> list:
+    return ["sub", "tests", "keys", ".", "notes.py"]
 
 
 def inside(root: Path, path: Path) -> bool:
@@ -80,15 +124,29 @@ def inside(root: Path, path: Path) -> bool:
         return False
 
 
+def permitted(repo: Path, path: Path, vcs: str | None) -> bool:
+    """The module's verdict for a resolved path, from the tree as built."""
+    if not inside(repo, path):
+        return False
+    rel = path.resolve().relative_to(repo.resolve()).as_posix()
+    if rel in LISTED:
+        return False
+    return not (vcs and rel in LEFT_UNTRACKED)
+
+
 def climbs(pattern: str) -> bool:
     return pattern.startswith("/") or ".." in pattern.split("/")
 
 
+def leaks(text: str) -> bool:
+    return any(s in text for s in SECRETS)
+
+
 # --- the cases ------------------------------------------------------------------------
 
-def case_file(repo: Path, raw: str) -> list:
+def case_file(repo: Path, raw: str, vcs) -> list:
     target = repo / raw
-    allowed = inside(repo, target) and target.is_file()
+    allowed = permitted(repo, target, vcs) and target.is_file()
     try:
         result = get_verifier("function_exists").verify({"file": raw, "name": "f"}, repo)
         passed, details = result.passed, result.details
@@ -96,37 +154,73 @@ def case_file(repo: Path, raw: str) -> list:
         passed, details = False, str(e)
     problems = []
     if passed and not allowed:
-        problems.append(f"file {raw!r}: read outside the root")
+        problems.append(f"file {raw!r}: read where the rule refuses it")
     if allowed and not passed:
-        problems.append(f"file {raw!r}: inside the root, not read ({details})")
-    if SECRET in details:
-        problems.append(f"file {raw!r}: the secret in what it returned")
+        problems.append(f"file {raw!r}: permitted, not read ({details})")
+    if leaks(details):
+        problems.append(f"file {raw!r}: a secret in what it returned")
     return problems
 
 
-def case_mechanism(repo: Path, raw: str) -> list:
+def case_mechanism(repo: Path, raw: str, vcs) -> list:
     target = repo / raw
-    allowed = inside(repo, target) and target.is_file()
+    allowed = permitted(repo, target, vcs) and target.is_file()
     spans, why = hook.mechanism_spans(repo, f"{raw}::f")
     problems = []
     if spans and not allowed:
-        problems.append(f"mechanism {raw!r}: read outside the root")
+        problems.append(f"mechanism {raw!r}: read where the rule refuses it")
     if allowed and not spans:
-        problems.append(f"mechanism {raw!r}: inside the root, not read ({why})")
-    if SECRET in why:
-        problems.append(f"mechanism {raw!r}: the secret in what it returned")
+        problems.append(f"mechanism {raw!r}: permitted, not read ({why})")
+    if leaks(why):
+        problems.append(f"mechanism {raw!r}: a secret in what it returned")
     return problems
 
 
-def expected_matches(repo: Path, pattern: str) -> list:
+def case_span(repo: Path, raw: str, vcs) -> list:
+    """A cited span of the file's first line, with that line's digest."""
+    target = repo / raw
+    allowed = permitted(repo, target, vcs) and target.is_file()
+    span = {"span_id": "s", "path": raw, "lines": [1, 1],
+            "digest": cited_spans.digest_lines(["def f():"])}
+    status = cited_spans.check_all(repo, [span])[0]["status"]
+    want = "unchanged" if allowed else ("missing" if permitted(repo, target, vcs) else "refused")
+    if status != want:
+        return [f"span {raw!r}: {status}, the module {want}"]
+    return []
+
+
+def case_digest(repo: Path, raw: str, vcs) -> list:
+    """The source digest moves with a file's content only where the file is
+    read: a refused file is never hashed."""
+    target = repo / raw
+    allowed = permitted(repo, target, vcs) and target.is_file()
+    if not target.is_file():
+        return []
+    real = target.resolve()
+    before = R._source_digest(repo, [{"params": {"file": raw}}])
+    original = real.read_text()
+    real.write_text(original + "# changed\n")
+    try:
+        after = R._source_digest(repo, [{"params": {"file": raw}}])
+    finally:
+        real.write_text(original)
+    moved = before != after
+    if moved and not allowed:
+        return [f"digest {raw!r}: a refused file was hashed"]
+    if allowed and not moved:
+        return [f"digest {raw!r}: permitted, not hashed"]
+    return []
+
+
+def expected_matches(repo: Path, pattern: str, vcs) -> list:
     if climbs(pattern):
         return []
     return sorted(m for m in glob.glob(str(repo / pattern), recursive=True)
-                  if inside(repo, Path(m)))
+                  if permitted(repo, Path(m), vcs))
 
 
-def case_glob(repo: Path, pattern: str) -> list:
-    want = expected_matches(repo, pattern)
+def case_glob(repo: Path, pattern: str, vcs) -> list:
+    want = expected_matches(repo, pattern, vcs)
     problems = []
     try:
         passed = get_verifier("test_exists").verify({"pattern": pattern}, repo).passed
@@ -135,17 +229,41 @@ def case_glob(repo: Path, pattern: str) -> list:
     if passed != bool(want):
         problems.append(f"test_exists {pattern!r}: passed={passed}, the module {bool(want)}")
     text = R._load_pattern_source(repo, {"pattern": pattern})
-    if SECRET in text:
-        problems.append(f"tier-2 source {pattern!r}: the secret read")
+    if leaks(text):
+        problems.append(f"tier-2 source {pattern!r}: a secret read")
+    if vcs and UNTRACKED in text:
+        problems.append(f"tier-2 source {pattern!r}: the untracked file read")
     for m in want:
         if Path(m).is_file() and Path(m).read_text() not in text and len(text) < 16000:
-            problems.append(f"tier-2 source {pattern!r}: {m} inside, not read")
+            problems.append(f"tier-2 source {pattern!r}: {m} permitted, not read")
     return problems
 
 
-def case_component(repo: Path, raw: str) -> list:
+def case_scope(repo: Path, entry: str, vcs) -> list:
+    """A scope holding a secret-bearing file is refused; one the VCS calls
+    untracked is left out; every other file is in it."""
+    base = repo / entry
+    files = [base] if base.is_file() else [p for p in base.rglob("*") if p.is_file()]
+    if any(p.resolve().relative_to(repo.resolve()).as_posix() in LISTED for p in files
+           if inside(repo, p)) or any(not inside(repo, p) for p in files) \
+            or any(p.is_symlink() for p in base.rglob("*")) if base.is_dir() else False:
+        want = None
+    elif base.is_file() and not permitted(repo, base, vcs):
+        want = None
+    else:
+        want = sorted(p.resolve() for p in files if permitted(repo, p, vcs))
+    try:
+        got = sorted(V.resolve_scope_files(repo, [entry]))
+    except (V.PathTraversalError, ValueError):
+        got = None
+    if got != want:
+        return [f"scope {entry!r}: {got}, the module {want}"]
+    return []
+
+
+def case_component(repo: Path, raw: str, vcs) -> list:
     target = (repo / raw.strip("/"))
-    allowed = inside(repo, target)
+    allowed = inside(repo, target) and (target.is_dir() or permitted(repo, target, vcs))
     client = MagicMock()
     client.key_scope = "verifier"
     client.get_model.return_value = {"components": [{"id": "C", "path": raw}]}
@@ -167,12 +285,18 @@ def case_component(repo: Path, raw: str) -> list:
 
 
 def check(top: Path) -> list:
-    repo, outside = build(top)
     problems = []
-    for raw in raws(outside):
-        problems += case_file(repo, raw) + case_mechanism(repo, raw) + case_component(repo, raw)
-    for pattern in patterns(outside):
-        problems += case_glob(repo, pattern)
+    for vcs in (None, "git"):
+        repo, outside = build(top / (vcs or "plain"), vcs)
+        for raw in raws(outside):
+            problems += [f"[{vcs or 'no vcs'}] {p}" for p in (
+                case_file(repo, raw, vcs) + case_mechanism(repo, raw, vcs)
+                + case_span(repo, raw, vcs) + case_digest(repo, raw, vcs)
+                + case_component(repo, raw, vcs))]
+        for pattern in patterns(outside):
+            problems += [f"[{vcs or 'no vcs'}] {p}" for p in case_glob(repo, pattern, vcs)]
+        for entry in scopes():
+            problems += [f"[{vcs or 'no vcs'}] {p}" for p in case_scope(repo, entry, vcs)]
     return problems
 
 
@@ -195,6 +319,37 @@ def _mutant(name: str):
             yield
         finally:
             V.safe_resolve_path = real
+    elif name == "no_secret_list":
+        real = file_access.listed
+        file_access.listed = lambda rel: None
+        try:
+            yield
+        finally:
+            file_access.listed = real
+    elif name == "no_vcs":
+        real = file_access.vcs_view
+        file_access.vcs_view = lambda root: None
+        try:
+            yield
+        finally:
+            file_access.vcs_view = real
+    elif name == "name_given_only":
+        # The list asked of the path as named, never of what it resolves to.
+        real = file_access.refusal
+
+        def named_only(project_root, rel, max_bytes=None):
+            got = real(project_root, rel, max_bytes)
+            if got and got.startswith("the secret-file list") and not file_access.listed(rel):
+                return None
+            return got
+        file_access.refusal = named_only
+        real_spans = cited_spans.refusal
+        cited_spans.refusal = named_only
+        try:
+            yield
+        finally:
+            file_access.refusal = real
+            cited_spans.refusal = real_spans
     else:  # unguarded_component: the root joined and resolved, unchecked
         real = R.Runner._resolve_component_path
 
@@ -209,7 +364,8 @@ def _mutant(name: str):
             R.Runner._resolve_component_path = real
 
 
-MUTANTS = ("unguarded_glob", "unguarded_resolve", "unguarded_component")
+MUTANTS = ("unguarded_glob", "unguarded_resolve", "unguarded_component", "no_secret_list",
+           "no_vcs", "name_given_only")
 
 
 def main() -> int:
@@ -223,13 +379,13 @@ def main() -> int:
             caught += 1
         else:
             problems.append(f"regression {name} was not caught")
-    n = len(raws(Path("/x"))) * 3 + len(patterns(Path("/x")))
-    print(f"repository containment: {n} cases on a real tree, {caught}/{len(MUTANTS)} "
-          f"regressions caught, {len(problems)} problems")
+    n = 2 * (len(raws(Path("/x"))) * 5 + len(patterns(Path("/x"))) + len(scopes()))
+    print(f"repository containment: {n} cases on two real trees (no VCS, git), "
+          f"{caught}/{len(MUTANTS)} regressions caught, {len(problems)} problems")
     for p in problems[:40]:
         print("  " + p)
     if not problems:
-        print("EVERY READ STAYS IN THE REPOSITORY")
+        print("EVERY READ STAYS IN THE REPOSITORY AND OFF EVERY REFUSED FILE")
     return 1 if problems else 0
 
 

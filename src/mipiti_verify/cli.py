@@ -1798,6 +1798,40 @@ def verify(
         sys.exit(1)
 
 
+@main.command()
+@click.argument("spans", nargs=-1, required=True)
+@click.option("--project-root", type=click.Path(exists=True), default=".", help="Project root directory")
+def cite(spans: tuple[str, ...], project_root: str) -> None:
+    """Cite code by its digest, computed here (no API key needed).
+
+    Each SPAN is <path>:<N> or <path>:<N-M>, relative to the project root.
+    Prints a JSON array of {path, lines, digest}, the form a behavioural
+    answer's ``cites`` takes. The code itself never leaves this machine: the
+    digest is SHA-256 of the lines, each with its trailing whitespace
+    stripped, joined by line breaks, the same digest ``run`` checks on every
+    CI run. A file the file-access rule refuses (a secret-bearing file, one
+    the VCS reports ignored or untracked, a link out of the tree) is never
+    hashed: the command fails naming the rule.
+
+    \b
+    Example:
+      mipiti-verify cite src/auth.py:40-44 src/policy.py:12
+    """
+    from pathlib import Path
+
+    from .cited_spans import CiteRefused, cite as cite_span
+
+    root = Path(project_root).resolve()
+    out = []
+    for spec in spans:
+        try:
+            out.append(cite_span(root, spec))
+        except CiteRefused as e:
+            click.echo(f"Error: {e}", err=True)
+            sys.exit(1)
+    click.echo(json.dumps(out))
+
+
 @main.command(name="list")
 @click.argument("model_id")
 @click.option("--api-key", envvar="MIPITI_API_KEY", help="Mipiti API key")
