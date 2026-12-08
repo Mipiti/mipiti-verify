@@ -14,6 +14,7 @@ from rich.console import Console
 from rich.table import Table
 
 from .client import MipitiClient
+from .ecdsa_curves import ecdsa_for
 from .runner import Runner, BINDING_OTHER_REPO, BINDING_UNBOUND, model_binding, repo_slug
 
 # Force unbuffered output so CI and MCP tool runners see progress in real-time.
@@ -2011,9 +2012,15 @@ def _github_output(report: dict, model_title: str | None = None) -> None:
         click.echo("::endgroup::")
 
 
+#: The environment variable ``--require-post-quantum/--allow-classical`` reads
+#: when neither is given ("0" allows a classically signed artifact).
+REQUIRE_PQ_ENVVAR = "MIPITI_REQUIRE_POST_QUANTUM"
+
+
 def _set_require_post_quantum(value: bool) -> None:
-    """``--require-post-quantum``: every post-quantum check this run makes
-    refuses a classically signed artifact (``post_quantum.REQUIRE``)."""
+    """``--require-post-quantum`` (the default) or ``--allow-classical``:
+    whether every post-quantum check this run makes refuses a classically
+    signed artifact (``post_quantum.REQUIRE``)."""
     from . import post_quantum
     post_quantum.REQUIRE["on"] = bool(value)
 
@@ -2095,11 +2102,12 @@ def _resolve_pubkey_from_jwks(fingerprint: str, key_url: str):
         console.print(f"  [red]Key {fingerprint[:16]}... not found in JWKS[/red]")
         raise SystemExit(1)
 
-    from cryptography.hazmat.primitives.asymmetric import ec
-    x = int.from_bytes(base64.urlsafe_b64decode(jwk["x"] + "=="), "big")
-    y = int.from_bytes(base64.urlsafe_b64decode(jwk["y"] + "=="), "big")
-    pub_numbers = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1())
-    return pub_numbers.public_key(), fingerprint, key_url
+    from .ecdsa_curves import ec_public_key
+    try:
+        return ec_public_key(jwk), fingerprint, key_url
+    except ValueError as e:
+        console.print(f"  [red]Key {fingerprint[:16]}... in the JWKS is not usable: {e}[/red]")
+        raise SystemExit(1)
 
 
 def _resolve_pubkey_from_anchor(
@@ -2221,22 +2229,12 @@ def _resolve_pubkey_from_anchor(
     if missing:
         console.print(f"  [red]Anchor manifest missing fields: {missing}[/red]")
         raise SystemExit(1)
-    if manifest["kty"] != "EC" or manifest["crv"] != "P-256":
-        console.print(
-            f"  [red]Anchor manifest has unexpected key type "
-            f"({manifest['kty']}/{manifest['crv']}); expected EC/P-256.[/red]"
-        )
-        raise SystemExit(1)
-
-    from cryptography.hazmat.primitives.asymmetric import ec
+    from .ecdsa_curves import ec_public_key
     try:
-        x = int.from_bytes(base64.urlsafe_b64decode(manifest["x"] + "=="), "big")
-        y = int.from_bytes(base64.urlsafe_b64decode(manifest["y"] + "=="), "big")
-    except Exception as e:
-        console.print(f"  [red]Anchor manifest x/y not valid base64url: {e}[/red]")
+        pub_key = ec_public_key(manifest)
+    except ValueError as e:
+        console.print(f"  [red]Anchor manifest's key is not usable: {e}[/red]")
         raise SystemExit(1)
-    pub_numbers = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1())
-    pub_key = pub_numbers.public_key()
     # Kept for its post-quantum companion (`_pq_trust_from_anchors`).
     _ANCHOR_MANIFESTS[manifest["kid"]] = manifest
 
@@ -2279,20 +2277,8 @@ def _verify_anchor_bundle_bytes(
     missing = [k for k in required if k not in manifest]
     if missing:
         raise ValueError(f"manifest missing fields: {missing}")
-    if manifest["kty"] != "EC" or manifest["crv"] != "P-256":
-        raise ValueError(
-            f"unexpected key type ({manifest['kty']}/{manifest['crv']}); "
-            "expected EC/P-256"
-        )
-
-    from cryptography.hazmat.primitives.asymmetric import ec
-    try:
-        x = int.from_bytes(base64.urlsafe_b64decode(manifest["x"] + "=="), "big")
-        y = int.from_bytes(base64.urlsafe_b64decode(manifest["y"] + "=="), "big")
-    except Exception as e:
-        raise ValueError(f"manifest x/y not valid base64url: {e}")
-    pub_numbers = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1())
-    return pub_numbers.public_key(), manifest["kid"]
+    from .ecdsa_curves import ec_public_key
+    return ec_public_key(manifest), manifest["kid"]
 
 
 def _verified_anchor_manifest(
@@ -2549,7 +2535,7 @@ def _audit_html_report(
     signed_content = content[:sig_match.start()]
     content_hash = hashlib.sha256(signed_content.encode("utf-8")).digest()
 
-    console.print("\n[bold]Document Signature (ECDSA P-256)[/bold]")
+    console.print("\n[bold]Document Signature (ECDSA)[/bold]")
     if snapshot_resolver is not None:
         pub_key, anchor_kid, _ = snapshot_resolver(fingerprint)
         # snapshot_resolver picked the entry that already matches
@@ -2578,11 +2564,10 @@ def _audit_html_report(
         if pq_trust is None:
             pq_trust = _pq_trust_from_jwks(key_url)
 
-    from cryptography.hazmat.primitives.asymmetric import ec
-    from cryptography.hazmat.primitives import hashes
+    from .ecdsa_curves import ecdsa_for
     try:
         sig = base64.b64decode(sig_b64)
-        pub_key.verify(sig, content_hash, ec.ECDSA(hashes.SHA256()))
+        pub_key.verify(sig, content_hash, ecdsa_for(pub_key))
         console.print("  Signature:       [green]VALID[/green]")
         console.print("  Document has not been modified since the platform generated it.")
     except Exception as e:
@@ -2730,7 +2715,7 @@ def _audit_pdf_report(
     covered = pdf_bytes[:payload_start] + pdf_bytes[end_idx:]
     content_hash = hashlib.sha256(covered).digest()
 
-    console.print("\n[bold]Document Signature (ECDSA P-256)[/bold]")
+    console.print("\n[bold]Document Signature (ECDSA)[/bold]")
     if snapshot_resolver is not None:
         pub_key, anchor_kid, _ = snapshot_resolver(fingerprint)
         if anchor_kid != fingerprint:
@@ -2756,11 +2741,10 @@ def _audit_pdf_report(
         if pq_trust is None:
             pq_trust = _pq_trust_from_jwks(key_url)
 
-    from cryptography.hazmat.primitives.asymmetric import ec
-    from cryptography.hazmat.primitives import hashes
+    from .ecdsa_curves import ecdsa_for
     try:
         sig = base64.b64decode(sig_b64)
-        pub_key.verify(sig, content_hash, ec.ECDSA(hashes.SHA256()))
+        pub_key.verify(sig, content_hash, ecdsa_for(pub_key))
         console.print("  Signature:       [green]VALID[/green]")
         console.print("  PDF has not been modified since the platform generated it.")
     except Exception as e:
@@ -3568,7 +3552,7 @@ def _verify_audit_pack_manifest(
     try:
         sig_bytes = _b64.b64decode(manifest_sig)
         pub_key.verify(
-            sig_bytes, manifest_hash.encode(), ec.ECDSA(hashes.SHA256()),
+            sig_bytes, manifest_hash.encode(), ecdsa_for(pub_key),
         )
     except Exception as e:
         console.print(
@@ -4194,7 +4178,7 @@ def _verify_contributing_runs(
                     pub_key.verify(
                         sig_bytes,
                         results_hash.encode("utf-8"),
-                        ec.ECDSA(hashes.SHA256()),
+                        ecdsa_for(pub_key),
                     )
                     signature_ok = True
                 except Exception as e:
@@ -4605,17 +4589,19 @@ def _verify_contributing_runs(
     ),
 )
 @click.option(
-    "--require-post-quantum",
-    is_flag=True,
-    default=False,
+    "--require-post-quantum/--allow-classical",
+    default=True,
+    show_default=True,
+    envvar=REQUIRE_PQ_ENVVAR,
     expose_value=False,
     callback=lambda _ctx, _param, value: _set_require_post_quantum(value),
     help=(
-        "Refuse every platform signature that does not carry a verifying "
-        "ML-DSA-87 signature, including artifacts signed before the platform "
-        "held a post-quantum key: such an artifact is protected by ECDSA "
-        "alone, which a break of ECDSA could forge under a key retired before "
-        "the cutover."
+        "By default every platform signature must carry a verifying "
+        "ML-DSA-87 signature, so an artifact signed before the platform held "
+        "a post-quantum key is refused: it is protected by ECDSA alone, which "
+        "a break of ECDSA could forge under a key retired before the cutover. "
+        "--allow-classical accepts such an artifact on its ECDSA signature "
+        f"(also {REQUIRE_PQ_ENVVAR}=0)."
     ),
 )
 @click.option(
@@ -5647,7 +5633,7 @@ def _audit_impl(
                                 bb_pub.verify(
                                     bb_sig_bytes,
                                     bundle_bind_hash_raw.encode("utf-8"),
-                                    _bb_ec.ECDSA(_bb_hashes.SHA256()),
+                                    ecdsa_for(bb_pub),
                                 )
                             except Exception as bb_err:
                                 raise ValueError(
@@ -5986,7 +5972,7 @@ def _audit_impl(
             has_failure = True
 
     # --- Content Integrity ---
-    console.print("\n[bold]Content Integrity (ECDSA P-256)[/bold]")
+    console.print("\n[bold]Content Integrity (ECDSA)[/bold]")
     ci_raw = pkg.get("content_integrity")
     # Normalise to dict-or-None: a malformed package (e.g.,
     # "content_integrity": "string" or [...]) must not crash audit()
@@ -6100,7 +6086,7 @@ def _audit_impl(
     #                           any redundant content_integrity
     #                           signature is not re-checked here.
     #   "platform"            — server-notarized via the issuer's
-    #                           ECDSA P-256 key. The signing key is
+    #                           ECDSA key (P-256, P-384 or P-521). It is
     #                           published in the issuer's JWKS
     #                           endpoint (`/.well-known/jwks`), and
     #                           older retired keys remain published
@@ -6382,7 +6368,7 @@ def _audit_impl(
             elif pub_pem:
                 pub_key = serialization.load_pem_public_key(pub_pem.encode())
                 sig = base64.b64decode(ci["signature"])
-                pub_key.verify(sig, stored_hash.encode(), ec.ECDSA(hashes.SHA256()))
+                pub_key.verify(sig, stored_hash.encode(), ecdsa_for(pub_key))
                 content_verified = True
                 # Recompute the fingerprint from the public key actually
                 # used for verification, using the same canonical
@@ -7465,10 +7451,12 @@ def _audit_impl(
               help="The platform's ML-DSA-87 public key (PEM, raw, or base64), held "
                    "by the auditor, beside --platform-pubkey: the bundle's "
                    "post-quantum signature is checked against it.")
-@click.option("--require-post-quantum", is_flag=True, default=False, expose_value=False,
+@click.option("--require-post-quantum/--allow-classical", default=True, show_default=True,
+              envvar=REQUIRE_PQ_ENVVAR, expose_value=False,
               callback=lambda _ctx, _param, value: _set_require_post_quantum(value),
-              help="Refuse the bundle unless its manifest carries a verifying "
-                   "ML-DSA-87 signature.")
+              help="By default the bundle is refused unless its manifest carries a "
+                   "verifying ML-DSA-87 signature; --allow-classical accepts one "
+                   f"signed with ECDSA alone (also {REQUIRE_PQ_ENVVAR}=0).")
 @click.option("--recheck", is_flag=True, default=False,
               help="Run Apalache on every certificate and tlapm on every proof.")
 @click.option("--tools", "tools_mode", type=click.Choice(["auto", "local", "image"]),

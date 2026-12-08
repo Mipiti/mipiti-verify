@@ -219,12 +219,14 @@ jobs:
       - name: Re-check a design proof bundle in the pinned tools image
         # The platform's certificate and proof in tests/fixtures/design-bundle,
         # re-checked by Apalache and tlapm in the image design_check_image.json
-        # pins, as a user runs it.
+        # pins, as a user runs it. The fixture is signed with ECDSA alone
+        # (made before the platform signed post-quantum); this step checks
+        # the re-check, so it accepts the classical signature explicitly.
         if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.docs_only != 'true' }}
         run: |
           mipiti-verify design-bundle tests/fixtures/design-bundle/design-proof-bundle.tar.gz \
             --platform-pubkey tests/fixtures/design-bundle/platform-key.pem \
-            --recheck --tools image
+            --allow-classical --recheck --tools image
 
       - name: Formal verification (Python BFS + cross-check)
         # Fail-safe inert skip: RUN unless detect-changes succeeded AND
