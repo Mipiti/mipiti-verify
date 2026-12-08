@@ -133,6 +133,22 @@ def _remediation_hint(text: str, indent: str = "      ") -> None:
     console.print(f"{indent}[dim]Remediation: {text}[/dim]")
 
 
+def _signature_failure(exc: BaseException) -> str:
+    """Why a signature check failed, in words: the cryptography library's
+    InvalidSignature carries no message of its own, so its reason is worded
+    here."""
+    import binascii
+
+    from cryptography.exceptions import InvalidSignature
+
+    if isinstance(exc, InvalidSignature):
+        return "the signature does not match the signed content"
+    if isinstance(exc, (binascii.Error, ValueError)):
+        return "the signature is not well-formed"
+    text = str(exc).strip()
+    return text or "the signature could not be checked"
+
+
 def _capture_stderr(call):
     """Run ``call()`` with ``sys.stderr`` redirected to an in-memory
     buffer.
@@ -1995,6 +2011,52 @@ def _github_output(report: dict, model_title: str | None = None) -> None:
         click.echo("::endgroup::")
 
 
+def _set_require_post_quantum(value: bool) -> None:
+    """``--require-post-quantum``: every post-quantum check this run makes
+    refuses a classically signed artifact (``post_quantum.REQUIRE``)."""
+    from . import post_quantum
+    post_quantum.REQUIRE["on"] = bool(value)
+
+
+#: Each JWKS fetched in this run, by URL: the ECDSA keys are resolved from it,
+#: and the post-quantum companions are read from the same document, so a
+#: report's two signatures are checked against one key set.
+_JWKS_DOCS: dict = {}
+
+
+def _pq_trust_from_jwks(key_url: str):
+    """The post-quantum half of the JWKS this run already fetched from
+    ``key_url`` (the default URL when empty), or None where none was."""
+    from .post_quantum import TrustedKeys
+
+    url = key_url or "https://api.mipiti.io/.well-known/jwks"
+    jwks = _JWKS_DOCS.get(url)
+    return TrustedKeys.from_jwks(jwks, f"the JWKS at {url}") if jwks is not None else None
+
+
+def _print_pq(result, indent: str = "  ") -> bool:
+    """Report a post-quantum check; True when it fails the artifact."""
+    from . import post_quantum as PQ
+
+    label = f"{indent}Post-quantum:    "
+    if result.status == PQ.CLASSICAL:
+        console.print(f"{label}[yellow]CLASSICAL[/yellow] ({result.detail})")
+        return False
+    if result.status == PQ.UNCHECKED:
+        console.print(f"{label}[yellow]NOT CHECKED[/yellow] ({result.detail})")
+        return False
+    if result.status == PQ.DUAL:
+        where = result.key_source
+        if not result.pinned:
+            where += ", named by nothing the ECDSA signature covers"
+        console.print(f"{label}[green]VALID[/green] (ML-DSA-87, key {result.kid[:16]}… "
+                      f"from {where})")
+        return False
+    console.print(f"{label}[red]FAILED: {result.detail}[/red]")
+    _remediation_hint(_HINT_DOC_SIGNATURE_INVALID, indent=indent)
+    return True
+
+
 def _resolve_pubkey_from_jwks(fingerprint: str, key_url: str):
     """Fetch the JWKS at `key_url`, find the JWK whose `kid` matches
     `fingerprint`, and reconstruct an EC public key.
@@ -2010,15 +2072,19 @@ def _resolve_pubkey_from_jwks(fingerprint: str, key_url: str):
     if not key_url:
         key_url = "https://api.mipiti.io/.well-known/jwks"
         console.print(f"  Using default JWKS: {key_url}")
-    try:
-        import httpx
-        from ._tls import tls_context
-        resp = httpx.get(key_url, timeout=10, verify=tls_context())
-        resp.raise_for_status()
-        jwks = resp.json()
-    except httpx.HTTPError as e:
-        console.print(f"  [red]Failed to fetch JWKS: {e}[/red]")
-        raise SystemExit(1)
+    jwks = _JWKS_DOCS.get(key_url)
+    if jwks is None:
+        try:
+            import httpx
+            from ._tls import tls_context
+            resp = httpx.get(key_url, timeout=10, verify=tls_context())
+            resp.raise_for_status()
+            jwks = resp.json()
+        except httpx.HTTPError as e:
+            console.print(f"  [red]Failed to fetch JWKS: {e}[/red]")
+            raise SystemExit(1)
+        if isinstance(jwks, dict):
+            _JWKS_DOCS[key_url] = jwks
 
     jwk = None
     for k in jwks.get("keys", []):
@@ -2171,11 +2237,18 @@ def _resolve_pubkey_from_anchor(
         raise SystemExit(1)
     pub_numbers = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1())
     pub_key = pub_numbers.public_key()
+    # Kept for its post-quantum companion (`_pq_trust_from_anchors`).
+    _ANCHOR_MANIFESTS[manifest["kid"]] = manifest
 
     console.print(
         f"  Anchor verified: SAN matches {expected_san}, manifest kid={manifest['kid'][:16]}..."
     )
     return pub_key, manifest["kid"], anchor_url
+
+
+#: Every anchor manifest verified in this run (against the anchoring
+#: identity), by kid: the post-quantum companions and keys are read from them.
+_ANCHOR_MANIFESTS: dict = {}
 
 
 def _verify_anchor_bundle_bytes(
@@ -2198,6 +2271,41 @@ def _verify_anchor_bundle_bytes(
     over multiple bundles).
     """
     import base64
+
+    manifest = _verified_anchor_manifest(
+        bundle_bytes, expected_san, expected_issuer,
+        sigstore_tuf_url, sigstore_trust_config_path)
+    required = ("kid", "kty", "crv", "x", "y")
+    missing = [k for k in required if k not in manifest]
+    if missing:
+        raise ValueError(f"manifest missing fields: {missing}")
+    if manifest["kty"] != "EC" or manifest["crv"] != "P-256":
+        raise ValueError(
+            f"unexpected key type ({manifest['kty']}/{manifest['crv']}); "
+            "expected EC/P-256"
+        )
+
+    from cryptography.hazmat.primitives.asymmetric import ec
+    try:
+        x = int.from_bytes(base64.urlsafe_b64decode(manifest["x"] + "=="), "big")
+        y = int.from_bytes(base64.urlsafe_b64decode(manifest["y"] + "=="), "big")
+    except Exception as e:
+        raise ValueError(f"manifest x/y not valid base64url: {e}")
+    pub_numbers = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1())
+    return pub_numbers.public_key(), manifest["kid"]
+
+
+def _verified_anchor_manifest(
+    bundle_bytes: bytes,
+    expected_san: str,
+    expected_issuer: str | None,
+    sigstore_tuf_url: str | None = None,
+    sigstore_trust_config_path: str | None = None,
+) -> dict:
+    """An anchor bundle's manifest, once the bundle verifies against the
+    Sigstore trust root and the auditor's SAN pin: of an ECDSA key or of an
+    ML-DSA key (``kty`` ``AKP``). Kept in :data:`_ANCHOR_MANIFESTS`. Raises
+    ValueError on any failure."""
     import json
 
     if not expected_san:
@@ -2241,25 +2349,54 @@ def _verify_anchor_bundle_bytes(
         raise ValueError(f"manifest not valid JSON: {e}")
     if not isinstance(manifest, dict):
         raise ValueError("manifest is not a JSON object")
+    if isinstance(manifest.get("kid"), str):
+        _ANCHOR_MANIFESTS[manifest["kid"]] = manifest
+    return manifest
 
-    required = ("kid", "kty", "crv", "x", "y")
-    missing = [k for k in required if k not in manifest]
-    if missing:
-        raise ValueError(f"manifest missing fields: {missing}")
-    if manifest["kty"] != "EC" or manifest["crv"] != "P-256":
-        raise ValueError(
-            f"unexpected key type ({manifest['kty']}/{manifest['crv']}); "
-            "expected EC/P-256"
-        )
 
-    from cryptography.hazmat.primitives.asymmetric import ec
-    try:
-        x = int.from_bytes(base64.urlsafe_b64decode(manifest["x"] + "=="), "big")
-        y = int.from_bytes(base64.urlsafe_b64decode(manifest["y"] + "=="), "big")
-    except Exception as e:
-        raise ValueError(f"manifest x/y not valid base64url: {e}")
-    pub_numbers = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1())
-    return pub_numbers.public_key(), manifest["kid"]
+def _pq_trust_from_anchors(ecdsa_kid: str, *, snapshot_dir: str | None = None,
+                           anchor_url: str | None = None, expected_san: str = "",
+                           expected_issuer: str | None = None,
+                           sigstore_tuf_url: str | None = None,
+                           sigstore_trust_config_path: str | None = None):
+    """The post-quantum half of the anchors trusted, for ``ecdsa_kid``: its
+    anchor's ``pq_companion`` and that companion's own anchor, from the
+    snapshot directory, or from ``anchor_url`` with the companion's kid in
+    place of the ECDSA key's. An anchor that cannot be read or verified is
+    skipped; a companion named and not found leaves its key unresolved, so
+    the check fails rather than accepting the artifact without it."""
+    import glob
+    import os.path
+
+    from .post_quantum import TrustedKeys
+
+    companion = (_ANCHOR_MANIFESTS.get(ecdsa_kid) or {}).get("pq_companion")
+    if isinstance(companion, str) and companion and companion not in _ANCHOR_MANIFESTS:
+        sources = []
+        if snapshot_dir:
+            sources = sorted(glob.glob(os.path.join(snapshot_dir, "*.sigstore")))
+        elif anchor_url and ecdsa_kid in anchor_url:
+            sources = [anchor_url.replace(ecdsa_kid, companion)]
+        for source in sources:
+            try:
+                if os.path.isfile(source):
+                    with open(source, "rb") as fh:
+                        data = fh.read()
+                else:
+                    import httpx
+
+                    from ._tls import tls_context
+                    resp = httpx.get(source, timeout=15, verify=tls_context())
+                    resp.raise_for_status()
+                    data = resp.content
+                _verified_anchor_manifest(data, expected_san, expected_issuer,
+                                          sigstore_tuf_url, sigstore_trust_config_path)
+            except Exception:  # noqa: BLE001 -- an unreadable anchor names nothing
+                continue
+            if companion in _ANCHOR_MANIFESTS:
+                break
+    return TrustedKeys.from_anchor_manifests(list(_ANCHOR_MANIFESTS.values()),
+                                             "the signing-key anchors")
 
 
 def _resolve_pubkey_from_rekor_snapshot(
@@ -2361,6 +2498,7 @@ def _audit_html_report(
     key_url: str,
     pre_resolved=None,
     snapshot_resolver=None,
+    pq_trust=None,
 ) -> None:
     """Verify a signed HTML report.
 
@@ -2378,6 +2516,12 @@ def _audit_html_report(
     fully offline / air-gapped review. Takes precedence over
     `pre_resolved` and JWKS lookup; cannot be combined with the
     URL-based anchor path (mutually exclusive at the audit() entry).
+
+    `pq_trust` is the post-quantum half of the key set trusted
+    (`post_quantum.TrustedKeys`): the anchors' when they were used, else
+    the JWKS the ECDSA key was resolved from. The report's ML-DSA-87
+    signature is required wherever it pairs the signing key with a
+    companion (`post_quantum.check`).
     """
     import base64
     import hashlib
@@ -2431,6 +2575,8 @@ def _audit_html_report(
             raise SystemExit(1)
     else:
         pub_key, _, _ = _resolve_pubkey_from_jwks(fingerprint, key_url)
+        if pq_trust is None:
+            pq_trust = _pq_trust_from_jwks(key_url)
 
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.hazmat.primitives import hashes
@@ -2440,8 +2586,27 @@ def _audit_html_report(
         console.print("  Signature:       [green]VALID[/green]")
         console.print("  Document has not been modified since the platform generated it.")
     except Exception as e:
-        console.print(f"  Signature:       [red]INVALID — {e}[/red]")
+        console.print(f"  Signature:       [red]INVALID: {_signature_failure(e)}[/red]")
         _remediation_hint(_HINT_DOC_SIGNATURE_INVALID, indent="  ")
+        raise SystemExit(1)
+
+    # The ML-DSA-87 signature, in a comment the ECDSA signature covers, over
+    # every byte before it.
+    from . import post_quantum as PQ
+    if callable(pq_trust):
+        pq_trust = pq_trust(fingerprint)
+    pq_match = re.search(
+        r"\n<!-- mipiti-report-signature-post-quantum:([A-Za-z0-9-]+):([a-f0-9]+):"
+        r"([A-Za-z0-9+/=]+) -->$",
+        signed_content,
+    )
+    if pq_match:
+        pq = PQ.check(signed_content[:pq_match.start()].encode("utf-8"),
+                      ecdsa_kid=fingerprint, signature_b64=pq_match.group(3),
+                      kid=pq_match.group(2), algorithm=pq_match.group(1), trusted=pq_trust)
+    else:
+        pq = PQ.check(signed_content.encode("utf-8"), ecdsa_kid=fingerprint, trusted=pq_trust)
+    if _print_pq(pq):
         raise SystemExit(1)
 
     console.print("\n[green bold]Report integrity verified.[/green bold]\n")
@@ -2455,6 +2620,10 @@ def _audit_html_report(
 _PDF_SIG_START = b"\n%MIPITI_PDFSIG_v1{"
 _PDF_SIG_END = b"}MIPITI_PDFSIG_END\n"
 _PDF_SIG_PAYLOAD_LEN = 1024
+# The ML-DSA-87 signature over every byte before it, laid immediately before
+# the ECDSA block, which covers it.
+_PDF_PQ_START = b"\n%MIPITI_PQSIG_v1{"
+_PDF_PQ_END = b"}MIPITI_PQSIG_END\n"
 
 # Audit envelope embedded in PDFs that need to support identity-pinning
 # flags. Producer gzips + base64-encodes the JSON audit envelope (the
@@ -2508,6 +2677,7 @@ def _audit_pdf_report(
     key_url: str,
     pre_resolved=None,
     snapshot_resolver=None,
+    pq_trust=None,
 ):
     """Verify a signed PDF report (byte-range scheme).
 
@@ -2583,6 +2753,8 @@ def _audit_pdf_report(
             raise SystemExit(1)
     else:
         pub_key, _, _ = _resolve_pubkey_from_jwks(fingerprint, key_url)
+        if pq_trust is None:
+            pq_trust = _pq_trust_from_jwks(key_url)
 
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.hazmat.primitives import hashes
@@ -2592,8 +2764,30 @@ def _audit_pdf_report(
         console.print("  Signature:       [green]VALID[/green]")
         console.print("  PDF has not been modified since the platform generated it.")
     except Exception as e:
-        console.print(f"  Signature:       [red]INVALID — {e}[/red]")
+        console.print(f"  Signature:       [red]INVALID: {_signature_failure(e)}[/red]")
         _remediation_hint(_HINT_DOC_SIGNATURE_INVALID, indent="  ")
+        raise SystemExit(1)
+
+    # The ML-DSA-87 block, inside what the ECDSA signature covers, signs every
+    # byte before it: `<algorithm>:<fingerprint>:<base64 signature>`.
+    from . import post_quantum as PQ
+    if callable(pq_trust):
+        pq_trust = pq_trust(fingerprint)
+    pq_start = pdf_bytes.rfind(_PDF_PQ_START, 0, start_idx)
+    pq_end = pdf_bytes.find(_PDF_PQ_END, pq_start) if pq_start >= 0 else -1
+    if pq_start >= 0 and pq_end >= 0 and pq_end + len(_PDF_PQ_END) == start_idx:
+        try:
+            algorithm, pq_kid, pq_sig = pdf_bytes[
+                pq_start + len(_PDF_PQ_START):pq_end].decode("ascii").split(":", 2)
+        except (UnicodeDecodeError, ValueError):
+            console.print("  Post-quantum:    [red]FAILED: the ML-DSA-87 block is "
+                          "malformed[/red]")
+            raise SystemExit(1)
+        pq = PQ.check(pdf_bytes[:pq_start], ecdsa_kid=fingerprint, signature_b64=pq_sig,
+                      kid=pq_kid, algorithm=algorithm, trusted=pq_trust)
+    else:
+        pq = PQ.check(pdf_bytes[:start_idx], ecdsa_kid=fingerprint, trusted=pq_trust)
+    if _print_pq(pq):
         raise SystemExit(1)
 
     console.print("\n[green bold]Report integrity verified.[/green bold]\n")
@@ -3168,6 +3362,7 @@ def _verify_audit_pack_manifest(
     ci: dict,
     key_url: str = "",
     platform_pubkey=None,
+    pq_trust=None,
 ) -> tuple[bool, bool]:
     """Verify the signed audit-pack manifest (Option β).
 
@@ -3193,6 +3388,12 @@ def _verify_audit_pack_manifest(
     by ``manifest_key_fingerprint``, never by blind fallback to the
     run's key; ``key_url`` and ``platform_pubkey`` feed the resolution
     chain (see the step-2 comment below).
+
+    Where the platform also signs with ML-DSA-87, the manifest names that
+    key (``post_quantum``) and ``manifest_pq_signature`` signs the same
+    ``manifest_hash``; both must verify (``post_quantum.check``, against
+    ``pq_trust`` where the auditor holds a key set, else the package's own
+    copy of the key the manifest names).
 
     The manifest signature is a *complement* to the legacy ``signature``
     — both are emitted by current backends during the
@@ -3376,6 +3577,30 @@ def _verify_audit_pack_manifest(
         )
         return (True, False)
     console.print("  Signature:       [green]VALID[/green]")
+
+    # The ML-DSA-87 signature over the same manifest_hash. The manifest the
+    # ECDSA signature covers names its key (`post_quantum`), so a package
+    # whose ML-DSA signature was stripped fails against its own manifest.
+    from . import post_quantum as PQ
+
+    def _text(name: str) -> str:
+        value = ci.get(name, "")
+        return value if isinstance(value, str) else ""
+
+    if callable(pq_trust):
+        pq_trust = pq_trust(manifest_kfp)
+    if pq_trust is None:
+        # The JWKS this run fetched, if it fetched one; never a fetch of its own.
+        pq_trust = _pq_trust_from_jwks(key_url)
+    pq = PQ.check(
+        manifest_hash.encode(), ecdsa_kid=manifest_kfp,
+        signature_b64=_text("manifest_pq_signature"),
+        kid=_text("manifest_pq_key_fingerprint"),
+        named=manifest.get("post_quantum") if "post_quantum" in manifest else None,
+        trusted=pq_trust, embedded_key_b64=_text("manifest_pq_public_key"),
+    )
+    if _print_pq(pq):
+        return (True, False)
 
     # Step 3 — for every section the manifest claims, recompute the
     # canonical hash of the matching pack key and compare. A mismatch
@@ -3693,6 +3918,75 @@ def _verify_run_sigstore_bundle(
         return (False, str(e))
 
 
+def _read_pq_public_key(path: str) -> bytes:
+    """An ML-DSA-87 public key from a file: PEM (SubjectPublicKeyInfo), raw
+    bytes, or the raw key in base64 or base64url (as the JWKS publishes
+    it). Raises ValueError when it is none of these."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+
+    from .post_quantum import _b64
+
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if data.lstrip().startswith(b"-----BEGIN"):
+        key = serialization.load_pem_public_key(data)
+        if not isinstance(key, mldsa.MLDSA87PublicKey):
+            raise ValueError("the PEM key is not an ML-DSA-87 key")
+        return key.public_bytes_raw()
+    candidates = [data]
+    try:
+        candidates.append(_b64(data.decode("ascii")))
+    except (UnicodeDecodeError, ValueError):
+        pass
+    for raw in candidates:
+        try:
+            return mldsa.MLDSA87PublicKey.from_public_bytes(raw).public_bytes_raw()
+        except ValueError:
+            continue
+    raise ValueError("not an ML-DSA-87 public key (PEM, raw, or base64)")
+
+
+def _fingerprint_of_key(public_key) -> str:
+    """The hex SHA-256 of an EC public key's DER SubjectPublicKeyInfo: the
+    fingerprint the platform names its ECDSA keys by."""
+    import hashlib as _hashlib
+
+    from cryptography.hazmat.primitives import serialization
+
+    return _hashlib.sha256(public_key.public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo)).hexdigest()
+
+
+def _run_pq_failure(ci: dict, signed_hash: str, ecdsa_kid: str, key_url: str,
+                    field: str = "signature", pq_trust=None) -> str:
+    """Why a run's ML-DSA-87 signature over ``signed_hash`` (its
+    ``post_quantum`` block's ``field``) fails, or ``""`` where it verifies or
+    nothing requires one. Checked against ``pq_trust`` (a key set, or a
+    function of the ECDSA kid giving one), else the JWKS this run fetched,
+    where it fetched one, else the run's own copy of the key."""
+    from . import post_quantum as PQ
+
+    if callable(pq_trust):
+        pq_trust = pq_trust(ecdsa_kid)
+    if pq_trust is None:
+        pq_trust = _pq_trust_from_jwks(key_url)
+
+    block = ci.get("post_quantum")
+    block = block if isinstance(block, dict) else {}
+
+    def _text(name: str) -> str:
+        value = block.get(name, "")
+        return value if isinstance(value, str) else ""
+
+    result = PQ.check(signed_hash.encode("utf-8"), ecdsa_kid=ecdsa_kid,
+                      signature_b64=_text(field), kid=_text("key_fingerprint"),
+                      algorithm=_text("algorithm"), trusted=pq_trust,
+                      embedded_key_b64=_text("public_key"))
+    return f"post-quantum signature: {result.detail}" if result.failed else ""
+
+
 def _verify_contributing_runs(
     runs: list,
     envelope_assertion_ids: set,
@@ -3703,6 +3997,7 @@ def _verify_contributing_runs(
     expected_issuer: str | None,
     sigstore_tuf_url: str | None,
     sigstore_trust_config_path: str | None,
+    pq_trust=None,
 ) -> dict:
     """Verify each ``contributing_runs`` entry independently and
     reconstruct the report's verification state from the verified runs.
@@ -3908,6 +4203,17 @@ def _verify_contributing_runs(
                         f"signature INVALID over results_hash ({e}).",
                         _HINT_RUN_TAMPER,
                     ))
+            if signature_ok:
+                # The platform's ML-DSA-87 signature over the same hash,
+                # required wherever the trusted key set pairs this run's
+                # ECDSA key with a companion.
+                pq_failure = _run_pq_failure(
+                    rci, results_hash, _fingerprint_of_key(pub_key), key_url,
+                    pq_trust=pq_trust)
+                if pq_failure:
+                    signature_ok = False
+                    tamper = True
+                    notes.append((pq_failure, _HINT_RUN_TAMPER))
 
         # 3. Sigstore bundle — canonical trust anchor when present.
         # Binding is against the run entry's bundle_bind_hash (the
@@ -4286,6 +4592,33 @@ def _verify_contributing_runs(
     ),
 )
 @click.option(
+    "--platform-pq-pubkey",
+    "platform_pq_pubkey_path",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False),
+    help=(
+        "Path to the platform's ML-DSA-87 public key (PEM, raw, or base64 as "
+        "the JWKS publishes it), held by the auditor: the post-quantum "
+        "companion of the --platform-pubkey key. Every signature by that key "
+        "is then required to carry an ML-DSA-87 signature by this one, with "
+        "no JWKS or anchor consulted. Wins over the anchors and the JWKS."
+    ),
+)
+@click.option(
+    "--require-post-quantum",
+    is_flag=True,
+    default=False,
+    expose_value=False,
+    callback=lambda _ctx, _param, value: _set_require_post_quantum(value),
+    help=(
+        "Refuse every platform signature that does not carry a verifying "
+        "ML-DSA-87 signature, including artifacts signed before the platform "
+        "held a post-quantum key: such an artifact is protected by ECDSA "
+        "alone, which a break of ECDSA could forge under a key retired before "
+        "the cutover."
+    ),
+)
+@click.option(
     "--rekor-anchor",
     "rekor_anchor_url",
     default=None,
@@ -4452,6 +4785,7 @@ def audit(
     expected_workspace_key_fingerprint: str | None,
     expected_customer_key_path: str | None,
     platform_pubkey_path: str | None,
+    platform_pq_pubkey_path: str | None,
     rekor_anchor_url: str | None,
     expected_anchor_identity: str | None,
     expected_anchor_issuer: str | None,
@@ -4545,6 +4879,7 @@ def audit(
             expected_workspace_key_fingerprint=expected_workspace_key_fingerprint,
             expected_customer_key_path=expected_customer_key_path,
             platform_pubkey_path=platform_pubkey_path,
+            platform_pq_pubkey_path=platform_pq_pubkey_path,
             rekor_anchor_url=rekor_anchor_url,
             expected_anchor_identity=expected_anchor_identity,
             expected_anchor_issuer=expected_anchor_issuer,
@@ -4591,9 +4926,13 @@ def _audit_impl(
     require_recheck: bool = False,
     recheck_timeout: int = 600,
     tools_mode: str = "local",
+    platform_pq_pubkey_path: str | None = None,
 ) -> None:
     """Audit-command implementation. See ``audit`` for the contract;
     ``render`` selects between the summary and full output modes."""
+    # The key sets read are this audit's alone.
+    _JWKS_DOCS.clear()
+    _ANCHOR_MANIFESTS.clear()
     # Resolve --ci-identity-from-env to an explicit SAN. Precedence:
     # explicit flag (or MIPITI_VERIFY_CI_IDENTITY env var) > auto-derive
     # flag > none. When both are set we surface a notice on divergence
@@ -4764,6 +5103,34 @@ def _audit_impl(
             )
             raise SystemExit(2)
 
+    # The post-quantum half of the key set the auditor trusts: an ML-DSA-87
+    # key they hold (--platform-pq-pubkey, the companion of the
+    # --platform-pubkey they hold beside it), else the anchors when anchors
+    # resolve the ECDSA key, else the JWKS the ECDSA keys come from (read
+    # where each check runs, from the document already fetched).
+    pq_trust = None
+    if platform_pq_pubkey_path:
+        from .post_quantum import TrustedKeys
+        try:
+            pq_raw = _read_pq_public_key(platform_pq_pubkey_path)
+        except ValueError as _pq_err:
+            console.print(f"[red]Error:[/red] --platform-pq-pubkey: {_pq_err}")
+            raise SystemExit(2)
+        pq_trust = TrustedKeys.pinned(
+            pq_raw,
+            _fingerprint_of_key(explicit_platform_pubkey)
+            if explicit_platform_pubkey is not None else "",
+            "--platform-pq-pubkey")
+    elif rekor_anchor_url or rekor_entry_snapshot_dir:
+        def pq_trust(ecdsa_kid: str):
+            return _pq_trust_from_anchors(
+                ecdsa_kid, snapshot_dir=rekor_entry_snapshot_dir,
+                anchor_url=rekor_anchor_url,
+                expected_san=expected_anchor_identity or "",
+                expected_issuer=expected_anchor_issuer,
+                sigstore_tuf_url=sigstore_tuf_url,
+                sigstore_trust_config_path=sigstore_trust_config_path)
+
     import hashlib
     import base64
 
@@ -4815,6 +5182,7 @@ def _audit_impl(
             pdf_bytes, key_url,
             pre_resolved=anchor_pre_resolved,
             snapshot_resolver=snapshot_resolver,
+            pq_trust=pq_trust,
         )
 
         envelope = _extract_pdf_audit_envelope(pdf_bytes)
@@ -4936,6 +5304,7 @@ def _audit_impl(
             content, key_url,
             pre_resolved=anchor_pre_resolved,
             snapshot_resolver=snapshot_resolver,
+            pq_trust=pq_trust,
         )
         return
 
@@ -5286,6 +5655,12 @@ def _audit_impl(
                                     f"(verified against {bb_pub_source}) "
                                     f"— {bb_err}"
                                 )
+                            bb_pq_failure = _run_pq_failure(
+                                ci, bundle_bind_hash_raw, _fingerprint_of_key(bb_pub),
+                                key_url, field="bundle_bind_signature",
+                                pq_trust=pq_trust)
+                            if bb_pq_failure:
+                                raise ValueError(f"bundle binding's {bb_pq_failure}")
                         provenance_verified = True
                         console.print("  Bundle signature: [green]VERIFIED[/green]")
                         console.print("  Rekor inclusion:  [green]VERIFIED[/green] (Merkle proof checked)")
@@ -5637,6 +6012,7 @@ def _audit_impl(
                 if explicit_platform_pubkey is not None
                 else pdf_resolved_pubkey
             ),
+            pq_trust=pq_trust,
         )
         if manifest_present and not manifest_verified:
             has_failure = True
@@ -6025,6 +6401,13 @@ def _audit_impl(
                 claimed_fp = ci.get("key_fingerprint", "")
                 console.print(f"  Key fingerprint: {computed_fp}")
                 console.print("  Signature:       [green]VALID[/green]")
+                # The platform's ML-DSA-87 signature over the same hash.
+                ci_pq_failure = _run_pq_failure(ci, stored_hash, computed_fp, key_url,
+                                                pq_trust=pq_trust)
+                if ci_pq_failure:
+                    content_verified = False
+                    console.print(f"  Post-quantum:    [red]FAILED: {ci_pq_failure}[/red]")
+                    has_failure = True
                 if claimed_fp and claimed_fp != computed_fp:
                     console.print(
                         f"  Fingerprint:     [red]CLAIM MISMATCH[/red] "
@@ -6072,7 +6455,7 @@ def _audit_impl(
                     )
                     has_failure = True
         except Exception as e:
-            console.print(f"  Signature:       [red]INVALID — {e}[/red]")
+            console.print(f"  Signature:       [red]INVALID: {_signature_failure(e)}[/red]")
             _remediation_hint(_HINT_RUN_TAMPER, indent="  ")
             has_failure = True
     else:
@@ -6424,6 +6807,7 @@ def _audit_impl(
             expected_issuer=expected_issuer,
             sigstore_tuf_url=sigstore_tuf_url,
             sigstore_trust_config_path=sigstore_trust_config_path,
+            pq_trust=pq_trust,
         )
         if run_prov["failed"]:
             has_failure = True
@@ -7076,6 +7460,15 @@ def _audit_impl(
               type=click.Path(exists=True, dir_okay=False),
               help="PEM public key of the platform, held by the auditor, used "
                    "instead of the JWKS.")
+@click.option("--platform-pq-pubkey", "platform_pq_pubkey_path", default=None,
+              type=click.Path(exists=True, dir_okay=False),
+              help="The platform's ML-DSA-87 public key (PEM, raw, or base64), held "
+                   "by the auditor, beside --platform-pubkey: the bundle's "
+                   "post-quantum signature is checked against it.")
+@click.option("--require-post-quantum", is_flag=True, default=False, expose_value=False,
+              callback=lambda _ctx, _param, value: _set_require_post_quantum(value),
+              help="Refuse the bundle unless its manifest carries a verifying "
+                   "ML-DSA-87 signature.")
 @click.option("--recheck", is_flag=True, default=False,
               help="Run Apalache on every certificate and tlapm on every proof.")
 @click.option("--tools", "tools_mode", type=click.Choice(["auto", "local", "image"]),
@@ -7098,8 +7491,9 @@ def _audit_impl(
 @click.option("--timeout", "recheck_timeout", default=600, type=int, show_default=True,
               help="Seconds allowed for each Apalache check and each tlapm run.")
 def design_bundle(bundle_file: str, key_url: str, platform_pubkey_path: str | None,
-                  recheck: bool, tools_mode: str, image: str, jobs: int, sample: int,
-                  seed: int | None, recheck_timeout: int) -> None:
+                  platform_pq_pubkey_path: str | None, recheck: bool, tools_mode: str,
+                  image: str, jobs: int, sample: int, seed: int | None,
+                  recheck_timeout: int) -> None:
     """Verify a design proof bundle, and re-check its certificates and proofs.
 
     Checks the platform's signature over the manifest, every file against
@@ -7130,6 +7524,7 @@ def design_bundle(bundle_file: str, key_url: str, platform_pubkey_path: str | No
         console.print(f"[red]Not a design proof bundle: {e}[/red]")
         sys.exit(1)
 
+    _JWKS_DOCS.clear()
     trusted = None
     if platform_pubkey_path:
         from cryptography.hazmat.primitives import serialization
@@ -7140,6 +7535,21 @@ def design_bundle(bundle_file: str, key_url: str, platform_pubkey_path: str | No
     elif fp:
         trusted, _, used = _resolve_pubkey_from_jwks(fp, key_url)
         console.print(f"  Platform key:    {fp[:16]}... from {used}")
+    # The post-quantum key the auditor holds, else the JWKS's companions (no
+    # fetch of its own), else the bundle's copy of the key its manifest names.
+    pq_trust = None
+    if platform_pq_pubkey_path:
+        from .post_quantum import TrustedKeys
+        try:
+            pq_trust = TrustedKeys.pinned(
+                _read_pq_public_key(platform_pq_pubkey_path),
+                DB.fingerprint(trusted) if trusted is not None else "",
+                "--platform-pq-pubkey")
+        except ValueError as e:
+            console.print(f"[red]--platform-pq-pubkey: {e}[/red]")
+            sys.exit(2)
+    else:
+        pq_trust = _pq_trust_from_jwks(key_url)
 
     tools = None
     if recheck:
@@ -7148,13 +7558,16 @@ def design_bundle(bundle_file: str, key_url: str, platform_pubkey_path: str | No
             console.print(f"  [yellow]{why}[/yellow]")
 
     result = DB.check(bundle, trusted, recheck=recheck, tools=tools,
-                      timeout=float(recheck_timeout), jobs=jobs, sample=sample, seed=seed)
+                      timeout=float(recheck_timeout), jobs=jobs, sample=sample, seed=seed,
+                      pq_trust=pq_trust)
     m = result.manifest
     console.print(f"\n[bold]Design proof bundle[/bold] {m.get('title', '')!s} "
                   f"(model {m.get('model_id', '?')} v{m.get('model_version', '?')}, "
                   f"{m.get('status', '?')})")
     if result.key_fingerprint:
         console.print(f"  Signed by:       {result.key_fingerprint[:16]}...")
+    if result.post_quantum is not None and not result.post_quantum.failed:
+        _print_pq(result.post_quantum)
     cov = result.coverage
     if cov:
         console.print(f"  Obligations:     {cov['obligations']}: {cov['proved']} proved, "
