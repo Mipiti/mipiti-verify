@@ -3190,9 +3190,8 @@ class TestRekorAnchor:
         assert "Report integrity verified" in result.output
 
     def test_anchor_manifest_wrong_curve_fails(self, tmp_path):
-        """Anchor manifest with a non-P-256 curve is rejected — keeps
-        the verifier from accidentally accepting future-keyed manifests
-        that the rest of the pipeline can't actually verify."""
+        """An anchor manifest naming a curve its coordinates are not on is
+        rejected: a P-256 key's x/y declared as P-384 is no P-384 point."""
         key = self._key_pair()
         fp = self._key_fingerprint(key)
         x, y = self._key_to_jwk_fields(key)
@@ -3215,7 +3214,7 @@ class TestRekorAnchor:
                 "https://github.com/Mipiti/mipiti/.github/workflows/anchor-signing-key.yml@refs/heads/main",
             ])
         assert result.exit_code == 1
-        assert "expected EC/P-256" in result.output
+        assert "Anchor manifest's key is not usable" in result.output
 
 
 class TestRekorEntrySnapshot(TestRekorAnchor):
@@ -6060,7 +6059,7 @@ class TestAuditSummaryMode:
         result = CliRunner().invoke(main, ["audit", path])
         assert result.exit_code == 0
         out = result.output
-        assert "Content Integrity (ECDSA P-256)" in out
+        assert "Content Integrity (ECDSA)" in out
         assert "Signature:" in out
         assert out.index("Verdict:") < out.index("Content Integrity")
 

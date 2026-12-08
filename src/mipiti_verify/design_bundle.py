@@ -182,19 +182,23 @@ def embedded_fingerprint(bundle: Bundle) -> str:
 
 def _check_signature(bundle: Bundle, trusted_key, result: Result, pq_trust=None) -> None:
     from cryptography.exceptions import InvalidSignature
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives import serialization
+
+    from .ecdsa_curves import bundle_algorithm, ecdsa_for
 
     sig = bundle.signature
-    if sig.get("algorithm") != "ECDSA-P256-SHA256" or sig.get("signed") != "manifest.json":
-        result.problems.append("signature.json is not an ECDSA P-256 signature of "
-                               "manifest.json")
-        return
     try:
         embedded = serialization.load_pem_public_key(str(sig.get("public_key_pem")).encode())
         der = base64.b64decode(str(sig.get("signature_der_b64")), validate=True)
+        algorithm = bundle_algorithm(embedded)
     except (ValueError, TypeError) as e:
         result.problems.append(f"signature.json cannot be read: {e}")
+        return
+    # The curve the key is of names the one algorithm its signature is checked
+    # under (ECDSA-P256-SHA256, -P384-SHA384 or -P521-SHA512).
+    if sig.get("algorithm") != algorithm or sig.get("signed") != "manifest.json":
+        result.problems.append(f"signature.json is not an {algorithm} signature of "
+                               "manifest.json")
         return
     result.key_fingerprint = fingerprint(embedded)
     if result.key_fingerprint != sig.get("key_fingerprint"):
@@ -204,7 +208,7 @@ def _check_signature(bundle: Bundle, trusted_key, result: Result, pq_trust=None)
         result.problems.append("the manifest is signed by a key other than the platform's")
         return
     try:
-        trusted_key.verify(der, bundle.files["manifest.json"], ec.ECDSA(hashes.SHA256()))
+        trusted_key.verify(der, bundle.files["manifest.json"], ecdsa_for(trusted_key))
     except InvalidSignature:
         result.problems.append("the signature does not verify over manifest.json")
         return
