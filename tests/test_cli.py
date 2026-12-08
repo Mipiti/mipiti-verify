@@ -2805,6 +2805,8 @@ class TestAuditPdfReport:
             ])
         assert result.exit_code == 1
         assert "INVALID" in result.output
+        # The reason is said: the library's InvalidSignature carries none.
+        assert "does not match the signed content" in " ".join(result.output.split())
         # No Python traceback even though the signature failed to verify.
         assert "Traceback" not in result.output
 

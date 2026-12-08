@@ -133,6 +133,22 @@ def _remediation_hint(text: str, indent: str = "      ") -> None:
     console.print(f"{indent}[dim]Remediation: {text}[/dim]")
 
 
+def _signature_failure(exc: BaseException) -> str:
+    """Why a signature check failed, in words: the cryptography library's
+    InvalidSignature carries no message of its own, so its reason is worded
+    here."""
+    import binascii
+
+    from cryptography.exceptions import InvalidSignature
+
+    if isinstance(exc, InvalidSignature):
+        return "the signature does not match the signed content"
+    if isinstance(exc, (binascii.Error, ValueError)):
+        return "the signature is not well-formed"
+    text = str(exc).strip()
+    return text or "the signature could not be checked"
+
+
 def _capture_stderr(call):
     """Run ``call()`` with ``sys.stderr`` redirected to an in-memory
     buffer.
@@ -2570,7 +2586,7 @@ def _audit_html_report(
         console.print("  Signature:       [green]VALID[/green]")
         console.print("  Document has not been modified since the platform generated it.")
     except Exception as e:
-        console.print(f"  Signature:       [red]INVALID — {e}[/red]")
+        console.print(f"  Signature:       [red]INVALID: {_signature_failure(e)}[/red]")
         _remediation_hint(_HINT_DOC_SIGNATURE_INVALID, indent="  ")
         raise SystemExit(1)
 
@@ -2748,7 +2764,7 @@ def _audit_pdf_report(
         console.print("  Signature:       [green]VALID[/green]")
         console.print("  PDF has not been modified since the platform generated it.")
     except Exception as e:
-        console.print(f"  Signature:       [red]INVALID — {e}[/red]")
+        console.print(f"  Signature:       [red]INVALID: {_signature_failure(e)}[/red]")
         _remediation_hint(_HINT_DOC_SIGNATURE_INVALID, indent="  ")
         raise SystemExit(1)
 
@@ -6439,7 +6455,7 @@ def _audit_impl(
                     )
                     has_failure = True
         except Exception as e:
-            console.print(f"  Signature:       [red]INVALID — {e}[/red]")
+            console.print(f"  Signature:       [red]INVALID: {_signature_failure(e)}[/red]")
             _remediation_hint(_HINT_RUN_TAMPER, indent="  ")
             has_failure = True
     else:
