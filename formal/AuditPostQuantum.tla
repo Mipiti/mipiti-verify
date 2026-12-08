@@ -19,10 +19,13 @@
 (*    the auditor's setting --require-post-quantum (on by default) or      *)
 (*    --allow-classical;                                                   *)
 (*                                                                         *)
-(*  - an audit package under the auditor's pin of a workspace's companion  *)
-(*    (--expected-workspace-pq-key): every run row of the package, the     *)
-(*    latest and each contributing one, keyless, workspace-signed or a     *)
-(*    customer DSSE bundle, against the pin.                               *)
+(*  - an audit package, a latest run and a contributing run, keyless,      *)
+(*    workspace-signed or a customer DSSE bundle, as the audit command     *)
+(*    accepts it: each row's own check (a DSSE row's bundle against the    *)
+(*    pinned customer key, then the row's post-quantum check, paired by    *)
+(*    the platform's key set or, for a workspace-signed row, by the pin),  *)
+(*    composed with the auditor's pin of the workspace's companion         *)
+(*    (--expected-workspace-pq-key) on every row.                          *)
 (*                                                                         *)
 (* Who made a signature is the ground truth (`sigBy`, `sigOver`); what     *)
 (* the verifier reads are the claims (`kid`, `embedded`, `named`, the      *)
@@ -33,9 +36,10 @@
 (*                                                                         *)
 (* `Mutant` names a guard a regression drops ("none" for the shipped       *)
 (* verifier); each mutant must break the property it guards, which CI      *)
-(* checks. `tests/test_spec_invariants.py` and                             *)
-(* `formal/check_post_quantum.py` drive the shipped code through every     *)
-(* state below and require its verdict to equal `Accept` / `PinAccept`.    *)
+(* checks. `formal/check_post_quantum.py` drives the shipped functions     *)
+(* through every state below and requires their verdict to equal `Accept`  *)
+(* and `PinOK`; `tests/test_spec_invariants.py` audits packages through    *)
+(* the audit command and requires its verdict to be `PackageAccept`.       *)
 (* `AuditPostQuantumProofs.tla` proves the properties for the shipped      *)
 (* verifier.                                                               *)
 (***************************************************************************)
@@ -104,20 +108,68 @@ Accept(a) ==
     ELSE Status(a) # "failed"
 
 (***************************************************************************)
-(* An audit package under the workspace companion pin.                     *)
+(* An audit package: a latest run and a contributing run, under the        *)
+(* auditor's settings.                                                     *)
+(*                                                                         *)
+(* A row is workspace-signed, a customer DSSE bundle, or one the workspace *)
+(* key did not sign ("keyless": keyless, or notarized by the platform      *)
+(* alone; the post-quantum checks treat them alike). The auditor holds or  *)
+(* not the platform's key set pairing the run key with its companion       *)
+(* (`pairing`), pins or not the workspace's companion (`pin`), requires    *)
+(* post-quantum signatures or not (`require`), and pins or not the         *)
+(* customer's DSSE key (`custKey`).                                        *)
 (***************************************************************************)
 RowIds == {"latest", "contributing"}
 Kinds  == {"keyless", "workspace", "cdsse"}
 
 Rows == [
     kind  : Kinds,
-    sigBy : OptKey,               \* who made the row's ML-DSA signature
-    over  : {"own", "other"},     \* over its own results hash (PAE), or another's
-    claim : OptKey,               \* the key the row says signed it, and carries
-    ws    : {"pinned", "other"}   \* the workspace the package's unsigned fields name
+    sigBy : OptKey,                \* who made the row's ML-DSA signature
+    over  : {"own", "other"},      \* over its own results hash (PAE), or another's
+    claim : OptKey,                \* the key the row says signed it, and carries
+    dsse  : {"valid", "invalid"},  \* a DSSE row: its ECDSA signature over its PAE,
+                                   \* by the pinned customer key, bound to the run
+    ws    : {"pinned", "other"}    \* the workspace the package's unsigned fields name
 ]
 
-Packages == [pin : BOOLEAN, rows : [RowIds -> Rows]]
+\* Only a DSSE row has a DSSE signature.
+RowSpace == {r \in Rows : r.kind # "cdsse" => r.dsse = "valid"}
+
+Auditors == [pin : BOOLEAN, pairing : BOOLEAN, require : BOOLEAN, custKey : BOOLEAN]
+
+Packages == [aud : Auditors, rows : [RowIds -> RowSpace]]
+
+\* A workspace-signed row whose run key the platform's key set does not
+\* pair is paired with the pinned companion: the pin is the key set the
+\* auditor holds for that workspace (`cli._run_pq_failure`, workspace_pin).
+PairedByPin(r, aud) == aud.pin /\ r.kind = "workspace" /\ ~M("pin_not_paired")
+
+\* The artifact a row's own post-quantum check reads: a DSSE row's bundle
+\* (step 5 of its verification, paired with the pin), any other row's
+\* `post_quantum` record (paired by the key set, or by the pin).
+RowArtifact(r, aud) ==
+    LET trusted == IF r.kind = "cdsse" THEN aud.pin
+                   ELSE aud.pairing \/ PairedByPin(r, aud)
+    IN [require   |-> aud.require,
+        trusted   |-> trusted,
+        companion |-> IF trusted THEN KP ELSE NOKEY,
+        holds     |-> r.kind # "cdsse" /\ aud.pairing,
+        named     |-> NOKEY,
+        sigBy     |-> r.sigBy,
+        sigOver   |-> IF r.over = "own" THEN "msg" ELSE "other",
+        kid       |-> r.claim,
+        embedded  |-> r.claim,
+        algOk     |-> TRUE]
+
+\* A row's own check: a DSSE row, latest or contributing, only with its
+\* bundle verified against the pinned customer key; then its post-quantum
+\* check.
+RowOwn(x, p) ==
+    LET r == p.rows[x] IN
+    IF r.kind = "cdsse"
+    THEN \/ (x = "contributing" /\ M("contrib_dsse_unchecked"))
+         \/ p.aud.custKey /\ r.dsse = "valid" /\ Accept(RowArtifact(r, p.aud))
+    ELSE Accept(RowArtifact(r, p.aud))
 
 \* `cli._workspace_pq_pin_failure` on one row: the pinned key's signature
 \* over the row's own message, the row's copy of the key hashing to the pin.
@@ -126,10 +178,14 @@ PinOK(r) == r.sigBy = KP /\ r.over = "own" /\ r.claim = KP
 Checked(p) ==
     {x \in RowIds :
         /\ (x = "latest" \/ ~M("pin_latest_only"))
-        /\ (p.rows[x].ws = "pinned" \/ ~M("pin_reads_metadata"))
-        /\ (x = "latest" \/ p.rows[x].kind # "cdsse" \/ ~M("pin_skips_contributing_dsse"))}
+        /\ (p.rows[x].ws = "pinned" \/ ~M("pin_reads_metadata"))}
 
-PinAccept(p) == ~p.pin \/ \A x \in Checked(p) : PinOK(p.rows[x])
+PinAccept(p) == ~p.aud.pin \/ \A x \in Checked(p) : PinOK(p.rows[x])
+
+\* What the audit command accepts of the package's runs.
+PackageAccept(p) == (\A x \in RowIds : RowOwn(x, p)) /\ PinAccept(p)
+
+Genuine(r) == r.sigBy = KP /\ r.over = "own" /\ r.claim = KP
 
 (***************************************************************************)
 (* The two specifications: no step changes what was received.             *)
@@ -140,15 +196,17 @@ vars == <<art, pkg>>
 DefaultArt == [require |-> FALSE, trusted |-> FALSE, companion |-> NOKEY, holds |-> FALSE,
                named |-> NOKEY, sigBy |-> NOKEY, sigOver |-> "msg", kid |-> NOKEY,
                embedded |-> NOKEY, algOk |-> TRUE]
-DefaultRow == [kind |-> "keyless", sigBy |-> KP, over |-> "own", claim |-> KP, ws |-> "pinned"]
-DefaultPkg == [pin |-> FALSE, rows |-> [x \in RowIds |-> DefaultRow]]
+DefaultRow == [kind |-> "keyless", sigBy |-> KP, over |-> "own", claim |-> KP,
+               dsse |-> "valid", ws |-> "pinned"]
+DefaultPkg == [aud |-> [pin |-> FALSE, pairing |-> FALSE, require |-> FALSE, custKey |-> FALSE],
+               rows |-> [x \in RowIds |-> DefaultRow]]
 
 Init_artifact == art \in ArtifactSpace /\ pkg = DefaultPkg
-Init_pin      == art = DefaultArt /\ pkg \in Packages
+Init_package  == art = DefaultArt /\ pkg \in Packages
 Next          == UNCHANGED vars
 
 Spec_artifact == Init_artifact /\ [][Next]_vars
-Spec_pin      == Init_pin /\ [][Next]_vars
+Spec_package  == Init_package /\ [][Next]_vars
 
 TypeOK == art \in ArtifactSpace /\ pkg \in Packages
 
@@ -179,18 +237,43 @@ ClassicalOnlyWhenAllowed ==
         ~art.require /\ ~(art.trusted /\ art.companion = KP) /\ art.named = NOKEY
 
 (***************************************************************************)
-(* Properties of the package under the pin.                                *)
+(* Properties of the package.                                              *)
 (***************************************************************************)
-\* Every run row of an accepted package, latest and contributing, of every
-\* kind, carries the pinned companion's signature over its own message.
+\* Under the pin, every run row of an accepted package, latest and
+\* contributing, of every kind, carries the pinned companion's signature
+\* over its own message.
 PinEveryRow ==
-    pkg.pin /\ PinAccept(pkg) =>
+    pkg.aud.pin /\ PackageAccept(pkg) =>
         \A x \in RowIds : pkg.rows[x].sigBy = KP /\ pkg.rows[x].over = "own"
 
-\* The pin's verdict reads nothing the package says of its workspace.
+\* With the requirement on, every run row of an accepted package carries
+\* the genuine companion's signature over its own message.
+PackageRequireMeansCompanion ==
+    pkg.aud.require /\ PackageAccept(pkg) =>
+        \A x \in RowIds : pkg.rows[x].sigBy = KP /\ pkg.rows[x].over = "own"
+
+\* A customer DSSE row of an accepted package, latest or contributing, has
+\* its ECDSA signature verified against the pinned customer key.
+DsseRowVerified ==
+    PackageAccept(pkg) =>
+        \A x \in RowIds : pkg.rows[x].kind = "cdsse" =>
+            pkg.aud.custKey /\ pkg.rows[x].dsse = "valid"
+
+\* A package of genuine workspace-signed and customer DSSE runs is accepted
+\* under the pin, whatever the requirement and with no platform key set:
+\* the pin is the key set the auditor holds for the workspace.
+GenuinePinnedAccepted ==
+    /\ pkg.aud.pin
+    /\ \A x \in RowIds :
+          /\ pkg.rows[x].kind # "keyless"
+          /\ Genuine(pkg.rows[x])
+          /\ pkg.rows[x].kind = "cdsse" => pkg.aud.custKey /\ pkg.rows[x].dsse = "valid"
+    => PackageAccept(pkg)
+
+\* The verdict reads nothing the package says of its workspace.
 PinReadsNoMetadata ==
     \A x \in RowIds, w \in {"pinned", "other"} :
-        PinAccept(pkg) = PinAccept([pkg EXCEPT !.rows[x].ws = w])
+        PackageAccept(pkg) = PackageAccept([pkg EXCEPT !.rows[x].ws = w])
 
 (***************************************************************************)
 (* Witnesses: each must be reachable (TLC finds it violated).              *)
@@ -199,6 +282,6 @@ PinReadsNoMetadata ==
 WitDual == ~(Accept(art) /\ art.require)
 \* A classically signed artifact is accepted where the auditor allowed it.
 WitClassical == ~(Accept(art) /\ art.sigBy = NOKEY)
-\* A package passes the pin.
-WitPinPass == ~(pkg.pin /\ PinAccept(pkg))
+\* A package passes the pin with the requirement on.
+WitPackagePass == ~(pkg.aud.pin /\ pkg.aud.require /\ PackageAccept(pkg))
 =============================================================================

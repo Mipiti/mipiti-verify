@@ -18,11 +18,20 @@ and drives the shipped functions:
   ``Rows`` (keyless, workspace-signed, a customer DSSE bundle; who signed it
   and over what; the key it claims and carries; the workspace its unsigned
   fields name). Each verdict must be the module's ``PinOK``.
+- **contributing DSSE**: ``cli._contributing_dsse_failure`` on a contributing
+  customer DSSE row whose ECDSA signature verifies or not, with the
+  customer's key pinned or not. It passes only where the module's ``RowOwn``
+  does.
 
-Five code regressions, one per guard, must each be caught: the requirement
+``package_accept`` transcribes the module's ``PackageAccept``: the spec BFS
+(``tests/test_spec_invariants.py``) takes the audit command's expected
+verdict from it.
+
+Six code regressions, one per guard, must each be caught: the requirement
 accepting a key only the artifact names, the trusted pairing ignored, the pin
 skipping a contributing customer DSSE row, the pin not reaching contributing
-rows, and the pin reading the package's workspace field.
+rows, the pin reading the package's workspace field, and a contributing DSSE
+row's ECDSA signature left unchecked.
 
 Run from the repository root: ``python formal/check_post_quantum.py``.
 """
@@ -148,6 +157,36 @@ def row_space():
         yield dict(zip(fields, values))
 
 
+def row_artifact(r, aud) -> dict:
+    """The module's ``RowArtifact``: what a row's own post-quantum check
+    reads, paired by the platform's key set or, for a workspace-signed row,
+    by the pin; a DSSE row's by the pin."""
+    if r["kind"] == "cdsse":
+        trusted = aud["pin"]
+    else:
+        trusted = aud["pairing"] or (aud["pin"] and r["kind"] == "workspace")
+    return dict(require=aud["require"], trusted=trusted,
+                companion=KP if trusted else NOKEY,
+                holds=r["kind"] != "cdsse" and aud["pairing"], named=NOKEY,
+                sigBy=r["sigBy"], sigOver="msg" if r["over"] == "own" else "other",
+                kid=r["claim"], embedded=r["claim"], algOk=True)
+
+
+def row_own(r, aud) -> bool:
+    """The module's ``RowOwn``: a DSSE row only with its bundle verified
+    against the pinned customer key; then the row's post-quantum check."""
+    if r["kind"] == "cdsse" and not (aud["custKey"] and r["dsse"] == "valid"):
+        return False
+    return accept(row_artifact(r, aud))
+
+
+def package_accept(rows: dict, aud) -> bool:
+    """The module's ``PackageAccept`` of rows ``{"latest": r, "contributing":
+    r}`` under auditor settings ``aud``: every row's own check, and the pin
+    on every row."""
+    return all(row_own(r, aud) and (not aud["pin"] or pin_ok(r)) for r in rows.values())
+
+
 # --- the shipped code, driven ---------------------------------------------------------
 
 MSG, OTHER = b"the artifact's own message", b"another artifact's message"
@@ -266,7 +305,61 @@ def check() -> list:
         if shipped_contributing_ok(r) != want:
             problems.append(f"contributing row {r}: shipped pin passed={not want}, "
                             f"the module {want}")
+    for dsse, cust_key in itertools.product(("valid", "invalid"), (True, False)):
+        want = cust_key and dsse == "valid"
+        got = shipped_contributing_dsse_ok(dsse, cust_key)
+        if got != want:
+            problems.append(f"contributing DSSE row dsse={dsse} custKey={cust_key}: shipped "
+                            f"passed={got}, the module {want}")
     return problems
+
+
+_CUSTOMER: list = []
+
+
+def _customer_key_files() -> tuple:
+    """``(private key path, public key path)`` of the customer's DSSE key,
+    made once."""
+    if not _CUSTOMER:
+        import tempfile
+
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        key = ec.generate_private_key(ec.SECP256R1())
+        top = Path(tempfile.mkdtemp(prefix="pq-customer-"))
+        (top / "customer.pem").write_bytes(key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption()))
+        (top / "customer.pub.pem").write_bytes(key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+        _CUSTOMER.extend([top / "customer.pem", top / "customer.pub.pem"])
+    return _CUSTOMER[0], _CUSTOMER[1]
+
+
+def shipped_contributing_dsse_ok(dsse: str, cust_key: bool) -> bool:
+    """``cli._contributing_dsse_failure`` on a contributing DSSE row whose
+    ECDSA signature is ``dsse`` (valid, or one that does not verify), with
+    the customer's key pinned or not, as the module's ``RowOwn`` reads it
+    (its post-quantum half absent, the requirement off)."""
+    from mipiti_verify.customer_dsse_signer import sign_verification_statement
+
+    private, public = _customer_key_files()
+    h = "sha256:" + hashlib.sha256(b"a contributing run").hexdigest()
+    bundle = json.loads(sign_verification_statement(
+        model_id="m1", tier=1, content_hash=h, pipeline={"provider": "jenkins"},
+        assertions=[{"id": "a1"}], results=[{"assertion_id": "a1", "result": "pass"}],
+        key_path=private))
+    if dsse == "invalid":
+        raw = bytearray(base64.b64decode(bundle["signature"]))
+        raw[-1] ^= 1
+        bundle["signature"] = base64.b64encode(bytes(raw)).decode()
+    raw_bundle = json.dumps(bundle)
+    rci = {"key_source": "customer_dsse", "results_hash": h, "bundle_bind_hash": h,
+           "dsse_bundle": raw_bundle}
+    with _require(False):
+        return cli._contributing_dsse_failure(
+            rci, raw_bundle, h, str(public) if cust_key else "", "") == ""
 
 
 # --- regressions ----------------------------------------------------------------------
@@ -316,6 +409,13 @@ def _mutant(name: str):
         finally:
             cli._workspace_pq_pin_failure = real
             cli._verify_contributing_runs = real_contrib
+    elif name == "contrib_dsse_unchecked":
+        real = cli._contributing_dsse_failure
+        cli._contributing_dsse_failure = lambda *args, **kwargs: ""
+        try:
+            yield
+        finally:
+            cli._contributing_dsse_failure = real
     else:  # pin_latest_only: the pin never reaches a contributing row
         real = cli._verify_contributing_runs
 
@@ -330,7 +430,7 @@ def _mutant(name: str):
 
 
 MUTANTS = ("require_unanchored", "pairing_ignored", "pin_skips_contributing_dsse",
-           "pin_latest_only", "pin_reads_metadata")
+           "pin_latest_only", "pin_reads_metadata", "contrib_dsse_unchecked")
 
 
 def main() -> int:
