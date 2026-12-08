@@ -32,6 +32,40 @@ mipiti-verify run <model_id> \
 
 API keys are workspace-scoped — `--all` verifies every model accessible by the key that is bound to the repository the verifier runs in: a model whose provenance names another repository is skipped with a notice, one that names this repository has every coverage gap reported, and one that names none is reported only if it has at least one assertion bound here (otherwise a single line says so).
 
+**Code an answer cites.** An answer to a model's behavioural question may cite the lines of code it was read from, by digest: the code never leaves your machine, not even to be hashed. `mipiti-verify cite src/auth.py:40-44` prints `[{"path", "lines", "digest"}]`, the form an answer's `cites` takes; the digest is SHA-256 of the lines, each with its trailing whitespace stripped, joined by line breaks. On every run, `run` reads each cited span on the checkout (paths are relative to the repository root) and reports it:
+
+| Status | Meaning |
+|---|---|
+| `unchanged` | the lines at the cited range hash to the cited digest (trailing whitespace ignored) |
+| `moved` | the same lines stand elsewhere in the file; the span takes the new range and the answer stays confirmed |
+| `changed` | the file stands and the lines are nowhere in it |
+| `missing` | no file stands at the path |
+| `refused` | the file-access rule below refuses the file, so it is not read |
+| `unverifiable` | the span carries no digest to compare against; nothing is read for it |
+| `unchecked` | past the 500 spans one run reads; the run prints how many |
+
+An answer with a `changed`, `missing` or `refused` span is shown on the model as unconfirmed, and what it established credits nothing until the answer is re-confirmed against the code as it is now, or corrected. The run's summary counts each status (`cited_spans`) and prints a line when spans changed. Reading or reporting the spans never changes the run's verdicts, and a dry run or a developer key reports none.
+
+What leaves the checkout: CI's status says only whether code the citing agent cited by digest still stands there (an equality answer per span per run to a digest the platform holds); nothing else of the repository leaves the checkout. The verifier never sends a digest or any text of the code, and never hashes a span that carries no digest.
+
+### Which files the verifier reads
+
+One rule covers every file the verifier reads because the platform named it: an assertion's file, a scope's files, a glob's matches, a mechanism's file, the files the source digest hashes, and the code an answer cites (`run`, and `cite` on your machine). A file the rule refuses is never opened, hashed or sent.
+
+1. **Inside the project root.** The path, and what it resolves to through any link, lies under the project root. A file over the reader's size cap is not read.
+2. **Not a secret-bearing file.** Matched case-insensitively against the path named and the path it resolves to, so a link cannot reach one under another name:
+   - `.env*`: every one, `.env.example` and `.envrc` included, since which is a template is a judgement no rule makes, and verifying behaviour never needs one read
+   - `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`
+   - `id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*`
+   - `.npmrc`, `.pypirc`, `.netrc`, `_netrc`, `.git-credentials`, `.docker/config.json`
+   - `gha-creds-*.json`, `application_default_credentials.json`, `.aws/credentials`, `.aws/credentials.json`, `.gcp/credentials.json`, `.azure/credentials.json`, `.azure/accessTokens.json`
+   - `kubeconfig`, `*.kubeconfig`, `.kube/config`
+
+   Directories such as `.github` stay readable.
+3. **Not ignored or untracked, where a VCS can say.** Where the checkout is a git, Mercurial or Subversion working copy and its command is installed, a file it reports ignored or untracked is refused too. This only ever refuses more: without a VCS, or where it fails, rules 1 and 2 alone apply and nothing else changes. The action's image carries git, and the verifier marks the checkout it reads (that one directory alone) as safe for git, since in the container the checkout belongs to the runner's user.
+
+An assertion whose file the rule refuses fails with `file refused by <rule>: <path>`; it never passes or is skipped. A glob leaves a refused match out, since its matches only count toward a pass. A scope holding a secret-bearing file is refused, naming it; where a VCS answers, a file it reports ignored or untracked is not source and is not part of the scope. The source digest records a refused file as refused and never hashes it.
+
 ### `verify` — Check a single assertion locally
 
 ```bash

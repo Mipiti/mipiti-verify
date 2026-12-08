@@ -1004,8 +1004,51 @@ class Runner:
             )
         self.project_root = new_root
 
+    def _report_cited_spans(self, model_id: str, root: Path,
+                            pipeline: dict[str, Any]) -> dict[str, Any]:
+        """Read every code span the model's answers cite on this checkout and
+        report what stands there (``cited_spans``): ``{checked, unchanged,
+        moved, changed, missing, refused, unverifiable, unchecked,
+        unconfirmed}``, empty where the model has no
+        spans. A failure to read or report them is shown and leaves the run's
+        verdicts as they are."""
+        from .cited_spans import check_all
+
+        try:
+            got = self.client.get_cited_spans(model_id)
+        except Exception as e:  # noqa: BLE001
+            console.print(f"  [yellow]Cited code not checked: {e}[/yellow]")
+            return {}
+        spans = (got or {}).get("spans") or []
+        if not spans:
+            return {}
+        notes: list[str] = []
+        report = check_all(root, spans, notes)
+        for note in notes:
+            console.print(f"  [yellow]Cited code:[/yellow] {note}")
+        counts = {s: sum(1 for r in report if r["status"] == s)
+                  for s in ("unchanged", "moved", "changed", "missing", "refused",
+                            "unverifiable", "unchecked")}
+        try:
+            out = self.client.report_cited_spans(
+                model_id, report, commit=str(pipeline.get("commit_sha") or ""))
+        except Exception as e:  # noqa: BLE001
+            console.print(f"  [yellow]Cited code checked but not reported: {e}[/yellow]")
+            return {"checked": len(report), **counts}
+        unconfirmed = list(out.get("unconfirmed") or [])
+        stale = counts["changed"] + counts["missing"] + counts["refused"]
+        if stale:
+            console.print(
+                f"  [yellow]Cited code changed:[/yellow] {stale} "
+                f"of {len(report)} span(s); {len(unconfirmed)} answer(s) to re-confirm or "
+                "correct")
+        return {"checked": len(report), **counts, "unconfirmed": unconfirmed}
+
     def run(self, model_id: str) -> dict[str, Any]:
         """Execute full verification pipeline. Returns summary report."""
+        # Cited spans are repository-relative: read them from the checkout's
+        # root, not a component's directory.
+        repo_root = self.project_root
         self._resolve_component_path(model_id)
         self._repo_bound_assertions = 0
         details: list[dict[str, Any]] = []
@@ -1047,6 +1090,9 @@ class Runner:
         except Exception:
             pass
 
+        cited = {} if self.dry_run or self._developer_key else \
+            self._report_cited_spans(model_id, repo_root, pipeline)
+
         # Compute combined content hash across both tiers for attestation
         all_verified = t1_assertions + t2_assertions
         all_results = t1_results + t2_results
@@ -1073,6 +1119,7 @@ class Runner:
             "developer_key": self._developer_key,
             "details": details,
             "suff_details": suff_all,
+            "cited_spans": cited,
             "repo_bound_assertions": getattr(self, "_repo_bound_assertions", 0),
         }
 
@@ -2149,7 +2196,11 @@ def _source_digest(project_root: Path, assertions: list[dict[str, Any]]) -> str:
     entry binds path + content); missing/out-of-root files are recorded as such
     rather than skipped, so a deletion still changes the digest. Empty when no
     assertion is file-scoped (e.g. pattern-only globs); the server then falls back
-    to the revision id."""
+    to the revision id. A file the file-access rule refuses (``file_access``)
+    is never read: it is recorded as refused, so no digest of a secret-bearing
+    file reaches the platform."""
+    from .file_access import OUTSIDE, refusal
+
     files = sorted(_digest_files(project_root, assertions))
     if not files:
         return ""
@@ -2160,7 +2211,11 @@ def _source_digest(project_root: Path, assertions: list[dict[str, Any]]) -> str:
         h.update(b"\0")
         try:
             p = (root / rel).resolve()
-            if p.is_file() and p.is_relative_to(root):
+            rule = refusal(project_root, rel)
+            if rule and not rule.startswith(OUTSIDE):
+                # Outside the root reads as missing, as before.
+                h.update(b"<refused>")
+            elif p.is_file() and p.is_relative_to(root):
                 h.update(hashlib.sha256(p.read_bytes()).hexdigest().encode("ascii"))
             else:
                 h.update(b"<missing>")

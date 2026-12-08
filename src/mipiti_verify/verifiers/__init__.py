@@ -67,6 +67,21 @@ class PathTraversalError(Exception):
     """Raised when a file path escapes the project root."""
 
 
+class FileRefused(PathTraversalError):
+    """Raised when the file-access rule (``file_access.refusal``) refuses a
+    path: a secret-bearing file, one the checkout's VCS reports ignored or
+    untracked, or one over the size cap. A verifier fails with its message,
+    ``file refused by <rule>: <path>``; it never passes or skips."""
+
+
+def _refuse(project_root: Path, file_param: str, max_bytes: int | None = None) -> None:
+    from ..file_access import refusal
+
+    rule = refusal(project_root, file_param, max_bytes)
+    if rule:
+        raise FileRefused(f"file refused by {rule}: {file_param}")
+
+
 class RegexTimeoutError(Exception):
     """Raised when a regex operation exceeds the time limit."""
 
@@ -89,7 +104,9 @@ def safe_resolve_path(project_root: Path, file_param: str) -> Path:
     then verifies the target is a descendant of the project root.
     This catches '..', symlinks, and any other traversal tricks.
 
-    Raises PathTraversalError if the path escapes the project root.
+    Raises PathTraversalError if the path escapes the project root, and
+    :class:`FileRefused` where the file-access rule refuses it
+    (``file_access.refusal``).
     """
     project_resolved = project_root.resolve()
     resolved = (project_root / file_param).resolve()
@@ -97,6 +114,7 @@ def safe_resolve_path(project_root: Path, file_param: str) -> Path:
         resolved.relative_to(project_resolved)
     except ValueError:
         raise PathTraversalError(f"Path escapes project root: {file_param}")
+    _refuse(project_root, file_param)
     return resolved
 
 
@@ -105,10 +123,15 @@ def safe_glob(project_root: Path, pattern: str) -> list[Path]:
 
     The pattern must be repository-relative: an absolute pattern, a drive
     or a ``..`` segment is refused (``PathTraversalError``), as a scope entry
-    is. A match that resolves outside the project root (through a link) is
-    left out, never read or counted. ``formal/RepoContainment.tla``.
+    is. A match the file-access rule refuses (resolving outside the project
+    root through a link, a secret-bearing file, one the VCS reports ignored
+    or untracked) is left out, never read or counted: a glob's matches only
+    count for an assertion, so leaving one out can make it fail, never pass.
+    ``formal/RepoContainment.tla``.
     """
     import glob as _glob
+
+    from ..file_access import refusal
 
     text = str(pattern or "").replace("\\", "/").strip()
     if not _scope_entry_is_safe(text):
@@ -119,7 +142,10 @@ def safe_glob(project_root: Path, pattern: str) -> list[Path]:
         path = Path(match)
         try:
             path.resolve().relative_to(root)
+            rel = path.relative_to(project_root).as_posix()
         except ValueError:
+            continue
+        if refusal(project_root, rel):
             continue
         out.append(path)
     return sorted(out)
@@ -279,8 +305,17 @@ def resolve_scope_files(
     link found in the region would otherwise leave the enumeration short
     of what the entry names, with nothing to say so. The refusal names the
     link; the scope names the target's own path instead.
+
+    The file-access rule (``file_access``): a file on the secret-file list
+    in a scope refuses the scope (:class:`FileRefused`, naming it), since a
+    claim over every file of a scope cannot leave one out and the file is
+    never read. Where the checkout's VCS answers, a file it reports ignored
+    or untracked is not source and is not part of the scope.
     """
+    from ..file_access import listed, vcs_view
+
     root = project_root.resolve()
+    view = vcs_view(root)
     out: dict[Path, None] = {}
     total = 0
     for raw in entries:
@@ -310,6 +345,13 @@ def resolve_scope_files(
                 resolved.relative_to(root)
             except ValueError:
                 raise PathTraversalError(f"Scope entry escapes project root: {raw!r}")
+            rel = resolved.relative_to(root).as_posix()
+            rule = listed(rel)
+            if rule:
+                raise FileRefused(
+                    f"file refused by {rule}: {rel} (in scope entry {raw!r}); narrow the scope")
+            if view is not None and view.excludes(rel):
+                continue
             size = resolved.stat().st_size
             if size > max_size:
                 raise ValueError(

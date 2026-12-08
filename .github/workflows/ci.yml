@@ -315,10 +315,13 @@ jobs:
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> cs_check.cfg
             expect_violation cs_check.cfg ChunkedSubmission.tla "$p" "$m" || exit 1
           done
-          echo "--- TLC: RepoContainment (Contained) ---"
+          echo "--- TLC: RepoContainment (Contained, Permitted) ---"
           tlc -config RepoContainment.cfg RepoContainment.tla
           for pair in file:Contained mechanism:Contained component:Contained \
-                      glob_match:Contained none:WitRefused none:WitMoved; do
+                      glob_match:Contained file_list:Permitted mechanism_list:Permitted \
+                      span_list:Permitted digest_list:Permitted glob_list:Permitted \
+                      scope_list:Permitted raw_name:Permitted vcs:Permitted \
+                      none:WitRefused none:WitMoved none:WitHeld; do
             m=${pair%%:*}; p=${pair##*:}
             sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' RepoContainment.cfg > rc_check.cfg
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> rc_check.cfg
