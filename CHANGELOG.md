@@ -9,6 +9,21 @@ Every merged change is released: a version's section is written by its
 release, from the changelog entry in the description of each pull request it
 ships.
 
+## [0.63.0] - 2026-12-08
+
+### Added
+
+- `mipiti-verify cite <path>:<N-M> ...` prints `{path, lines, digest}` for code a behavioural answer cites. The digest is computed on your machine, so no code is sent. (#499)
+- `run` reports whether each span of code a model's behavioural answers cite is `unchanged`, `moved` (with its new range), `changed`, `missing` or `refused` on the checkout. It also reports `unverifiable` (no digest recorded) and `unchecked` (past the 500-span cap). The run summary counts them under `cited_spans`. A span check sends only a status per span, never a digest or code. (#499)
+
+### Changed
+
+- One file-access rule now covers every file read on the platform's behalf. A file outside the project root, a secret-bearing file (`.env*`, key and keystore files, SSH private keys, package-registry and cloud credential files, kubeconfig), or a file the checkout's VCS reports ignored or untracked is never read, hashed or sent. Without a VCS the list alone applies. (#499)
+- Assertions reading a secret-bearing file now fail with the reason (`file refused by <rule>: <path>`), including `config_key_exists` on a `.env` file, which used to pass. (#499)
+- A scope holding a secret-bearing file is refused, naming it. (#499)
+- The source digest records a refused file as refused instead of hashing it. (#499)
+- The action image includes git, used only to add the checkout's ignore list. (#499)
+
 ## [0.62.0] - 2026-12-08
 
 ### Added
