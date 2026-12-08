@@ -22,7 +22,9 @@ Where the ML-DSA key comes from matters to what a pass means. A key from the
 trusted key set holds against a break of either algorithm alone. A key the
 artifact carries itself, named by content the ECDSA signature covers, holds
 against a break of ML-DSA but rests on ECDSA for which key it is; a key the
-artifact carries that nothing names is reported as unpinned.
+artifact carries that nothing names is reported as unpinned. With the
+requirement on (:data:`REQUIRE`), only a key the trusted set holds or pairs
+is accepted (:attr:`Check.anchored`).
 """
 
 from __future__ import annotations
@@ -35,11 +37,14 @@ from typing import Optional
 #: The algorithm the platform's post-quantum signatures use.
 ML_DSA_87 = "ML-DSA-87"
 
-#: Whether an artifact with no ML-DSA-87 signature that verifies is refused,
-#: whatever the key set says, so a classically signed artifact (one an ECDSA
-#: break alone could forge) is never accepted. On unless turned off: the
-#: command line sets it on every run (``--allow-classical`` turns it off), and
-#: a program calling these checks directly starts with it on too.
+#: Whether an artifact is accepted only with an ML-DSA-87 signature that
+#: verifies under an anchored key (:attr:`Check.anchored`), so nothing an ECDSA
+#: break alone could forge is accepted: not a classically signed artifact, and
+#: not one whose ML-DSA key only the artifact itself names or carries (an
+#: ECDSA forger writes that name and signs with a key of their own). On unless
+#: turned off: the command line sets it on every run (``--allow-classical``
+#: turns it off), and a program calling these checks directly starts with it
+#: on too. ``formal/AuditPostQuantum.tla`` states the rule.
 REQUIRE = {"on": True}
 
 #: What a check found.
@@ -157,6 +162,11 @@ class Check:
     #: Whether something other than the artifact's own copy named the key:
     #: the trusted key set, or content the ECDSA signature covers.
     pinned: bool = False
+    #: Whether the key that verified is one an ECDSA forger cannot choose: the
+    #: trusted key set holds it, or pairs it with the ECDSA key. A key named
+    #: only by the artifact (its own copy, or content its ECDSA signature
+    #: covers) is not.
+    anchored: bool = False
 
     @property
     def failed(self) -> bool:
@@ -164,14 +174,22 @@ class Check:
 
 
 def check(message: bytes, **kwargs) -> Check:
-    """:func:`_check`, with :data:`REQUIRE` turning a classically signed or
-    unchecked artifact into a failure."""
+    """:func:`_check`, with :data:`REQUIRE` turning into a failure anything
+    an ECDSA break alone could forge: a classically signed or unchecked
+    artifact, and one whose verifying ML-DSA-87 key is not anchored."""
     result = _check(message, **kwargs)
     if REQUIRE["on"] and result.status in (CLASSICAL, UNCHECKED):
         return Check(FAILED, "no verifying ML-DSA-87 signature, and a classically "
                              f"signed artifact is refused ({result.detail}); "
                              "--allow-classical accepts it on its ECDSA signature",
                      kid=result.kid)
+    if REQUIRE["on"] and result.status == DUAL and not result.anchored:
+        return Check(FAILED, "the ML-DSA-87 signature verifies, but under a key only "
+                             f"the artifact names ({result.key_source}), which an ECDSA "
+                             "forger could write with a key of their own; pin the key "
+                             "(the key set that publishes it, or --expected-workspace-pq-key "
+                             "for a workspace's), or --allow-classical accepts it on its "
+                             "ECDSA signature", kid=result.kid, key_source=result.key_source)
     return result
 
 
@@ -234,9 +252,9 @@ def _check(message: bytes, *, ecdsa_kid: str = "", signature_b64: str = "",
                              f"required {required[:16]}…", kid=kid)
     kid = kid or required
 
-    raw, source = b"", ""
+    raw, source, from_set = b"", "", False
     if trusted is not None and kid in trusted.keys:
-        raw, source = trusted.keys[kid], trusted.source
+        raw, source, from_set = trusted.keys[kid], trusted.source, True
     elif embedded_key_b64:
         try:
             candidate = _b64(embedded_key_b64)
@@ -266,4 +284,5 @@ def _check(message: bytes, *, ecdsa_kid: str = "", signature_b64: str = "",
         return Check(FAILED, "the ML-DSA-87 signature does not verify", kid=kid,
                      key_source=source)
     return Check(DUAL, kid=kid, key_source=source,
-                 pinned=bool(required) or source != "the artifact's own copy")
+                 pinned=bool(required) or source != "the artifact's own copy",
+                 anchored=from_set or bool(companion and kid == companion))
