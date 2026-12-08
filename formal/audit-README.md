@@ -143,6 +143,28 @@ The BFS does *not* require TLC. It is a self-contained pytest
 file. The TLA+ spec exists as documentation of the
 invariants and as a separate, mechanically-checkable artefact.
 
+The BFS has a post-quantum dimension (`test_post_quantum_bfs_*`): a
+package with a latest run and a contributing run, each of every kind
+(workspace-signed, a customer DSSE bundle, and a row the workspace key
+did not sign, which stands for keyless rows: their classical Fulcio
+bundle cannot be minted offline, and the post-quantum checks treat them
+alike), each in every companion-signature state (genuine over its own
+message, none, by another key, over another message, invalid), with real
+ML-DSA-87 keys, audited by the real command under every auditor setting
+the module ranges over: the platform key set's pairing
+(`--platform-pubkey` with `--platform-pq-pubkey`) or none, the workspace
+pin (`--expected-workspace-pq-key`) or none, and `--require-post-quantum`
+or `--allow-classical`, set on each command (overriding the suite's
+default). That is 3 × 3 × 5 × 5 × 8 = 1,800 audits, about 25 s. Its
+verdict must be VERIFIED where `AuditPostQuantum.tla` accepts every row
+(`Accept` of the row's own check, composed with `PinOK` under the pin;
+a workspace-signed row the key set does not pair is paired with the
+pin), FAILED otherwise; a disagreement is reported as `(pkg, pins,
+expected, got)`. The classical side is held where every row passes it:
+no post-quantum check reads anything else of a row, and the classical
+invariants are swept above. The key ECDSA-signed content names reaches
+no run row and is covered by `check_post_quantum.py`.
+
 ## Threat model and assumptions
 
 **Primary threat**: a compromised Mipiti platform (i.e., the platform's

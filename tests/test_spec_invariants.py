@@ -2161,3 +2161,232 @@ def test_post_quantum_regression_is_caught(mutant):
     assert mutant in checker.MUTANTS
     with checker._mutant(mutant):
         assert checker.check(), f"regression {mutant} was not caught"
+
+
+# --- Post-quantum BFS through the audit command --------------------------
+#
+# The function-level conformance above leaves the audit command's wiring
+# to this sweep: a package with a latest run and a contributing run, each
+# of every kind (keyless, workspace-signed, customer DSSE) and every
+# companion-signature state, audited by the real `audit` command under
+# every auditor setting the module ranges over (the trusted pairing, the
+# workspace pin, the requirement on or off). The command's verdict must
+# be the module's: VERIFIED where every row is accepted (`Accept` of the
+# row's own check composed with `PinOK` under the pin), FAILED otherwise.
+#
+# The classical side is held at one point every row passes (a valid
+# ECDSA signature by an embedded key, results hashing to the signed
+# hash, no Sigstore bundle, no other pin): it covers the post-quantum
+# dimension because no post-quantum check reads anything else of a row,
+# and the classical invariants above are swept over that side already.
+# The key ECDSA-signed content names (`named`) reaches only reports,
+# manifests and design bundles, never a run row, so it is held at none
+# here; the function-level conformance covers it.
+
+PQ_STATES = ("genuine", "none", "other_key", "other_msg", "invalid")
+PQ_KINDS = ("keyless", "workspace", "cdsse")
+
+
+def _pq_row_fields(state: str) -> dict:
+    """The module's fields of a row's companion signature in ``state``:
+    who signed, over what, and the key the row claims and carries."""
+    return {
+        "genuine": dict(sigBy="kp", over="own", claim="kp"),
+        "none": dict(sigBy="nokey", over="own", claim="nokey"),
+        "other_key": dict(sigBy="ka", over="own", claim="ka"),
+        "other_msg": dict(sigBy="kp", over="other", claim="kp"),
+        # Bytes that verify under no key: as the module reads it, a
+        # signature by the claimed key over something else.
+        "invalid": dict(sigBy="kp", over="other", claim="kp"),
+    }[state]
+
+
+def _pq_row_expected(checker, kind: str, state: str, latest: bool, pairing: bool,
+                     pin: bool, require: bool) -> bool:
+    """Whether the module accepts the row: its own post-quantum check
+    (`Accept`, where the command makes one) and, under the pin, `PinOK`."""
+    f = _pq_row_fields(state)
+    if kind == "cdsse":
+        # The DSSE bundle's own check runs on the latest run alone, paired
+        # with the pin where there is one; a contributing DSSE row is
+        # verified by the pin alone.
+        own = True
+        if latest:
+            own = checker.accept(dict(
+                require=require, trusted=pin, companion="kp" if pin else "nokey",
+                holds=False, named="nokey", sigBy=f["sigBy"],
+                sigOver="msg" if f["over"] == "own" else "other",
+                kid=f["claim"], embedded=f["claim"], algOk=True))
+    else:
+        # The run's own check: the platform key set pairs it (and holds
+        # the companion) where the auditor holds it; a workspace-signed
+        # row the set does not pair is paired with the pin.
+        trusted = pairing or (pin and kind == "workspace")
+        own = checker.accept(dict(
+            require=require, trusted=trusted, companion="kp" if trusted else "nokey",
+            holds=pairing, named="nokey", sigBy=f["sigBy"],
+            sigOver="msg" if f["over"] == "own" else "other",
+            kid=f["claim"], embedded=f["claim"], algOk=True))
+    return own and (not pin or checker.pin_ok(dict(kind=kind, ws="pinned", **f)))
+
+
+class _PqKeys:
+    """The ECDSA keys every row is signed with (the run key, and the
+    customer's DSSE key), as files the command reads."""
+
+    def __init__(self, tmp: str):
+        from pathlib import Path
+
+        self.dir = Path(tmp)
+        self.run = ec.generate_private_key(ec.SECP256R1())
+        self.customer = ec.generate_private_key(ec.SECP256R1())
+        self.run_pem = self.run.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        (self.dir / "run.pub.pem").write_text(self.run_pem)
+        (self.dir / "customer.pem").write_bytes(self.customer.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption()))
+        (self.dir / "customer.pub.pem").write_bytes(self.customer.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+
+    def pq_pub_path(self, checker) -> str:
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+
+        path = self.dir / "companion.pub.pem"
+        if not path.exists():
+            key = mldsa.MLDSA87PublicKey.from_public_bytes(checker.RAW["kp"])
+            path.write_bytes(key.public_bytes(serialization.Encoding.PEM,
+                                              serialization.PublicFormat.SubjectPublicKeyInfo))
+        return str(path)
+
+
+def _pq_signature_fields(checker, state: str, message: bytes) -> dict:
+    """The companion-signature fields of a row in ``state`` over ``message``
+    (its results hash, or its bundle's PAE)."""
+    from mipiti_verify import post_quantum as PQ
+
+    f = _pq_row_fields(state)
+    if f["sigBy"] == "nokey":
+        return {}
+    signed = message if f["over"] == "own" else b"another run's message"
+    signature = checker._sign(f["sigBy"], signed)
+    if state == "invalid":
+        raw = bytearray(base64.b64decode(signature))
+        raw[0] ^= 1
+        signature = base64.b64encode(bytes(raw)).decode()
+    return {"algorithm": PQ.ML_DSA_87, "signature": signature,
+            "key_fingerprint": checker.FP[f["claim"]],
+            "public_key": base64.b64encode(checker.RAW[f["claim"]]).decode()}
+
+
+def _pq_row(checker, keys: _PqKeys, kind: str, state: str, aid: str) -> tuple:
+    """``(content_integrity, results_canonical)`` of a run row."""
+    from mipiti_verify.customer_dsse_signer import compute_pae, sign_verification_statement
+
+    canonical = json.dumps([{"assertion_id": aid, "tier": 1, "result": "pass"}],
+                           separators=(",", ":"))
+    h = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
+    if kind == "cdsse":
+        bundle = json.loads(sign_verification_statement(
+            model_id="m1", tier=1, content_hash=h, pipeline={"provider": "jenkins"},
+            assertions=[{"id": aid}], results=[{"assertion_id": aid, "result": "pass"}],
+            key_path=keys.dir / "customer.pem"))
+        pae = compute_pae(base64.b64decode(bundle["payload"]))
+        bundle.update({f"pq_{k}": v
+                       for k, v in _pq_signature_fields(checker, state, pae).items()})
+        return ({"key_source": "customer_dsse", "results_hash": h, "bundle_bind_hash": h,
+                 "dsse_bundle": json.dumps(bundle)}, canonical)
+    der = keys.run.public_key().public_bytes(serialization.Encoding.DER,
+                                             serialization.PublicFormat.SubjectPublicKeyInfo)
+    # A keyless row's classical evidence is a Fulcio bundle, which cannot be
+    # minted offline; the post-quantum checks treat every row the workspace
+    # key did not sign alike (keyless, or notarized by the platform alone),
+    # so a platform-notarized row stands for the kind.
+    ci = {"key_source": "workspace" if kind == "workspace" else "platform",
+          "results_hash": h,
+          "signature": base64.b64encode(keys.run.sign(h.encode(), ec.ECDSA(hashes.SHA256()))).decode(),
+          "key_fingerprint": hashlib.sha256(der).hexdigest(),
+          "public_key_pem": keys.run_pem}
+    fields = _pq_signature_fields(checker, state, h.encode())
+    if fields:
+        ci["post_quantum"] = fields
+        if kind != "workspace":
+            # A keyless row carries the workspace companion's signature
+            # apart from the platform's own.
+            ci["workspace_post_quantum"] = fields
+    return ci, canonical
+
+
+def _pq_package(checker, keys, latest: tuple, contributing: tuple) -> dict:
+    ci, canonical = _pq_row(checker, keys, *latest, "a1")
+    rci, rcanonical = _pq_row(checker, keys, *contributing, "a2")
+    return {
+        "model": {"id": "m1", "title": "t", "feature_description": "fd", "version": 1,
+                  "assets": [], "attackers": [], "trust_boundaries": []},
+        "control_objectives": [], "controls": [],
+        "verification_run": {"id": "r1", "pipeline": {}, "results": [], "submitted_at": "",
+                             "results_canonical": canonical},
+        "provenance": None,
+        "content_integrity": ci,
+        "contributing_runs": [{"run_id": "r2", "content_integrity": rci,
+                               "results_canonical": rcanonical, "assertion_ids": ["a2"]}],
+    }
+
+
+def _pq_sweep(tmp: str) -> tuple:
+    """``(rows, seconds)``: every cell of the product, as (package fields,
+    auditor settings, the module's verdict, the command's)."""
+    import itertools
+    import time
+    from pathlib import Path
+
+    checker = _post_quantum_checker()
+    keys = _PqKeys(tmp)
+    path = Path(tmp) / "package.json"
+    rows = []
+    start = time.monotonic()
+    for lk, ck, ls, cs in itertools.product(PQ_KINDS, PQ_KINDS, PQ_STATES, PQ_STATES):
+        pkg = _pq_package(checker, keys, (lk, ls), (ck, cs))
+        path.write_text(json.dumps(pkg))
+        for pairing, pin, require in itertools.product((False, True), repeat=3):
+            args = ["audit", str(path),
+                    "--require-post-quantum" if require else "--allow-classical"]
+            if pairing:
+                args += ["--platform-pubkey", str(keys.dir / "run.pub.pem"),
+                         "--platform-pq-pubkey", keys.pq_pub_path(checker)]
+            if pin:
+                args += ["--expected-workspace-pq-key", checker.FP["kp"]]
+            if lk == "cdsse":
+                args += ["--expected-customer-key", str(keys.dir / "customer.pub.pem")]
+            accepted = all((
+                _pq_row_expected(checker, lk, ls, True, pairing, pin, require),
+                _pq_row_expected(checker, ck, cs, False, pairing, pin, require)))
+            got = _classify(CliRunner().invoke(main, args))
+            rows.append(({"latest": (lk, ls), "contributing": (ck, cs)},
+                          {"pairing": pairing, "pin": pin, "require": require},
+                          "VERIFIED" if accepted else "FAILED", got))
+    return rows, time.monotonic() - start
+
+
+@pytest.fixture(scope="module")
+def pq_sweep(tmp_path_factory):
+    return _pq_sweep(str(tmp_path_factory.mktemp("pq-bfs")))
+
+
+def test_post_quantum_bfs_through_the_audit_command(pq_sweep):
+    rows, seconds = pq_sweep
+    bad = [(pkg, pins, expected, got) for pkg, pins, expected, got in rows if expected != got]
+    assert len(rows) == len(PQ_KINDS) ** 2 * len(PQ_STATES) ** 2 * 8
+    assert not bad, (f"{len(bad)} of {len(rows)} cells ({seconds:.0f}s) disagree with "
+                     "AuditPostQuantum.tla as (pkg, pins, expected, got):\n"
+                     + "\n".join(repr(b) for b in bad[:10]))
+
+
+def test_post_quantum_bfs_reaches_both_verdicts(pq_sweep):
+    """The sweep is not vacuous: both verdicts occur, in every kind pair."""
+    rows, _ = pq_sweep
+    for lk in PQ_KINDS:
+        for ck in PQ_KINDS:
+            seen = {got for pkg, _p, _e, got in rows
+                    if pkg["latest"][0] == lk and pkg["contributing"][0] == ck}
+            assert {"VERIFIED", "FAILED"} <= seen, (lk, ck, seen)
