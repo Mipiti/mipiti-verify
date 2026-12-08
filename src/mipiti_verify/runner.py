@@ -670,21 +670,28 @@ class Runner:
             "MIPITI_CUSTOMER_SIGNING_KEY_PASSPHRASE", ""
         ) or None
 
-        # The workspace key's ML-DSA-87 companion. Where the workspace
-        # registered one, the platform accepts a run signed with the
-        # workspace key (a bare signature or a customer DSSE bundle) only
-        # with this signature beside the ECDSA one, over the same bytes.
-        # Keyless (Sigstore) runs carry none: their signature is Sigstore's.
+        # The workspace's ML-DSA-87 companion. Where the workspace registered
+        # one, the platform accepts every run of it only with this signature:
+        # beside the workspace key's ECDSA one over the same bytes (a bare
+        # signature, or the PAE of a customer DSSE bundle), and beside a
+        # keyless (Sigstore) attestation over the run's results-hash string.
+        # It accompanies an attestation and is never one by itself: a run
+        # with no way to attest (no workspace key, no customer key, no OIDC
+        # token) is refused here rather than submitted with the companion's
+        # signature alone, since an ML-DSA-87 signature by itself names no CI
+        # identity and the platform would refuse the run anyway.
         pq_path = workspace_pq_signing_key_path or os.environ.get(
             "MIPITI_WORKSPACE_PQ_SIGNING_KEY", ""
         ) or None
         self.pq_signer: WorkspacePQSigner | None = None
         if pq_path:
-            if self.workspace_signer is None and not self.customer_key_path:
+            if (self.workspace_signer is None and not self.customer_key_path
+                    and not self.oidc_token):
                 raise ValueError(
-                    "--workspace-pq-signing-key accompanies --workspace-signing-key "
-                    "or --customer-key: a post-quantum signature is made beside the "
-                    "workspace key's ECDSA one, never alone."
+                    "--workspace-pq-signing-key accompanies an attestation: a workspace "
+                    "key (--workspace-signing-key), a customer key (--customer-key) or "
+                    "an OIDC token for keyless signing. None is available, so the run "
+                    "would carry the post-quantum signature alone."
                 )
             try:
                 self.pq_signer = WorkspacePQSigner(pq_path)
@@ -762,14 +769,25 @@ class Runner:
         except ValueError as e:
             raise ValueError(f"--customer-key signing failed: {e}") from e
 
-    def _pq_fields(self, signature: str, signed_hash: str) -> dict[str, str]:
-        """The post-quantum fields a bare workspace signature carries: the
-        companion's ML-DSA-87 signature over the same results-hash string.
-        Empty without a companion key, or for a run not signed with the
-        workspace key (a DSSE bundle carries its own; Sigstore none)."""
-        if self.pq_signer is None or not signature or not signed_hash:
+    def _pq_fields(self, signature: str, signed_hash: str, *, bundle: str = "",
+                   results: list[dict[str, Any]] | None = None) -> dict[str, str]:
+        """The post-quantum fields a submission carries beside its
+        attestation: the companion's ML-DSA-87 signature over the run's
+        results-hash string. A bare workspace signature already names that
+        string (``signed_hash``); a keyless (Sigstore) run names it here, the
+        results hash of the rows it submits, sent as ``signed_hash`` with the
+        signature. Empty without a companion key, for a customer DSSE bundle
+        (which carries its own, over its PAE) and for a run with no
+        attestation."""
+        if self.pq_signer is None:
             return {}
-        return self.pq_signer.fields(signed_hash.encode("utf-8"))
+        if signature and signed_hash:
+            return self.pq_signer.fields(signed_hash.encode("utf-8"))
+        if bundle and results is not None:
+            keyless_hash = workspace_results_hash(results)
+            return {"signed_hash": keyless_hash,
+                    **self.pq_signer.fields(keyless_hash.encode("utf-8"))}
+        return {}
 
     def _choose_attestation(
         self,
@@ -1085,16 +1103,18 @@ class Runner:
                 assertions=attestation_assertion_records(chunk_assertions),
                 results=chunk_results,
             )
+            submission = {"signed_hash": signed_hash,
+                          **self._pq_fields(signature, signed_hash, bundle=bundle,
+                                            results=chunk_results)}
             resp = self.client.submit_results(
                 model_id,
                 pipeline=pipeline,
                 results=chunk_results,
                 bundle=bundle,
                 signature=signature,
-                signed_hash=signed_hash,
                 content_hash=content_hash,
                 dsse_bundle=dsse_bundle,
-                **self._pq_fields(signature, signed_hash),
+                **submission,
             )
             run_ids.append(resp.get("run_id", ""))
         return run_ids

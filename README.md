@@ -198,7 +198,7 @@ A record that disagrees with itself, or with the status its control was served, 
 | **Customer-keyed DSSE** (when key_source is `customer_dsse`) | The DSSE PAE over the customer-signed in-toto Statement, verified against the auditor-pinned customer public key (`--expected-customer-key`) | DSSE signature invalid, subject digest doesn't bind to the report content hash, or the signing key's fingerprint doesn't match the pinned key | Forgery of the customer-CI-side evidence in air-gapped / non-Sigstore CI; vendor substitution of the signing key |
 | **Identity policy** (when pinned via `--expected-ci-identity`) | Auditor's out-of-band knowledge of the customer's CI workflow | Bundle's Fulcio SAN doesn't equal the pin (or issuer doesn't equal `--expected-issuer`) | Compromised-Mipiti forgery: a real bundle minted under an attacker's CI identity passes Sigstore but fails the pin |
 | **Workspace key pin** (when `--expected-workspace-key`) | Auditor's out-of-band knowledge of the customer's workspace key | Recomputed fingerprint of the public key actually used for verification doesn't match the pin | Forged-key attack: an attacker-held key with `claimed_fp` set to the customer's known fp |
-| **Workspace post-quantum pin** (when `--expected-workspace-pq-key`) | Auditor's out-of-band knowledge of the workspace key's ML-DSA-87 companion | A row signed by the pinned workspace key, or a DSSE bundle by the pinned customer key, carries no ML-DSA-87 signature by the pinned companion over the same bytes, or one that does not verify | A forgery needing only a break of ECDSA; a removed ML-DSA-87 signature |
+| **Workspace post-quantum pin** (when `--expected-workspace-pq-key`) | Auditor's out-of-band knowledge of the workspace's ML-DSA-87 companion | A run in the package (workspace-signed, keyless or notarized) carries no ML-DSA-87 signature by the pinned companion over its results hash (over its PAE for a DSSE bundle), or one that does not verify | A forgery needing only a break of ECDSA, keyless runs included; a removed ML-DSA-87 signature |
 | **Predicate pins** (when `--expected-model-id` / `--expected-commit-sha`) | Bundle's signed in-toto predicate | Predicate fields don't equal the pins | Replay of an older verification run; cross-model substitution |
 
 ### What's signed vs. what's only present
@@ -217,7 +217,7 @@ Pins are **out-of-band knowledge** the auditor brings to the verification: they'
 - `--ci-identity-from-env` — auto-derive from `GITHUB_WORKFLOW_REF` when running `audit` inside CI for the same workflow that generated the report.
 - `--expected-issuer` — pin the OIDC issuer. Required for self-hosted GitHub Enterprise / GitLab; auto-derived from SAN prefix for github.com / gitlab.com.
 - `--expected-workspace-key '<fp>'` — pin the workspace ECDSA key fingerprint (SHA-256 hex of DER SubjectPublicKeyInfo).
-- `--expected-workspace-pq-key '<fp>'`: pin the fingerprint of the workspace key's ML-DSA-87 companion (SHA-256 hex of the raw public key). With it, a row signed by the pinned workspace key, or a customer DSSE bundle signed by the pinned customer key, must carry a verifying ML-DSA-87 signature by that companion over the same bytes; a stripped one is refused. Needs `--expected-workspace-key` or `--expected-customer-key` beside it.
+- `--expected-workspace-pq-key '<fp>'`: pin the fingerprint of the workspace's ML-DSA-87 companion (SHA-256 hex of the raw public key). With it, every run in the package must carry a verifying ML-DSA-87 signature by that companion over its results hash (over the PAE for a customer DSSE bundle), keyless runs included; a stripped one fails. The signature, not the package's unsigned workspace fields, is what ties a run to the pinned workspace.
 - `--expected-customer-key '<path-to-pubkey.pem>'` — pin the customer's public key (PEM) for the customer-keyed offline DSSE path. The verifier requires the SHA-256 fingerprint of this key's DER SubjectPublicKeyInfo to equal the key that actually signed the bundle. Source the public key from the customer out-of-band, never from the envelope. Required whenever the package carries a `customer_dsse` envelope — without it, the audit fails closed.
 - `--expected-model-id`, `--expected-commit-sha` — pin predicate fields signed inside the bundle. For `customer_dsse`, `--expected-customer-key` is the analogue of a SAN pin: it makes the predicate pins meaningful (the predicate is signed by the customer's own key), so predicate pins may be used together with it without `--expected-ci-identity`.
 
@@ -282,14 +282,18 @@ For this path the vendor-independence property holds without caveat: the auditor
 
 ### A post-quantum companion for the workspace key
 
-A workspace key (`--workspace-signing-key`, or the customer key of the offline DSSE path) can have an ML-DSA-87 (FIPS 204) companion. Generate one and register its public half on the workspace beside the ECDSA key:
+A workspace can register an ML-DSA-87 (FIPS 204) companion beside its ECDSA key. Generate one and register its public half on the workspace:
 
 ```bash
 openssl genpkey -algorithm ML-DSA-87 -out workspace-pq.pem
 openssl pkey -in workspace-pq.pem -pubout -out workspace-pq.pub.pem
 ```
 
-Pass the private half with `--workspace-pq-signing-key` (env: `MIPITI_WORKSPACE_PQ_SIGNING_KEY`; action input `workspace-pq-signing-key`). Every submission the workspace key signs then also carries an ML-DSA-87 signature over the same bytes: the results-hash string for a workspace signature, the DSSE PAE for a customer bundle. Once a workspace registers a companion, it accepts a run signed with the workspace key only with both signatures, so a break of ECDSA alone forges nothing the workspace signs. An auditor pins the companion with `--expected-workspace-pq-key`. Keyless (Sigstore) runs stay classically signed: their signature is Sigstore's own, and the public Sigstore instance certifies ECDSA P-256 keys only (its ML-DSA support is still experimental), so the CI identity a keyless run proves rests on ECDSA. Where every run's evidence must survive a break of ECDSA, sign with the workspace key and its companion.
+Pass the private half with `--workspace-pq-signing-key` (env: `MIPITI_WORKSPACE_PQ_SIGNING_KEY`; action input `workspace-pq-signing-key`). Every submission then also carries an ML-DSA-87 signature by the companion: over the results-hash string for a workspace signature, over the DSSE PAE for a customer bundle, and over the run's results-hash string (`sha256:<hex>` of the rows as submitted) for a keyless (Sigstore) run. Once a workspace registers a companion, it accepts **every** run only with that signature, keyless runs included, so a break of ECDSA alone forges no run's contents. The companion accompanies an attestation and is never one by itself: with no workspace key, customer key or OIDC token, `mipiti-verify run` refuses it.
+
+Sigstore still proves the CI identity of a keyless run, and that proof is classical: the public Sigstore instance certifies ECDSA P-256 keys only (its ML-DSA support is still experimental). The companion is what makes the run's contents survive a break of ECDSA.
+
+An auditor pins the companion with `--expected-workspace-pq-key`: every run in the package must then carry its signature, whatever else signed it. The signature is what ties a run to the pinned workspace; the package's own workspace fields are unsigned and never read for it. Pin it for runs made after the companion was registered.
 
 ## API Key Scopes
 
@@ -653,7 +657,7 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 | `sigstore-tuf-url` | No | `""` | Custom Sigstore TUF root URL for private deployments (default public `sigstore.dev`) |
 | `sigstore-trust-config` | No | `""` | Path to a pre-downloaded Sigstore ClientTrustConfig JSON for fully air-gapped CI (skips all TUF fetches) |
 | `workspace-signing-key` | No | `""` | PEM ECDSA P-256 private key for workspace-attested submission. Used when no OIDC token is available (Jenkins, Buildkite, self-managed GitLab without ID tokens) or when `signing-prefer=workspace` |
-| `workspace-pq-signing-key` | No | `""` | PEM ML-DSA-87 private key, the workspace key's post-quantum companion: each workspace-signed submission also carries an ML-DSA-87 signature over the same bytes |
+| `workspace-pq-signing-key` | No | `""` | PEM ML-DSA-87 private key, the workspace's post-quantum companion: every attested submission (workspace key, customer key or keyless) also carries an ML-DSA-87 signature by it |
 | `signing-prefer` | No | `sigstore` | When both an OIDC token and a workspace key are available, prefer this signer (`sigstore` or `workspace`) |
 | `require-attestation` | No | `false` | Fail the run when no attestation is produced. Default behaviour is to log a warning and submit unsigned when both Sigstore and workspace-ECDSA signing are unavailable; set to `true` for security-sensitive CI gates that should fail-close on missing attestation |
 | `junit-report` | No | `""` | JUnit XML report(s) your test step wrote, relative to `project-root`; recorded as a signed test-result attestation before verifying |

@@ -71,12 +71,21 @@ def test_an_ecdsa_key_is_not_a_companion(tmp_path):
         WorkspacePQSigner(path)
 
 
-def test_a_companion_alone_is_refused(tmp_path):
-    """A post-quantum signature is made beside the workspace key's, never
-    instead of it."""
+def test_a_companion_with_no_attestation_to_accompany_is_refused(tmp_path):
+    """No workspace key, no customer key, no OIDC token: the run could carry
+    the post-quantum signature alone, which names no CI identity."""
     _key, pq_path = _pq(tmp_path)
-    with pytest.raises(ValueError, match="accompanies --workspace-signing-key"):
+    with pytest.raises(ValueError, match="accompanies an attestation"):
         _runner(workspace_pq_signing_key_path=str(pq_path))
+
+
+def test_a_companion_beside_a_keyless_identity_is_taken(tmp_path):
+    _key, pq_path = _pq(tmp_path)
+    client = MagicMock()
+    client.key_scope = "verifier"
+    runner = Runner(client=client, oidc_token="eyJ.token",
+                    workspace_pq_signing_key_path=str(pq_path))
+    assert runner.pq_signer is not None
 
 
 def test_the_variable_names_the_companion(tmp_path, monkeypatch):
@@ -116,14 +125,43 @@ def test_without_a_companion_the_submission_carries_none(tmp_path):
     assert "pq_signature" not in runner.client.submit_results.call_args.kwargs
 
 
-def test_a_keyless_run_carries_no_post_quantum_signature(tmp_path):
-    """A Sigstore run's signature is Sigstore's: the companion signs only
-    beside the workspace key."""
-    _ek, ec_path = _ec(tmp_path)
-    _pk, pq_path = _pq(tmp_path)
-    runner = _runner(workspace_signing_key_path=str(ec_path),
-                     workspace_pq_signing_key_path=str(pq_path))
-    assert runner._pq_fields("", "") == {}
+def test_a_keyless_run_carries_the_companion_s_signature_over_its_results_hash(tmp_path):
+    """A Sigstore-attested submission carries the companion's ML-DSA-87
+    signature over the results hash of the rows it submits, sent as
+    ``signed_hash``: the same message a workspace signature covers."""
+    from unittest.mock import patch
+
+    pq_key, pq_path = _pq(tmp_path)
+    client = MagicMock()
+    client.key_scope = "verifier"
+    client.submit_results.return_value = {"run_id": "r1"}
+    runner = Runner(client=client, oidc_token="eyJ.token",
+                    workspace_pq_signing_key_path=str(pq_path))
+    with patch("mipiti_verify.runner.sign_verification_statement",
+               return_value='{"mediaType":"sigstore-bundle"}'):
+        runner._submit_tier("m1", 1, [{"id": "a1", "type": "function_exists"}], ROWS,
+                            {"provider": "github_actions"})
+    sent = client.submit_results.call_args.kwargs
+    assert sent["bundle"] == '{"mediaType":"sigstore-bundle"}' and not sent["signature"]
+    assert sent["signed_hash"] == results_hash(ROWS)
+    assert sent["pq_key_fingerprint"] == PQ.fingerprint(pq_key.public_key().public_bytes_raw())
+    pq_key.public_key().verify(base64.b64decode(sent["pq_signature"]),
+                               sent["signed_hash"].encode("utf-8"))
+
+
+def test_a_keyless_run_without_a_companion_names_no_results_hash(tmp_path):
+    from unittest.mock import patch
+
+    client = MagicMock()
+    client.key_scope = "verifier"
+    client.submit_results.return_value = {"run_id": "r1"}
+    runner = Runner(client=client, oidc_token="eyJ.token")
+    with patch("mipiti_verify.runner.sign_verification_statement",
+               return_value='{"mediaType":"sigstore-bundle"}'):
+        runner._submit_tier("m1", 1, [{"id": "a1", "type": "function_exists"}], ROWS,
+                            {"provider": "github_actions"})
+    sent = client.submit_results.call_args.kwargs
+    assert sent["signed_hash"] == "" and "pq_signature" not in sent
 
 
 def test_the_client_sends_the_post_quantum_fields():
@@ -223,16 +261,20 @@ def test_a_classical_bundle_is_refused_where_post_quantum_is_required(tmp_path, 
 
 # --- the audit pin on a workspace row ----------------------------------------
 
-def _workspace_package(tmp_path: Path, *, with_pq: bool):
-    """An audit package whose run a workspace key signed, the post-quantum
-    record beside it as the platform stores it."""
+def _workspace_package(tmp_path: Path, *, with_pq: bool, key_source: str = "workspace",
+                       signer=None):
+    """An audit package whose run was signed as ``key_source`` says, with
+    the workspace companion's record where the platform stores it: in
+    ``post_quantum`` for a workspace-signed row, in ``workspace_post_quantum``
+    for any other (keyless, or notarized by the platform alone). ``signer``
+    signs the record instead of the companion (another key)."""
     ec_key, _ = _ec(tmp_path)
     pq_key = mldsa.MLDSA87PrivateKey.generate()
     canonical = json.dumps(ROWS, sort_keys=True, separators=(",", ":"))
     h = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
     from cryptography.hazmat.primitives import hashes
     ci = {
-        "key_source": "workspace",
+        "key_source": key_source,
         "results_hash": h,
         "signature": base64.b64encode(ec_key.sign(h.encode(), ec.ECDSA(hashes.SHA256()))).decode(),
         "key_fingerprint": _fp(ec_key),
@@ -241,9 +283,12 @@ def _workspace_package(tmp_path: Path, *, with_pq: bool):
     }
     raw = pq_key.public_key().public_bytes_raw()
     if with_pq:
-        ci["post_quantum"] = {"algorithm": "ML-DSA-87", "key_fingerprint": PQ.fingerprint(raw),
-                              "signature": base64.b64encode(pq_key.sign(h.encode())).decode(),
-                              "public_key": base64.b64encode(raw).decode()}
+        by = signer or pq_key
+        by_raw = by.public_key().public_bytes_raw()
+        block = "post_quantum" if key_source == "workspace" else "workspace_post_quantum"
+        ci[block] = {"algorithm": "ML-DSA-87", "key_fingerprint": PQ.fingerprint(by_raw),
+                     "signature": base64.b64encode(by.sign(h.encode())).decode(),
+                     "public_key": base64.b64encode(by_raw).decode()}
     pkg = {
         "model": {"id": "m1", "title": "t", "feature_description": "fd", "version": 1,
                   "assets": [], "attackers": [], "trust_boundaries": []},
@@ -269,7 +314,8 @@ def _pq_line(output: str) -> str:
     printed none (the package itself has no assertions, so the audit's
     overall verdict is not what these tests read)."""
     text = " ".join(output.split())
-    return "FAILED" if "Post-quantum: FAILED" in text else ""
+    return ("FAILED" if "Post-quantum: FAILED" in text or "Workspace PQ pin: FAILED" in text
+            else "")
 
 
 def test_a_dual_signed_workspace_row_passes_with_both_keys_pinned(tmp_path):
@@ -288,8 +334,48 @@ def test_a_stripped_workspace_row_is_refused_with_the_companion_pinned(tmp_path)
     assert result.exit_code != 0
 
 
-def test_the_companion_pin_needs_the_key_it_accompanies(tmp_path):
+def test_the_companion_pin_alone_binds_a_workspace_row(tmp_path):
+    """The companion's signature is what ties the row to the pinned
+    workspace: no ECDSA pin is needed beside it."""
     path, _ws_fp, pq_fp = _workspace_package(tmp_path, with_pq=True)
     result = _audit(path, "--expected-workspace-pq-key", pq_fp)
-    assert result.exit_code == 2
-    assert "pin that key too" in " ".join(result.output.split())
+    assert "Workspace PQ pin: MATCHED" in " ".join(result.output.split()), result.output
+    assert _pq_line(result.output) == ""
+
+
+@pytest.mark.parametrize("key_source", ["sigstore", "platform"])
+def test_a_keyless_or_notarized_row_carries_the_companion_s_signature(tmp_path, key_source):
+    path, _ws, pq_fp = _workspace_package(tmp_path, with_pq=True, key_source=key_source)
+    result = _audit(path, "--expected-workspace-pq-key", pq_fp)
+    assert "Workspace PQ pin: MATCHED" in " ".join(result.output.split()), result.output
+
+
+@pytest.mark.parametrize("key_source", ["sigstore", "platform"])
+def test_a_keyless_or_notarized_row_without_it_fails_the_pin(tmp_path, key_source):
+    """Every run of a workspace with a companion carries its signature, so
+    a row without one is not the pinned workspace's, whatever the package
+    says."""
+    path, _ws, pq_fp = _workspace_package(tmp_path, with_pq=False, key_source=key_source)
+    assert _pq_line(_audit(path).output) == ""
+    result = _audit(path, "--expected-workspace-pq-key", pq_fp)
+    assert _pq_line(result.output) == "FAILED", result.output
+    assert result.exit_code != 0
+
+
+def test_a_keyless_row_signed_by_another_companion_fails_the_pin(tmp_path):
+    other = mldsa.MLDSA87PrivateKey.generate()
+    path, _ws, pq_fp = _workspace_package(tmp_path, with_pq=True, key_source="sigstore",
+                                          signer=other)
+    result = _audit(path, "--expected-workspace-pq-key", pq_fp)
+    assert _pq_line(result.output) == "FAILED", result.output
+
+
+def test_the_pin_reads_no_workspace_from_the_package(tmp_path):
+    """A row claiming another workspace in the package's own fields is held
+    to the pin all the same: those fields are unsigned."""
+    path, _ws, pq_fp = _workspace_package(tmp_path, with_pq=False, key_source="sigstore")
+    pkg = json.loads(path.read_text())
+    pkg["content_integrity"]["workspace_id"] = "someone-else"
+    pkg["model"]["workspace_id"] = "someone-else"
+    path.write_text(json.dumps(pkg))
+    assert _pq_line(_audit(path, "--expected-workspace-pq-key", pq_fp).output) == "FAILED"
