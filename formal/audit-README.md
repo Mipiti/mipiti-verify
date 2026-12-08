@@ -51,6 +51,46 @@ present.
   (KS_PLATFORM / KS_WORKSPACE — the two classes where the manifest
   signature is the trust anchor; Sigstore and customer_dsse cover
   the whole body via DSSE and don't need the manifest).
+- `AuditPostQuantum.tla` — TLA+ module for the **post-quantum half** of
+  acceptance: what accepting an ML-DSA-87 signature guarantees apart
+  from ECDSA, against an attacker who can forge any ECDSA signature,
+  writes every claim in the package and holds an ML-DSA-87 key of their
+  own. Two specifications:
+  - one artifact (`Spec_artifact`), as `post_quantum.check` judges it: the
+    companion the trusted key set pairs with its ECDSA key and whether
+    the set holds that key, the key ECDSA-signed content names, who made
+    the signature and over what, the key the artifact claims and the key
+    it carries, the algorithm it names, and `--require-post-quantum`
+    (default) or `--allow-classical`. Properties: with the requirement
+    on, an accepted artifact carries the genuine companion's signature
+    over its own message (`RequireMeansCompanion`: a key only the
+    artifact names or carries is refused, since a forger writes that
+    name); under the trusted pairing a stripped, swapped or invalid
+    companion signature is refused whatever the requirement
+    (`PairingRefusesStrip`); a key ECDSA-signed content names holds
+    (`NamedKeyHolds`); a classical artifact is accepted only where the
+    auditor allowed it and nothing pairs or names a companion
+    (`ClassicalOnlyWhenAllowed`).
+  - a package under `--expected-workspace-pq-key` (`Spec_pin`): every run
+    row, latest and contributing, keyless, workspace-signed or a customer
+    DSSE bundle, against the pin. Properties: every row of an accepted
+    package carries the pinned companion's signature over its own results
+    hash or bundle PAE (`PinEveryRow`); the verdict reads nothing the
+    package says of its workspace (`PinReadsNoMetadata`).
+- `AuditPostQuantumProofs.tla` — the TLAPS proof of every property above
+  for the shipped verifier.
+- `audit_pq_artifact.cfg` / `audit_pq_pin.cfg` — TLC configs (4,320 and
+  23,328 states, seconds each). CI runs each, then each mutant against
+  the property its guard keeps (`pairing_ignored`, `require_ignored`,
+  `require_unanchored`; `pin_latest_only`, `pin_reads_metadata`,
+  `pin_skips_contributing_dsse`), each of which must be violated, and
+  each witness, which must be reached.
+- `check_post_quantum.py` — conformance: with real ML-DSA-87 keys it
+  builds every state of both specifications and drives the shipped
+  `post_quantum.check`, `cli._workspace_pq_pin_failure` and
+  `cli._verify_contributing_runs`; every verdict must be the module's,
+  and five code regressions, one per guard, must each be caught. Run by
+  `tests/test_spec_invariants.py`.
 - `../tests/test_spec_invariants.py` — Python BFS. Enumerates the
   same finite cross-product `Package × Pins` once per session, runs
   the actual Python `audit()` Click command on each materialised
@@ -74,6 +114,11 @@ java -cp tla2tools.jar tlc2.TLC -config audit_main_platform.cfg audit.tla
 # Manifest signature path (one per key_source class):
 java -cp tla2tools.jar tlc2.TLC -config audit_manifest_platform.cfg audit_manifest.tla
 java -cp tla2tools.jar tlc2.TLC -config audit_manifest_workspace.cfg audit_manifest.tla
+# Post-quantum acceptance (one artifact; a package under the pin):
+java -cp tla2tools.jar tlc2.TLC -config audit_pq_artifact.cfg AuditPostQuantum.tla
+java -cp tla2tools.jar tlc2.TLC -config audit_pq_pin.cfg AuditPostQuantum.tla
+# Its proof:
+tlapm AuditPostQuantumProofs.tla
 ```
 
 State spaces are small to medium (manifest sub-configs ~221K

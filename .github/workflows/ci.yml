@@ -386,6 +386,12 @@ jobs:
           - audit_main_orphan_results_allowed
           - audit_main_model_only
           - audit_main_sufficiency
+          # Post-quantum acceptance (formal/AuditPostQuantum.tla): one
+          # artifact under the trusted pairing, the key it names and the
+          # requirement, and a package under the workspace companion pin.
+          # Each runs in seconds, with its mutants and witnesses.
+          - audit_pq_artifact
+          - audit_pq_pin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -443,9 +449,25 @@ jobs:
           JAVA_OPTS="-Xmx8g -XX:+UseParallelGC"
           case "$CFG" in
             audit_manifest_*) TLA_MODULE=audit_manifest.tla ;;
+            audit_pq_*)       TLA_MODULE=AuditPostQuantum.tla ;;
             *)                TLA_MODULE=audit.tla ;;
           esac
           java $JAVA_OPTS -jar tla2tools.jar -config "$CFG.cfg" -workers auto "$TLA_MODULE"
+          # Each post-quantum mutant must break the property its guard
+          # keeps, and each witness must be reached.
+          case "$CFG" in
+            audit_pq_artifact) CHECKS="pairing_ignored:PairingRefusesStrip require_ignored:RequireMeansCompanion require_unanchored:RequireMeansCompanion none:WitDual none:WitClassical" ;;
+            audit_pq_pin)      CHECKS="pin_latest_only:PinEveryRow pin_reads_metadata:PinReadsNoMetadata pin_skips_contributing_dsse:PinEveryRow none:WitPinPass" ;;
+            *)                 CHECKS="" ;;
+          esac
+          for pair in $CHECKS; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' "$CFG.cfg" > pq_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> pq_check.cfg
+            out=$(java $JAVA_OPTS -jar tla2tools.jar -config pq_check.cfg -workers auto "$TLA_MODULE" 2>&1 || true)
+            echo "$out" | grep -q "Invariant $p is violated" || { echo "$m/$p not reached"; echo "$out" | tail -20; exit 1; }
+            echo "  $m: $p violated, as it must be"
+          done
         working-directory: formal
 
   # One context standing for the whole audit-tlc matrix.

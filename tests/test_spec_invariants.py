@@ -2127,3 +2127,37 @@ def test_orphan_demotion_never_overrides_failed():
     pins = dict(_DEFAULT_PINS_NONE, workspace_fp="fp_a",
                  allow_orphan_results=True)
     assert audit_spec(pkg, pins) == "FAILED"
+
+
+# --- Post-quantum acceptance: formal/AuditPostQuantum.tla ---------------
+#
+# The shipped post-quantum checks, driven through every state of the
+# module (formal/check_post_quantum.py builds them with real ML-DSA-87
+# keys), give the module's verdict, and each guard's regression is caught.
+
+
+def _post_quantum_checker():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "formal" / "check_post_quantum.py"
+    spec = importlib.util.spec_from_file_location("check_post_quantum", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_post_quantum_acceptance_is_the_module_s():
+    checker = _post_quantum_checker()
+    problems = checker.check()
+    assert problems == [], "\n".join(problems[:10])
+
+
+@pytest.mark.parametrize("mutant", ["require_unanchored", "pairing_ignored",
+                                    "pin_skips_contributing_dsse", "pin_latest_only",
+                                    "pin_reads_metadata"])
+def test_post_quantum_regression_is_caught(mutant):
+    checker = _post_quantum_checker()
+    assert mutant in checker.MUTANTS
+    with checker._mutant(mutant):
+        assert checker.check(), f"regression {mutant} was not caught"
