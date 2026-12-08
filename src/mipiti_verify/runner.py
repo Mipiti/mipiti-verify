@@ -22,7 +22,8 @@ from .sigstore_signer import sign_verification_statement
 from .tier2 import ABSENCE_TYPES, SUBJECT_FEATURE_DESCRIPTION, SUBJECT_REPOSITORY_FILE
 from .verifiers import get_verifier
 from .verifiers.sound import SCOPE_TYPES
-from .workspace_key_signer import WorkspaceKeySigner
+from .workspace_key_signer import WorkspaceKeySigner, WorkspacePQSigner, load_pq_signer
+from .workspace_key_signer import results_hash as workspace_results_hash
 
 console = Console(stderr=True)
 
@@ -563,6 +564,7 @@ class Runner:
         customer_key_path: str | None = None,
         customer_key_passphrase: str | None = None,
         signing_prefer: str = "sigstore",
+        workspace_pq_signing_key_path: str | None = None,
         require_attestation: bool = False,
         dry_run: bool = False,
         reverify: bool = True,
@@ -668,6 +670,36 @@ class Runner:
             "MIPITI_CUSTOMER_SIGNING_KEY_PASSPHRASE", ""
         ) or None
 
+        # The workspace's ML-DSA-87 companion. Where the workspace registered
+        # one, the platform accepts every run of it only with this signature:
+        # beside the workspace key's ECDSA one over the same bytes (a bare
+        # signature, or the PAE of a customer DSSE bundle), and beside a
+        # keyless (Sigstore) attestation over the run's results-hash string.
+        # It accompanies an attestation and is never one by itself: a run
+        # with no way to attest (no workspace key, no customer key, no OIDC
+        # token) is refused here rather than submitted with the companion's
+        # signature alone, since an ML-DSA-87 signature by itself names no CI
+        # identity and the platform would refuse the run anyway. The key is a
+        # PEM file, or a key held in a key service (``awskms:``, ``gcpkms:``,
+        # ``vault-transit:``; :mod:`.pq_key_services`).
+        pq_path = workspace_pq_signing_key_path or os.environ.get(
+            "MIPITI_WORKSPACE_PQ_SIGNING_KEY", ""
+        ) or None
+        self.pq_signer: WorkspacePQSigner | None = None
+        if pq_path:
+            if (self.workspace_signer is None and not self.customer_key_path
+                    and not self.oidc_token):
+                raise ValueError(
+                    "--workspace-pq-signing-key accompanies an attestation: a workspace "
+                    "key (--workspace-signing-key), a customer key (--customer-key) or "
+                    "an OIDC token for keyless signing. None is available, so the run "
+                    "would carry the post-quantum signature alone."
+                )
+            try:
+                self.pq_signer = load_pq_signer(pq_path)
+            except ValueError as e:
+                raise ValueError(f"--workspace-pq-signing-key load failed: {e}") from e
+
         prefer = (signing_prefer or "sigstore").lower()
         if prefer not in ("sigstore", "workspace"):
             raise ValueError(
@@ -684,19 +716,20 @@ class Runner:
         self.changed_files = changed_files
         self.concurrency = max(1, concurrency)
 
-    def _sign_with_workspace_key(self, content_hash: str) -> tuple[str, str]:
-        """Sign ``content_hash`` with the workspace ECDSA key.
+    def _sign_with_workspace_key(self, results: list[dict[str, Any]]) -> tuple[str, str]:
+        """Sign the results hash of ``results`` (the rows submitted, as they
+        are sent) with the workspace ECDSA key.
 
-        Returns ``(signature_b64, signed_hex)`` accepted by the backend's
+        Returns ``(signature_b64, signed_hash)`` for the submission's
         ``signature`` + ``signed_hash`` body fields, or ``("", "")`` if no
         workspace key is configured. Failures are logged and also return
-        empty strings — the run still submits unsigned, mirroring the
+        empty strings: the run still submits unsigned, mirroring the
         Sigstore fallback path.
         """
         if self.workspace_signer is None:
             return "", ""
         try:
-            return self.workspace_signer.sign(content_hash)
+            return self.workspace_signer.sign(workspace_results_hash(results))
         except Exception as e:
             console.print(
                 f"  [yellow]Workspace-key signing failed: {e} — submitting without attestation[/yellow]"
@@ -733,9 +766,30 @@ class Runner:
                 results=results,
                 key_path=self.customer_key_path,
                 passphrase=self.customer_key_passphrase,
+                pq_signer=self.pq_signer,
             )
         except ValueError as e:
             raise ValueError(f"--customer-key signing failed: {e}") from e
+
+    def _pq_fields(self, signature: str, signed_hash: str, *, bundle: str = "",
+                   results: list[dict[str, Any]] | None = None) -> dict[str, str]:
+        """The post-quantum fields a submission carries beside its
+        attestation: the companion's ML-DSA-87 signature over the run's
+        results-hash string. A bare workspace signature already names that
+        string (``signed_hash``); a keyless (Sigstore) run names it here, the
+        results hash of the rows it submits, sent as ``signed_hash`` with the
+        signature. Empty without a companion key, for a customer DSSE bundle
+        (which carries its own, over its PAE) and for a run with no
+        attestation."""
+        if self.pq_signer is None:
+            return {}
+        if signature and signed_hash:
+            return self.pq_signer.fields(signed_hash.encode("utf-8"))
+        if bundle and results is not None:
+            keyless_hash = workspace_results_hash(results)
+            return {"signed_hash": keyless_hash,
+                    **self.pq_signer.fields(keyless_hash.encode("utf-8"))}
+        return {}
 
     def _choose_attestation(
         self,
@@ -794,7 +848,7 @@ class Runner:
             # Sigstore failed — fall through to workspace key if available.
 
         if self.workspace_signer is not None:
-            signature, signed_hash = self._sign_with_workspace_key(content_hash)
+            signature, signed_hash = self._sign_with_workspace_key(results)
             if signature:
                 if self.verbose:
                     console.print(f"  [dim]Tier {tier} attestation: workspace-ecdsa[/dim]")
@@ -1051,15 +1105,18 @@ class Runner:
                 assertions=attestation_assertion_records(chunk_assertions),
                 results=chunk_results,
             )
+            submission = {"signed_hash": signed_hash,
+                          **self._pq_fields(signature, signed_hash, bundle=bundle,
+                                            results=chunk_results)}
             resp = self.client.submit_results(
                 model_id,
                 pipeline=pipeline,
                 results=chunk_results,
                 bundle=bundle,
                 signature=signature,
-                signed_hash=signed_hash,
                 content_hash=content_hash,
                 dsse_bundle=dsse_bundle,
+                **submission,
             )
             run_ids.append(resp.get("run_id", ""))
         return run_ids

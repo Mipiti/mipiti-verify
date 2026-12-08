@@ -198,13 +198,14 @@ A record that disagrees with itself, or with the status its control was served, 
 | **Customer-keyed DSSE** (when key_source is `customer_dsse`) | The DSSE PAE over the customer-signed in-toto Statement, verified against the auditor-pinned customer public key (`--expected-customer-key`) | DSSE signature invalid, subject digest doesn't bind to the report content hash, or the signing key's fingerprint doesn't match the pinned key | Forgery of the customer-CI-side evidence in air-gapped / non-Sigstore CI; vendor substitution of the signing key |
 | **Identity policy** (when pinned via `--expected-ci-identity`) | Auditor's out-of-band knowledge of the customer's CI workflow | Bundle's Fulcio SAN doesn't equal the pin (or issuer doesn't equal `--expected-issuer`) | Compromised-Mipiti forgery: a real bundle minted under an attacker's CI identity passes Sigstore but fails the pin |
 | **Workspace key pin** (when `--expected-workspace-key`) | Auditor's out-of-band knowledge of the customer's workspace key | Recomputed fingerprint of the public key actually used for verification doesn't match the pin | Forged-key attack: an attacker-held key with `claimed_fp` set to the customer's known fp |
+| **Workspace post-quantum pin** (when `--expected-workspace-pq-key`) | Auditor's out-of-band knowledge of the workspace's ML-DSA-87 companion | A run in the package (workspace-signed, keyless or notarized) carries no ML-DSA-87 signature by the pinned companion over its results hash (over its PAE for a DSSE bundle), or one that does not verify | A forgery needing only a break of ECDSA, keyless runs included; a removed ML-DSA-87 signature |
 | **Predicate pins** (when `--expected-model-id` / `--expected-commit-sha`) | Bundle's signed in-toto predicate | Predicate fields don't equal the pins | Replay of an older verification run; cross-model substitution |
 
 ### What's signed vs. what's only present
 
 - **Signed by Fulcio** (provable identity): bundle DSSE payload (per-tier verification statement, including assertion specs and verdicts).
 - **Signed by platform JWKS key**: `bundle_bind_signature` (platform's attestation that this `bundle_bind_hash` came out of an authorized Mipiti instance).
-- **Signed by workspace key**: `content_integrity.signature` over `results_hash` for workspace-keyed rows.
+- **Signed by workspace key**: `content_integrity.signature` over `results_hash` for workspace-keyed rows (ECDSA P-256 with SHA-256 over the `sha256:<hex>` string itself), and, where the workspace has a post-quantum companion, `content_integrity.post_quantum.signature`: ML-DSA-87 over the same string.
 - **Recorded in Rekor**: every Sigstore bundle (publicly auditable, immutable transparency log).
 - **Not signed**: the package's outer JSON metadata (`generated_at`, `model.title`, etc.) — those are unsigned and forgeable. The verifier never reads pin-relevant values from outer metadata.
 
@@ -216,6 +217,7 @@ Pins are **out-of-band knowledge** the auditor brings to the verification: they'
 - `--ci-identity-from-env` — auto-derive from `GITHUB_WORKFLOW_REF` when running `audit` inside CI for the same workflow that generated the report.
 - `--expected-issuer` — pin the OIDC issuer. Required for self-hosted GitHub Enterprise / GitLab; auto-derived from SAN prefix for github.com / gitlab.com.
 - `--expected-workspace-key '<fp>'` — pin the workspace ECDSA key fingerprint (SHA-256 hex of DER SubjectPublicKeyInfo).
+- `--expected-workspace-pq-key '<fp>'`: pin the fingerprint of the workspace's ML-DSA-87 companion (SHA-256 hex of the raw public key). With it, every run in the package must carry a verifying ML-DSA-87 signature by that companion over its results hash (over the PAE for a customer DSSE bundle), keyless runs included; a stripped one fails. The signature, not the package's unsigned workspace fields, is what ties a run to the pinned workspace.
 - `--expected-customer-key '<path-to-pubkey.pem>'` — pin the customer's public key (PEM) for the customer-keyed offline DSSE path. The verifier requires the SHA-256 fingerprint of this key's DER SubjectPublicKeyInfo to equal the key that actually signed the bundle. Source the public key from the customer out-of-band, never from the envelope. Required whenever the package carries a `customer_dsse` envelope — without it, the audit fails closed.
 - `--expected-model-id`, `--expected-commit-sha` — pin predicate fields signed inside the bundle. For `customer_dsse`, `--expected-customer-key` is the analogue of a SAN pin: it makes the predicate pins meaningful (the predicate is signed by the customer's own key), so predicate pins may be used together with it without `--expected-ci-identity`.
 
@@ -277,6 +279,90 @@ mipiti-verify audit report.json \
 The verifier reconstructs the DSSE PAE from the embedded payload, checks the signature, requires the SHA-256 fingerprint of the pinned key's DER SubjectPublicKeyInfo to equal the key that actually signed the bundle (the vendor-independence gate — a swapped key fails here), and binds the Statement subject digest to the report's content hash. Entirely offline. If the package carries a `customer_dsse` envelope but `--expected-customer-key` is not supplied, the audit fails closed and says so — the embedded PEM is never silently trusted.
 
 For this path the vendor-independence property holds without caveat: the auditor verifies the chain from the envelope bytes plus a fingerprint pinned **from the customer**. Mipiti is pure transport — it holds no customer private key and cannot substitute the key without failing the fingerprint gate. Revocation is out-of-band (the customer tells auditors to stop trusting a fingerprint), the same as any pinned key.
+
+### A post-quantum companion for the workspace key
+
+A workspace can register an ML-DSA-87 (FIPS 204) companion beside its ECDSA key. Generate one and register its public half on the workspace:
+
+```bash
+openssl genpkey -algorithm ML-DSA-87 -out workspace-pq.pem
+openssl pkey -in workspace-pq.pem -pubout -out workspace-pq.pub.pem
+```
+
+Pass the private half with `--workspace-pq-signing-key` (env: `MIPITI_WORKSPACE_PQ_SIGNING_KEY`; action input `workspace-pq-signing-key`). Every submission then also carries an ML-DSA-87 signature by the companion: over the results-hash string for a workspace signature, over the DSSE PAE for a customer bundle, and over the run's results-hash string (`sha256:<hex>` of the rows as submitted) for a keyless (Sigstore) run. Once a workspace registers a companion, it accepts **every** run only with that signature, keyless runs included, so a break of ECDSA alone forges no run's contents. The companion accompanies an attestation and is never one by itself: with no workspace key, customer key or OIDC token, `mipiti-verify run` refuses it.
+
+Sigstore still proves the CI identity of a keyless run, and that proof is classical: the public Sigstore instance certifies ECDSA P-256 keys only (its ML-DSA support is still experimental). The companion is what makes the run's contents survive a break of ECDSA.
+
+An auditor pins the companion with `--expected-workspace-pq-key`: every run in the package must then carry its signature, whatever else signed it. The signature is what ties a run to the pinned workspace; the package's own workspace fields are unsigned and never read for it. Pin it for runs made after the companion was registered.
+
+#### Holding the companion in a key service
+
+So that CI holds no post-quantum key material, the companion can be a key held in a service that signs with ML-DSA-87 and never releases the key. Pass a URI in place of the PEM path:
+
+| Service | `--workspace-pq-signing-key` | Key | Install |
+|---|---|---|---|
+| AWS KMS | `awskms:<key ARN>` | key spec `ML_DSA_87`, usage `SIGN_VERIFY` | `mipiti-verify[aws]` |
+| Google Cloud KMS | `gcpkms:projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>/cryptoKeyVersions/<n>` | algorithm `PQ_SIGN_ML_DSA_87_EXTERNAL_MU` (any message length) or `PQ_SIGN_ML_DSA_87` (messages up to 64 KiB) | `mipiti-verify[gcp]`, or an access token in `GOOGLE_OAUTH_ACCESS_TOKEN` |
+| HashiCorp Vault Enterprise, transit | `vault-transit:<mount>/<key>` | type `ml-dsa`, `parameter_set` `87` (ML-DSA keys in transit are an Enterprise feature) | nothing extra |
+| OpenBao, transit | `vault-transit:<mount>/<key>` | type `mldsa-87` | nothing extra |
+
+The action image includes every extra. Before signing anything, mipiti-verify checks the key is ML-DSA-87 (another algorithm or parameter set is refused), and it verifies each signature the service returns against the key's public half over the very message before using it. Register the key's public half on the workspace: `aws kms get-public-key --key-id <ARN>`, `gcloud kms keys versions get-public-key <n> ... --public-key-format=nist-pqc`, or the `public_key` of the transit key's latest version.
+
+Azure Key Vault and Managed HSM offer no ML-DSA keys yet, so they cannot hold the companion; use a PEM key held as a CI secret there, or one of the services above.
+
+**AWS KMS.** Each signature is `kms:Sign` with `MessageType=EXTERNAL_MU` over the message's FIPS 204 `mu`, so any message length is signed. Credentials come from the AWS SDK's default chain. In GitHub Actions, assume a role through the job's OIDC token, a role whose trust policy admits only your repository (and, better, one environment of it), with a policy allowing only `kms:Sign`, `kms:GetPublicKey` and `kms:DescribeKey` on that key:
+
+```yaml
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    environment: verify
+    permissions:
+      contents: read
+      id-token: write   # Sigstore keyless signing, and the AWS role
+    steps:
+      - uses: actions/checkout@<pinned-sha> # vX.Y.Z
+      - uses: aws-actions/configure-aws-credentials@<pinned-sha> # vX.Y.Z
+        with:
+          role-to-assume: arn:aws:iam::<account>:role/<companion-signer>
+          aws-region: <region>
+      - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
+        with:
+          api-key: ${{ secrets.MIPITI_API_KEY }}
+          workspace-pq-signing-key: awskms:arn:aws:kms:<region>:<account>:key/<key-id>
+```
+
+**Google Cloud KMS.** An external-mu key version is sent the message's `mu` (`digest.externalMu`); a pure one is sent the message itself, up to Cloud KMS's 64 KiB limit, so prefer the external-mu variant. The public key is read in `NIST_PQC` format. Credentials are an access token in `GOOGLE_OAUTH_ACCESS_TOKEN`, else Application Default Credentials. In GitHub Actions, authenticate through Workload Identity Federation as a service account granted only `cloudkms.cryptoKeyVersions.useToSign` and `cloudkms.cryptoKeyVersions.viewPublicKey` on that key, and pass the action the access token: the action runs in a container, which does not see the credentials file `google-github-actions/auth` writes on the runner.
+
+```yaml
+    steps:
+      - uses: actions/checkout@<pinned-sha> # vX.Y.Z
+      - id: gcp
+        uses: google-github-actions/auth@<pinned-sha> # vX.Y.Z
+        with:
+          workload_identity_provider: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
+          service_account: <companion-signer>@<project>.iam.gserviceaccount.com
+          token_format: access_token
+      - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
+        env:
+          GOOGLE_OAUTH_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
+        with:
+          api-key: ${{ secrets.MIPITI_API_KEY }}
+          workspace-pq-signing-key: gcpkms:projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>/cryptoKeyVersions/1
+```
+
+**Vault or OpenBao transit.** The message is signed as it is (pure ML-DSA-87) by the key's latest version, at `VAULT_ADDR` (`VAULT_NAMESPACE` is sent where set). The token is `VAULT_TOKEN` where set, else a JWT login at `auth/<VAULT_AUTH_PATH, default jwt>/login` with `VAULT_ROLE` and a JWT from `VAULT_JWT`, or the CI's own OIDC token minted for audience `VAULT_JWT_AUDIENCE`. The token's policy needs only `read` on `<mount>/keys/<key>` and `update` on `<mount>/sign/<key>`:
+
+```yaml
+      - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
+        env:
+          VAULT_ADDR: https://vault.example.com
+          VAULT_ROLE: mipiti-verify          # a jwt role bound to this repository
+          VAULT_JWT_AUDIENCE: https://vault.example.com
+        with:
+          api-key: ${{ secrets.MIPITI_API_KEY }}
+          workspace-pq-signing-key: vault-transit:transit/mipiti-companion
+```
 
 ## API Key Scopes
 
@@ -640,6 +726,7 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 | `sigstore-tuf-url` | No | `""` | Custom Sigstore TUF root URL for private deployments (default public `sigstore.dev`) |
 | `sigstore-trust-config` | No | `""` | Path to a pre-downloaded Sigstore ClientTrustConfig JSON for fully air-gapped CI (skips all TUF fetches) |
 | `workspace-signing-key` | No | `""` | PEM ECDSA P-256 private key for workspace-attested submission. Used when no OIDC token is available (Jenkins, Buildkite, self-managed GitLab without ID tokens) or when `signing-prefer=workspace` |
+| `workspace-pq-signing-key` | No | `""` | The workspace's post-quantum companion, a PEM ML-DSA-87 private key, or a key held in a key service (`awskms:`, `gcpkms:`, `vault-transit:`; see "Holding the companion in a key service"): every attested submission (workspace key, customer key or keyless) also carries an ML-DSA-87 signature by it |
 | `signing-prefer` | No | `sigstore` | When both an OIDC token and a workspace key are available, prefer this signer (`sigstore` or `workspace`) |
 | `require-attestation` | No | `false` | Fail the run when no attestation is produced. Default behaviour is to log a warning and submit unsigned when both Sigstore and workspace-ECDSA signing are unavailable; set to `true` for security-sensitive CI gates that should fail-close on missing attestation |
 | `junit-report` | No | `""` | JUnit XML report(s) your test step wrote, relative to `project-root`; recorded as a signed test-result attestation before verifying |

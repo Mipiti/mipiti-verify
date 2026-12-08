@@ -207,6 +207,7 @@ def sign_verification_statement(
     results: list[dict[str, Any]],
     key_path: str | Path,
     passphrase: str | None = None,
+    pq_signer: Any = None,
 ) -> str:
     """Sign a Mipiti verification run as a customer-keyed DSSE attestation.
 
@@ -226,6 +227,9 @@ def sign_verification_statement(
         results: Per-assertion tier verdicts.
         key_path: Path to the customer's PEM ECDSA P-256 private key.
         passphrase: Optional passphrase for an encrypted PEM key.
+        pq_signer: The key's ML-DSA-87 companion
+            (``workspace_key_signer.WorkspacePQSigner``), or None. With one,
+            the bundle also carries its signature over the same PAE.
 
     Returns:
         JSON-serialised ``customer-dsse`` bundle::
@@ -236,7 +240,12 @@ def sign_verification_statement(
               "payloadType": "application/vnd.in-toto+json",
               "payload":     "<base64(Statement bytes)>",
               "signature":   "<base64(DER ECDSA P-256/SHA-256 over PAE)>",
-              "public_key_pem": "<customer P-256 public key, PEM SPKI>"
+              "public_key_pem": "<customer P-256 public key, PEM SPKI>",
+              # with a post-quantum companion:
+              "pq_algorithm": "ML-DSA-87",
+              "pq_signature": "<base64(ML-DSA-87 signature over PAE)>",
+              "pq_key_fingerprint": "<hex SHA-256 of the raw public key>",
+              "pq_public_key": "<raw public key, base64>"
             }
 
     Raises:
@@ -273,4 +282,10 @@ def sign_verification_statement(
         "signature": base64.b64encode(signature_der).decode("ascii"),
         "public_key_pem": public_key_pem,
     }
+    if pq_signer is not None:
+        # The companion signs the same PAE bytes as the ECDSA key. Its
+        # public key travels for convenience, as the PEM above does: trust
+        # in it derives from the fingerprint the auditor pins.
+        bundle.update(pq_signer.fields(pae))
+        bundle["pq_public_key"] = pq_signer.public_key_b64
     return json.dumps(bundle)

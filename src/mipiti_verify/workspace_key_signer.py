@@ -2,46 +2,60 @@
 
 When OIDC isn't available (Jenkins, Buildkite, self-managed GitLab without
 ID tokens, air-gapped CI), customers can register an ECDSA P-256 public
-key on their Mipiti workspace (`Workspace.verification_public_key`) and
-keep the private half local. This module signs the per-tier
-``content_hash`` with that private key so submissions still carry an
-attestation that the backend can verify against the registered public
-key — no Sigstore / OIDC dependency.
+key on their Mipiti workspace and keep the private half local. This module
+signs each submission's results hash with that private key, so the
+submission carries an attestation the platform verifies against the
+registered public key, and an auditor verifies again from the audit
+envelope, with no Sigstore or OIDC dependency.
 
-The signing format mirrors what the backend expects on the
-``signature`` + ``signed_hash`` body fields of
+What is signed, on the ``signature`` + ``signed_hash`` body fields of
 ``POST /api/models/{id}/verification/results``:
 
-  - ``signed_hash`` — the hex-encoded SHA-256 of the canonical results
-    payload (already computed by ``runner.compute_content_hash``; we
-    strip the ``sha256:`` prefix so the wire form is just hex).
-  - ``signature`` — base64-encoded raw ECDSA P-256 signature
-    (DER-encoded ``ASN.1 ECDSA-Sig-Value``) over the SHA-256 digest.
+  - ``signed_hash``: the results hash, the string ``sha256:<hex>`` where
+    ``<hex>`` is the SHA-256 of the canonical JSON of the result rows
+    exactly as submitted (:func:`results_hash`);
+  - ``signature``: base64 of the DER ECDSA P-256 signature, under SHA-256,
+    of that string's UTF-8 bytes.
 
-Verification on the backend side uses the same hash + the workspace's
-registered ``verification_public_key`` (PEM-encoded).
+The platform checks the same message the same way, and the audit envelope
+carries the string as ``results_hash``, so the platform, an auditor and a
+client signing by hand (``openssl dgst -sha256 -sign``) all read one form.
 
-The private key is loaded from a PEM file on disk. The file is read
-once per signer construction; the in-memory key object is reused for
-every per-tier signature. On any load or sign failure, callers receive
-empty strings and proceed to submit unsigned — the run still completes,
-matching the "submit without attestation" fallback behaviour from
-``runner._sign_with_sigstore``.
+The private key is loaded from a PEM file on disk, once per signer.
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import re
 from pathlib import Path
+from typing import Any
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
+_RESULTS_HASH = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def canonical_results_text(results: list[dict[str, Any]]) -> str:
+    """The canonical JSON of the result rows as submitted: keys sorted, no
+    whitespace, non-ASCII escaped. The platform rebuilds the same text from
+    the rows it receives (the fields each row carried, nothing else)."""
+    return json.dumps(results, separators=(",", ":"), sort_keys=True)
+
+
+def results_hash(results: list[dict[str, Any]]) -> str:
+    """``sha256:<hex>`` of :func:`canonical_results_text`: the string a
+    workspace key signs."""
+    digest = hashlib.sha256(canonical_results_text(results).encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"
+
 
 class WorkspaceKeySigner:
     """ECDSA P-256 signer that produces ``signature`` + ``signed_hash``
-    pairs accepted by the Mipiti backend.
+    pairs accepted by the Mipiti platform.
 
     Construction loads the PEM private key once. Loading errors raise
     ``ValueError`` with a message suitable for surfacing to the CLI.
@@ -64,39 +78,86 @@ class WorkspaceKeySigner:
         if not isinstance(key, ec.EllipticCurvePrivateKey):
             raise ValueError(
                 f"Workspace signing key at {path} is not an EC private key "
-                f"(got {type(key).__name__}). The Mipiti backend expects ECDSA P-256."
+                f"(got {type(key).__name__}). The Mipiti platform expects ECDSA P-256."
             )
 
         if not isinstance(key.curve, ec.SECP256R1):
             raise ValueError(
                 f"Workspace signing key at {path} uses curve "
-                f"{key.curve.name!r}; the Mipiti backend expects P-256 (secp256r1)."
+                f"{key.curve.name!r}; the Mipiti platform expects P-256 (secp256r1)."
             )
 
         self._key = key
 
-    def sign(self, content_hash: str) -> tuple[str, str]:
-        """Sign a ``runner.compute_content_hash`` output.
+    def sign(self, signed_hash: str) -> tuple[str, str]:
+        """Sign a results hash (:func:`results_hash`, ``sha256:<hex>``).
 
-        ``content_hash`` is the value produced by
-        ``runner.compute_content_hash``: a string of the form
-        ``sha256:<hex>``. Returns ``(signature_b64, signed_hex)`` where
-        ``signed_hex`` is the bare hex form (no prefix) and
-        ``signature_b64`` is the base64-encoded DER signature.
+        Returns ``(signature_b64, signed_hash)``: the base64 DER signature
+        over the string's UTF-8 bytes, and the string itself, as the
+        ``signature`` and ``signed_hash`` the submission carries. Anything
+        not of that form is refused, so a malformed hash is never signed.
         """
-        if content_hash.startswith("sha256:"):
-            signed_hex = content_hash[len("sha256:"):]
-        else:
-            signed_hex = content_hash
-
-        # The hash is already SHA-256; we sign its digest bytes directly.
-        digest_bytes = bytes.fromhex(signed_hex)
-        if len(digest_bytes) != hashlib.sha256().digest_size:
+        if not isinstance(signed_hash, str) or not _RESULTS_HASH.fullmatch(signed_hash):
             raise ValueError(
-                f"content_hash hex length {len(signed_hex)} does not match "
-                f"SHA-256 digest size — refusing to sign malformed input."
+                f"refusing to sign {signed_hash!r}: a results hash is 'sha256:' "
+                "followed by 64 lowercase hex digits."
             )
+        signature_der = self._key.sign(signed_hash.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
+        return base64.b64encode(signature_der).decode("ascii"), signed_hash
 
-        signature_der = self._key.sign(digest_bytes, ec.ECDSA(hashes.SHA256()))
-        signature_b64 = base64.b64encode(signature_der).decode("ascii")
-        return signature_b64, signed_hex
+
+class WorkspacePQSigner:
+    """The workspace key's ML-DSA-87 (FIPS 204) companion.
+
+    Where the workspace registered a post-quantum public key beside its
+    ECDSA key, the platform accepts a run signed with the workspace key only
+    when it also carries an ML-DSA-87 signature by that companion over the
+    same message, so a break of ECDSA alone forges nothing the workspace
+    signs. Loaded from an unencrypted PKCS#8 PEM (``openssl genpkey
+    -algorithm ML-DSA-87``)."""
+
+    ALGORITHM = "ML-DSA-87"
+
+    def __init__(self, key_path: str | Path) -> None:
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+
+        path = Path(key_path)
+        try:
+            data = path.read_bytes()
+        except OSError as e:
+            raise ValueError(f"Cannot read workspace post-quantum key at {path}: {e}") from e
+        try:
+            key = serialization.load_pem_private_key(data, password=None)
+        except Exception as e:
+            raise ValueError(
+                f"Workspace post-quantum key at {path} is not a valid unencrypted "
+                f"PEM private key: {e}") from e
+        if not isinstance(key, mldsa.MLDSA87PrivateKey):
+            raise ValueError(
+                f"Workspace post-quantum key at {path} is not an ML-DSA-87 private key "
+                f"(got {type(key).__name__}).")
+        self._key = key
+        #: Hex SHA-256 of the raw public key: the name the platform and an
+        #: auditor know the companion by.
+        self.fingerprint = hashlib.sha256(key.public_key().public_bytes_raw()).hexdigest()
+        self.public_key_b64 = base64.b64encode(key.public_key().public_bytes_raw()).decode("ascii")
+
+    def sign(self, message: bytes) -> str:
+        """Base64 of the ML-DSA-87 signature of ``message``: the results-hash
+        string's bytes for a workspace signature, the DSSE PAE for a customer
+        bundle (each exactly what the ECDSA signature beside it covers)."""
+        return base64.b64encode(self._key.sign(message)).decode("ascii")
+
+    def fields(self, message: bytes) -> dict[str, str]:
+        """The submission's post-quantum fields for ``message``."""
+        return {"pq_algorithm": self.ALGORITHM, "pq_signature": self.sign(message),
+                "pq_key_fingerprint": self.fingerprint}
+
+
+def load_pq_signer(spec: str) -> Any:
+    """The companion signer ``spec`` names: a key held in a key service
+    (``awskms:``, ``gcpkms:``, ``vault-transit:``; :mod:`.pq_key_services`),
+    else the path of an ML-DSA-87 PEM private key."""
+    from .pq_key_services import remote_signer
+
+    return remote_signer(spec) or WorkspacePQSigner(spec)

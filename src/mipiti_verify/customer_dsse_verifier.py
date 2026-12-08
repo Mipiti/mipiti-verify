@@ -62,6 +62,10 @@ class CustomerDsseResult:
     key_fingerprint: str
     statement: dict[str, Any]
     predicate: dict[str, Any]
+    #: The post-quantum check of the bundle's ML-DSA-87 signature over the
+    #: same PAE (``post_quantum.Check``): dual, classical or unchecked; a
+    #: failed one raises instead.
+    post_quantum: Any = None
 
 
 def key_fingerprint(public_key_pem: str) -> str:
@@ -94,6 +98,7 @@ def verify_customer_dsse_bundle(
     *,
     content_hash: str,
     expected_fingerprint: str,
+    expected_pq_fingerprint: str = "",
 ) -> CustomerDsseResult:
     """Verify a ``customer-dsse`` bundle fully offline.
 
@@ -106,6 +111,13 @@ def verify_customer_dsse_bundle(
             fingerprint (SHA-256 hex of DER SPKI). Step 3 — the
             vendor-independence gate. **Required**; callers must never
             silently trust the bundle's embedded PEM.
+        expected_pq_fingerprint: The auditor's pinned fingerprint of the
+            key's ML-DSA-87 companion (hex SHA-256 of the raw public key),
+            or ``""``. Pinned, the bundle must carry a verifying ML-DSA-87
+            signature by that key over the same PAE (step 5): a stripped
+            signature is refused. Unpinned, a signature the bundle carries
+            is checked against its own copy of the key and reported
+            unpinned, and a bundle with none reads as classically signed.
 
     Returns:
         ``CustomerDsseResult`` on success.
@@ -230,6 +242,25 @@ def verify_customer_dsse_bundle(
             f"Statement carries {sorted(digests)})"
         )
 
+    # --- Step 5: the ML-DSA-87 companion's signature over the same PAE ---
+    # The pairing rule the platform's own keys follow (post_quantum.check):
+    # with the companion pinned, its signature is required; a key the
+    # bundle carries that no pin names is checked but reported unpinned.
+    from . import post_quantum as PQ
+
+    def _text(name: str) -> str:
+        value = bundle.get(name, "")
+        return value if isinstance(value, str) else ""
+
+    trusted = (PQ.TrustedKeys(source="--expected-workspace-pq-key",
+                              companions={computed_fp: expected_pq_fingerprint})
+               if expected_pq_fingerprint else None)
+    pq = PQ.check(pae, ecdsa_kid=computed_fp, signature_b64=_text("pq_signature"),
+                  kid=_text("pq_key_fingerprint"), algorithm=_text("pq_algorithm"),
+                  trusted=trusted, embedded_key_b64=_text("pq_public_key"))
+    if pq.failed:
+        raise CustomerDsseVerificationError(f"step 5: post-quantum signature: {pq.detail}")
+
     predicate = statement.get("predicate", {})
     if not isinstance(predicate, dict):
         predicate = {}
@@ -237,4 +268,5 @@ def verify_customer_dsse_bundle(
         key_fingerprint=computed_fp,
         statement=statement,
         predicate=predicate,
+        post_quantum=pq,
     )

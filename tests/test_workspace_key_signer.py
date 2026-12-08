@@ -1,21 +1,33 @@
-"""Tests for the workspace-ECDSA fallback signer."""
+"""Tests for the workspace-ECDSA signer: what it signs is the results hash
+string of the rows submitted, under ECDSA P-256 with SHA-256, the one form
+the platform, an auditor and a client signing by hand all read."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa, utils
 
-from mipiti_verify.workspace_key_signer import WorkspaceKeySigner
+from mipiti_verify.workspace_key_signer import (
+    WorkspaceKeySigner,
+    canonical_results_text,
+    results_hash,
+)
+
+ROWS = [
+    {"assertion_id": "a2", "tier": 1, "result": "fail", "details": "café"},
+    {"assertion_id": "a1", "tier": 1, "result": "pass", "details": "", "reached": True},
+]
 
 
-def _write_p256_key(tmp_path: Path) -> Path:
-    """Write a freshly generated unencrypted P-256 PEM and return its path."""
-    key = ec.generate_private_key(ec.SECP256R1())
+def _key_and_path(tmp_path: Path, curve=ec.SECP256R1):
+    key = ec.generate_private_key(curve())
     pem = key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,
@@ -23,17 +35,49 @@ def _write_p256_key(tmp_path: Path) -> Path:
     )
     path = tmp_path / "ws.pem"
     path.write_bytes(pem)
-    return path
+    return key, path
 
 
-def test_load_p256_pem(tmp_path: Path) -> None:
-    path = _write_p256_key(tmp_path)
-    signer = WorkspaceKeySigner(path)
-    # Sign a known digest to confirm the key loaded.
-    digest_hex = hashlib.sha256(b"hello").hexdigest()
-    signature_b64, signed_hex = signer.sign(f"sha256:{digest_hex}")
-    assert signed_hex == digest_hex
-    assert base64.b64decode(signature_b64)
+def test_results_hash_is_sha256_of_the_canonical_rows() -> None:
+    text = json.dumps(ROWS, separators=(",", ":"), sort_keys=True)
+    assert canonical_results_text(ROWS) == text
+    assert results_hash(ROWS) == "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+    # Non-ASCII is escaped, as the platform's canonical text escapes it.
+    assert "\\u00e9" in canonical_results_text(ROWS)
+
+
+def test_the_signature_is_ecdsa_sha256_over_the_hash_string(tmp_path: Path) -> None:
+    key, path = _key_and_path(tmp_path)
+    h = results_hash(ROWS)
+    signature_b64, signed_hash = WorkspaceKeySigner(path).sign(h)
+    assert signed_hash == h
+    key.public_key().verify(base64.b64decode(signature_b64), h.encode("utf-8"),
+                            ec.ECDSA(hashes.SHA256()))
+
+
+def test_the_signature_is_not_over_the_digest_bytes(tmp_path: Path) -> None:
+    """The earlier forms (a signature over the digest's bytes, hashed or
+    prehashed) are what neither the platform nor an auditor reads."""
+    key, path = _key_and_path(tmp_path)
+    h = results_hash(ROWS)
+    signature = base64.b64decode(WorkspaceKeySigner(path).sign(h)[0])
+    digest = bytes.fromhex(h[len("sha256:"):])
+    with pytest.raises(InvalidSignature):
+        key.public_key().verify(signature, digest, ec.ECDSA(hashes.SHA256()))
+    with pytest.raises(InvalidSignature):
+        key.public_key().verify(signature, digest, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
+
+
+@pytest.mark.parametrize("bad", [
+    "ab" * 32,                       # bare hex, the earlier wire form
+    "sha256:deadbeef",               # wrong length
+    "sha256:" + "AB" * 32,           # uppercase
+    "sha512:" + "ab" * 32,
+])
+def test_anything_but_a_results_hash_is_refused(tmp_path: Path, bad: str) -> None:
+    _key, path = _key_and_path(tmp_path)
+    with pytest.raises(ValueError, match="results hash"):
+        WorkspaceKeySigner(path).sign(bad)
 
 
 def test_missing_file_raises_value_error(tmp_path: Path) -> None:
@@ -62,53 +106,6 @@ def test_rsa_key_rejected(tmp_path: Path) -> None:
 
 
 def test_wrong_curve_rejected(tmp_path: Path) -> None:
-    key = ec.generate_private_key(ec.SECP384R1())
-    pem = key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
-    path = tmp_path / "p384.pem"
-    path.write_bytes(pem)
+    _key, path = _key_and_path(tmp_path, ec.SECP384R1)
     with pytest.raises(ValueError, match="P-256"):
         WorkspaceKeySigner(path)
-
-
-def test_signature_verifies_against_public_key(tmp_path: Path) -> None:
-    """End-to-end: signer output verifies under the matching public key."""
-    key = ec.generate_private_key(ec.SECP256R1())
-    pem = key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
-    path = tmp_path / "ws.pem"
-    path.write_bytes(pem)
-    signer = WorkspaceKeySigner(path)
-
-    payload = b'{"some":"canonical-json"}'
-    digest_hex = hashlib.sha256(payload).hexdigest()
-    signature_b64, signed_hex = signer.sign(f"sha256:{digest_hex}")
-    assert signed_hex == digest_hex
-
-    sig_der = base64.b64decode(signature_b64)
-    digest_bytes = bytes.fromhex(signed_hex)
-    # Should not raise — verifies the DER ECDSA signature over the digest.
-    key.public_key().verify(sig_der, digest_bytes, ec.ECDSA(hashes.SHA256()))
-
-
-def test_accepts_bare_hex_without_prefix(tmp_path: Path) -> None:
-    path = _write_p256_key(tmp_path)
-    signer = WorkspaceKeySigner(path)
-    digest_hex = hashlib.sha256(b"x").hexdigest()
-    signature_b64, signed_hex = signer.sign(digest_hex)  # no "sha256:" prefix
-    assert signed_hex == digest_hex
-    assert signature_b64
-
-
-def test_rejects_malformed_hex(tmp_path: Path) -> None:
-    path = _write_p256_key(tmp_path)
-    signer = WorkspaceKeySigner(path)
-    # 16 hex chars instead of 64 — wrong digest size.
-    with pytest.raises(ValueError, match="SHA-256 digest size"):
-        signer.sign("sha256:deadbeefdeadbeef")

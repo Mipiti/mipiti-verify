@@ -5227,6 +5227,36 @@ class TestContributingRunsProvenance:
         )
         assert "Run-level provenance: PARTIAL (1/2 run(s) verified" in out_flat
 
+    def test_a_run_whose_canonical_bytes_hash_is_verified_whatever_its_flag(self, tmp_path):
+        """The flag speaks only where the canonical bytes are absent: a run
+        carrying them, hashing to its results hash, is verified."""
+        k1, k2 = self._keypair(), self._keypair()
+        run1 = self._signed_run(
+            k1, "run-aaaa1111", [
+                {"assertion_id": "asrt_001", "result": "pass", "tier": 1},
+            ],
+        )
+        run2 = self._signed_run(
+            k2, "run-bbbb2222", [
+                {"assertion_id": "asrt_002", "result": "pass", "tier": 1},
+            ],
+        )
+        run2["content_integrity"]["unverifiable_serialization"] = True
+        results = [
+            {"assertion_id": "asrt_001", "result": "pass", "tier": 1,
+             "control_id": "c1"},
+            {"assertion_id": "asrt_002", "result": "pass", "tier": 1,
+             "control_id": "c1"},
+        ]
+        path, _ = self._build_pkg(
+            tmp_path, contributing_runs=[run1, run2], results=results,
+        )
+        result = CliRunner().invoke(main, ["audit", path])
+        assert result.exit_code == 0, result.output
+        out_flat = " ".join(result.output.split())
+        assert "UNVERIFIABLE SERIALIZATION" not in out_flat
+        assert "Run-level provenance: VERIFIED (2/2 run(s)" in out_flat
+
     # ----- Unresolved / orphan key -----
 
     def test_orphan_run_key_unresolved_with_hint(self, tmp_path):

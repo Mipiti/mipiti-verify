@@ -595,6 +595,12 @@ class TestChooseAttestation:
         client.key_scope = "verifier"
         return Runner(client=client, **kwargs)
 
+    def _rows_hash(self) -> str:
+        """The results hash of the rows ``_call_kwargs`` submits: what a
+        workspace key signs (never the content hash)."""
+        from mipiti_verify.workspace_key_signer import results_hash
+        return results_hash(self._call_kwargs()["results"])
+
     def _call_kwargs(self):
         return dict(
             model_id="m-abc",
@@ -630,7 +636,7 @@ class TestChooseAttestation:
         mock_sign.assert_not_called()
         assert bundle == ""
         assert signature  # base64 DER
-        assert signed_hash == "ab" * 32
+        assert signed_hash == self._rows_hash()
         assert dsse_bundle == ""
 
     @patch("mipiti_verify.runner.sign_verification_statement")
@@ -646,7 +652,7 @@ class TestChooseAttestation:
         mock_sign.assert_not_called()
         assert bundle == ""
         assert signature
-        assert signed_hash == "ab" * 32
+        assert signed_hash == self._rows_hash()
         assert dsse_bundle == ""
 
     @patch("mipiti_verify.runner.sign_verification_statement")
@@ -664,7 +670,7 @@ class TestChooseAttestation:
         bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
         assert bundle == ""
         assert signature
-        assert signed_hash == "ab" * 32
+        assert signed_hash == self._rows_hash()
         assert dsse_bundle == ""
 
     def test_no_signer_returns_all_empty(self) -> None:

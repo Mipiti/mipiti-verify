@@ -1297,6 +1297,31 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
     ),
 )
 @click.option(
+    "--workspace-pq-signing-key",
+    "workspace_pq_signing_key_path",
+    default=None,
+    # A path or an awskms: URI, so not a click.Path: a path that cannot be
+    # read is refused when the signer loads it.
+    type=str,
+    envvar="MIPITI_WORKSPACE_PQ_SIGNING_KEY",
+    help=(
+        "The workspace's post-quantum companion: the path of a PEM ML-DSA-87 "
+        "private key, or a key held in a key service so CI holds no key "
+        "material: awskms:<key ARN> (AWS KMS, mipiti-verify[aws]), "
+        "gcpkms:<key version name> (Google Cloud KMS, mipiti-verify[gcp]), or "
+        "vault-transit:<mount>/<key> (Vault Enterprise or OpenBao transit, "
+        "VAULT_ADDR with VAULT_TOKEN or VAULT_ROLE). "
+        "Every attested submission then also carries an ML-DSA-87 signature "
+        "by it: over the same bytes as a workspace-key signature "
+        "(--workspace-signing-key) or customer DSSE bundle (--customer-key), "
+        "and over the run's results hash for a keyless (Sigstore) run. "
+        "Required for every run by a workspace that registered the matching "
+        "public key. Never used alone: with no workspace key, customer key "
+        "or OIDC token the run is refused. Generate one with "
+        "`openssl genpkey -algorithm ML-DSA-87`."
+    ),
+)
+@click.option(
     "--signing-prefer",
     default="sigstore",
     type=click.Choice(["sigstore", "workspace"], case_sensitive=False),
@@ -1395,6 +1420,7 @@ def run(
     rejudge: tuple,
     component_id: str | None,
     auto_component_path: bool,
+    workspace_pq_signing_key_path: str | None = None,
 ) -> None:
     """Run verification against pending assertions for MODEL_ID.
 
@@ -1469,6 +1495,7 @@ def run(
             customer_key_path=customer_key_path,
             customer_key_passphrase=customer_key_passphrase,
             signing_prefer=signing_prefer,
+            workspace_pq_signing_key_path=workspace_pq_signing_key_path,
             require_attestation=require_attestation,
             dry_run=dry_run,
             reverify=reverify,
@@ -3971,6 +3998,45 @@ def _run_pq_failure(ci: dict, signed_hash: str, ecdsa_kid: str, key_url: str,
     return f"post-quantum signature: {result.detail}" if result.failed else ""
 
 
+def _workspace_pq_pin_failure(ci: dict, results_hash: str, pin: str) -> str:
+    """Why a run row fails the auditor's pin of the workspace's ML-DSA-87
+    companion (``--expected-workspace-pq-key``), or ``""``.
+
+    A workspace with a companion has every run signed by it, so every row
+    must carry the companion's signature over the row's results hash: a
+    workspace-signed row in its ``post_quantum`` block (no other signer's
+    record is kept there for it), any other row (keyless, notarized by the
+    platform alone) in its ``workspace_post_quantum`` block. A customer DSSE
+    row is checked inside its bundle, over the PAE, by the bundle check. The
+    key is the pinned one: its copy in the row must hash to the pin, and a
+    row with no signature, one by another key or one that does not verify
+    fails. Nothing here reads which workspace the package says the row
+    belongs to: the signature by the pinned key is what makes it the
+    workspace's."""
+    from . import post_quantum as PQ
+
+    if not pin or (ci or {}).get("key_source") == "customer_dsse":
+        return ""
+    name = "post_quantum" if ci.get("key_source") == "workspace" else "workspace_post_quantum"
+    block = ci.get(name)
+    block = block if isinstance(block, dict) else {}
+
+    def _text(field: str) -> str:
+        value = block.get(field, "")
+        return value if isinstance(value, str) else ""
+
+    if not isinstance(results_hash, str) or not results_hash:
+        return ("workspace post-quantum pin: the row has no results hash for the "
+                "companion's signature to cover")
+    trusted = PQ.TrustedKeys(source="--expected-workspace-pq-key", companions={"row": pin})
+    result = PQ._check(results_hash.encode("utf-8"), ecdsa_kid="row",
+                       signature_b64=_text("signature"), kid=_text("key_fingerprint"),
+                       algorithm=_text("algorithm"), trusted=trusted,
+                       embedded_key_b64=_text("public_key"))
+    return (f"workspace post-quantum pin: {result.detail}"
+            if result.status != PQ.DUAL else "")
+
+
 def _verify_contributing_runs(
     runs: list,
     envelope_assertion_ids: set,
@@ -3982,6 +4048,7 @@ def _verify_contributing_runs(
     sigstore_tuf_url: str | None,
     sigstore_trust_config_path: str | None,
     pq_trust=None,
+    workspace_pq_pin: str = "",
 ) -> dict:
     """Verify each ``contributing_runs`` entry independently and
     reconstruct the report's verification state from the verified runs.
@@ -4120,6 +4187,13 @@ def _verify_contributing_runs(
                 "modified.",
                 _HINT_UNVERIFIABLE_SERIALIZATION,
             ))
+        # The pinned workspace companion's signature over this run's results
+        # hash, whatever signed the run.
+        if workspace_pq_pin:
+            pin_failure = _workspace_pq_pin_failure(rci, results_hash, workspace_pq_pin)
+            if pin_failure:
+                tamper = True
+                notes.append((pin_failure, _HINT_RUN_TAMPER))
 
         # 2. Signature over the stored hash string bytes.
         signature_b64 = rci.get("signature", "")
@@ -4557,6 +4631,22 @@ def _verify_contributing_runs(
     ),
 )
 @click.option(
+    "--expected-workspace-pq-key",
+    "expected_workspace_pq_fingerprint",
+    default=None,
+    help=(
+        "Pin the fingerprint of the workspace's ML-DSA-87 companion (hex "
+        "SHA-256 of the raw public key, shown in the workspace settings). "
+        "Every run in the package must then carry a verifying ML-DSA-87 "
+        "signature by this key over the run's results hash (over the PAE "
+        "for a customer DSSE bundle), whatever else signed it, keyless "
+        "(Sigstore) runs included: a run without one fails. The signature "
+        "is what ties a run to the pinned workspace; the package's own "
+        "workspace fields are never read for it. Pin it for runs made after "
+        "the companion was registered."
+    ),
+)
+@click.option(
     "--platform-pubkey",
     "platform_pubkey_path",
     default=None,
@@ -4783,6 +4873,7 @@ def audit(
     recheck_timeout: int,
     tools_mode: str,
     full_output: bool,
+    expected_workspace_pq_fingerprint: str | None = None,
 ) -> None:
     """Verify an audit package, signed HTML report, or signed PDF report.
 
@@ -4877,6 +4968,7 @@ def audit(
             recheck_timeout=recheck_timeout,
             tools_mode=tools_mode,
             render=render,
+            expected_workspace_pq_fingerprint=expected_workspace_pq_fingerprint,
         )
     finally:
         # Any abort path (usage error, hard verification failure, an
@@ -4913,6 +5005,7 @@ def _audit_impl(
     recheck_timeout: int = 600,
     tools_mode: str = "local",
     platform_pq_pubkey_path: str | None = None,
+    expected_workspace_pq_fingerprint: str | None = None,
 ) -> None:
     """Audit-command implementation. See ``audit`` for the contract;
     ``render`` selects between the summary and full output modes."""
@@ -5116,6 +5209,14 @@ def _audit_impl(
                 expected_issuer=expected_anchor_issuer,
                 sigstore_tuf_url=sigstore_tuf_url,
                 sigstore_trust_config_path=sigstore_trust_config_path)
+
+    # The workspace's post-quantum companion, pinned out-of-band from the
+    # customer (--expected-workspace-pq-key) is required of EVERY run row of
+    # the package, whatever signed it (_workspace_pq_pin_failure): a row the
+    # companion did not sign over the row's own results hash fails. What
+    # binds a row to the pinned workspace is that signature itself, never
+    # the package's unsigned workspace metadata: a row the companion signed
+    # is the workspace's, and any other row fails the pin.
 
     import hashlib
     import base64
@@ -6200,6 +6301,7 @@ def _audit_impl(
                     dsse_bundle_raw,
                     content_hash=bind_hash,
                     expected_fingerprint=expected_fp,
+                    expected_pq_fingerprint=expected_workspace_pq_fingerprint or "",
                 )
                 content_verified = True
                 console.print(
@@ -6209,6 +6311,15 @@ def _audit_impl(
                     "  DSSE signature:  [green]VALID[/green] "
                     "(ECDSA P-256/SHA-256 over the DSSE PAE, offline)"
                 )
+                _dsse_pq = result.post_quantum
+                if _dsse_pq is not None and _dsse_pq.status == "dual":
+                    console.print(
+                        "  Post-quantum:    [green]VALID[/green] (ML-DSA-87 over the "
+                        "same PAE, " + ("pinned)" if _dsse_pq.pinned else
+                                        "by the bundle's own unpinned key)"))
+                elif _dsse_pq is not None:
+                    console.print(f"  Post-quantum:    [yellow]{_dsse_pq.status.upper()}"
+                                  f"[/yellow] ({_dsse_pq.detail})")
                 console.print(
                     f"  Identity pin:    [green]MATCHED[/green] "
                     f"(customer key = {expected_fp!r})"
@@ -6458,6 +6569,24 @@ def _audit_impl(
                 "a signature to verify.[/red]"
             )
             has_failure = True
+
+    # The workspace's post-quantum companion, pinned: the latest run, however
+    # it was signed (a customer DSSE bundle is checked inside its bundle).
+    if expected_workspace_pq_fingerprint:
+        if not ci:
+            console.print("  Workspace PQ pin: [red]FAILED: the package carries no run "
+                          "for the pinned companion to have signed[/red]")
+            has_failure = True
+        else:
+            _pin_failure = _workspace_pq_pin_failure(
+                ci, stored_hash or ci.get("results_hash", ""),
+                expected_workspace_pq_fingerprint)
+            if _pin_failure:
+                console.print(f"  Workspace PQ pin: [red]FAILED: {_pin_failure}[/red]")
+                has_failure = True
+            elif ci.get("key_source") != "customer_dsse":
+                console.print("  Workspace PQ pin: [green]MATCHED[/green] (ML-DSA-87 by the "
+                              "pinned companion over the run's results hash)")
 
     # End of the cryptographic evidence blocks — keep the captured
     # segment for replay after the summary. Everything from here to the
@@ -6794,6 +6923,7 @@ def _audit_impl(
             sigstore_tuf_url=sigstore_tuf_url,
             sigstore_trust_config_path=sigstore_trust_config_path,
             pq_trust=pq_trust,
+            workspace_pq_pin=expected_workspace_pq_fingerprint or "",
         )
         if run_prov["failed"]:
             has_failure = True
