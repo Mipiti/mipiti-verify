@@ -190,6 +190,9 @@ class MipitiClient:
         signed_hash: str = "",
         content_hash: str = "",
         dsse_bundle: str = "",
+        pq_algorithm: str = "",
+        pq_signature: str = "",
+        pq_key_fingerprint: str = "",
     ) -> dict[str, Any]:
         """POST /api/models/{id}/verification/results
 
@@ -206,6 +209,10 @@ class MipitiClient:
         offline with the customer's ECDSA P-256 key). The backend verifies it
         against the customer's registered workspace public key and stores it
         opaquely in the audit envelope; no network at sign or verify time.
+
+        ``pq_*`` carry the workspace key's ML-DSA-87 companion signature over
+        the same ``signed_hash`` string, required by a workspace that
+        registered a post-quantum key beside its ECDSA one.
         """
         body: dict[str, Any] = {
             "pipeline": pipeline,
@@ -220,6 +227,10 @@ class MipitiClient:
             body["signed_hash"] = signed_hash
         if dsse_bundle:
             body["dsse_bundle"] = dsse_bundle
+        if pq_signature:
+            body["pq_algorithm"] = pq_algorithm
+            body["pq_signature"] = pq_signature
+            body["pq_key_fingerprint"] = pq_key_fingerprint
 
         resp = self._client.post(
             f"/api/models/{_seg(model_id)}/verification/results",

@@ -193,6 +193,10 @@ if [ -n "$INPUT_WORKSPACE_SIGNING_KEY" ]; then
   ARGS+=("--workspace-signing-key" "$INPUT_WORKSPACE_SIGNING_KEY")
 fi
 
+if [ -n "${INPUT_WORKSPACE_PQ_SIGNING_KEY:-}" ]; then
+  ARGS+=("--workspace-pq-signing-key" "$INPUT_WORKSPACE_PQ_SIGNING_KEY")
+fi
+
 if [ -n "$INPUT_SIGNING_PREFER" ] && [ "$INPUT_SIGNING_PREFER" != "sigstore" ]; then
   ARGS+=("--signing-prefer" "$INPUT_SIGNING_PREFER")
 fi

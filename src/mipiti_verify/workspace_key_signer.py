@@ -104,3 +104,51 @@ class WorkspaceKeySigner:
             )
         signature_der = self._key.sign(signed_hash.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
         return base64.b64encode(signature_der).decode("ascii"), signed_hash
+
+
+class WorkspacePQSigner:
+    """The workspace key's ML-DSA-87 (FIPS 204) companion.
+
+    Where the workspace registered a post-quantum public key beside its
+    ECDSA key, the platform accepts a run signed with the workspace key only
+    when it also carries an ML-DSA-87 signature by that companion over the
+    same message, so a break of ECDSA alone forges nothing the workspace
+    signs. Loaded from an unencrypted PKCS#8 PEM (``openssl genpkey
+    -algorithm ML-DSA-87``)."""
+
+    ALGORITHM = "ML-DSA-87"
+
+    def __init__(self, key_path: str | Path) -> None:
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+
+        path = Path(key_path)
+        try:
+            data = path.read_bytes()
+        except OSError as e:
+            raise ValueError(f"Cannot read workspace post-quantum key at {path}: {e}") from e
+        try:
+            key = serialization.load_pem_private_key(data, password=None)
+        except Exception as e:
+            raise ValueError(
+                f"Workspace post-quantum key at {path} is not a valid unencrypted "
+                f"PEM private key: {e}") from e
+        if not isinstance(key, mldsa.MLDSA87PrivateKey):
+            raise ValueError(
+                f"Workspace post-quantum key at {path} is not an ML-DSA-87 private key "
+                f"(got {type(key).__name__}).")
+        self._key = key
+        #: Hex SHA-256 of the raw public key: the name the platform and an
+        #: auditor know the companion by.
+        self.fingerprint = hashlib.sha256(key.public_key().public_bytes_raw()).hexdigest()
+        self.public_key_b64 = base64.b64encode(key.public_key().public_bytes_raw()).decode("ascii")
+
+    def sign(self, message: bytes) -> str:
+        """Base64 of the ML-DSA-87 signature of ``message``: the results-hash
+        string's bytes for a workspace signature, the DSSE PAE for a customer
+        bundle (each exactly what the ECDSA signature beside it covers)."""
+        return base64.b64encode(self._key.sign(message)).decode("ascii")
+
+    def fields(self, message: bytes) -> dict[str, str]:
+        """The submission's post-quantum fields for ``message``."""
+        return {"pq_algorithm": self.ALGORITHM, "pq_signature": self.sign(message),
+                "pq_key_fingerprint": self.fingerprint}

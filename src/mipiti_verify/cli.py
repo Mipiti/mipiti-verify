@@ -1297,6 +1297,22 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
     ),
 )
 @click.option(
+    "--workspace-pq-signing-key",
+    "workspace_pq_signing_key_path",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False),
+    envvar="MIPITI_WORKSPACE_PQ_SIGNING_KEY",
+    help=(
+        "PEM ML-DSA-87 private key, the post-quantum companion of the "
+        "workspace key (--workspace-signing-key or --customer-key). Each "
+        "submission signed with the workspace key then also carries an "
+        "ML-DSA-87 signature over the same bytes. Required by a workspace "
+        "that registered the matching public key as its post-quantum key. "
+        "Generate one with `openssl genpkey -algorithm ML-DSA-87`. Keyless "
+        "(Sigstore) submissions carry no post-quantum signature."
+    ),
+)
+@click.option(
     "--signing-prefer",
     default="sigstore",
     type=click.Choice(["sigstore", "workspace"], case_sensitive=False),
@@ -1395,6 +1411,7 @@ def run(
     rejudge: tuple,
     component_id: str | None,
     auto_component_path: bool,
+    workspace_pq_signing_key_path: str | None = None,
 ) -> None:
     """Run verification against pending assertions for MODEL_ID.
 
@@ -1469,6 +1486,7 @@ def run(
             customer_key_path=customer_key_path,
             customer_key_passphrase=customer_key_passphrase,
             signing_prefer=signing_prefer,
+            workspace_pq_signing_key_path=workspace_pq_signing_key_path,
             require_attestation=require_attestation,
             dry_run=dry_run,
             reverify=reverify,
@@ -4557,6 +4575,20 @@ def _verify_contributing_runs(
     ),
 )
 @click.option(
+    "--expected-workspace-pq-key",
+    "expected_workspace_pq_fingerprint",
+    default=None,
+    help=(
+        "Pin the fingerprint of the workspace key's ML-DSA-87 companion "
+        "(hex SHA-256 of the raw public key, shown in the workspace "
+        "settings beside the ECDSA key). A submission signed by the pinned "
+        "workspace key (--expected-workspace-key) or a customer DSSE bundle "
+        "signed by the pinned customer key (--expected-customer-key) must "
+        "then carry a verifying ML-DSA-87 signature by this key over the "
+        "same bytes: a stripped signature is refused."
+    ),
+)
+@click.option(
     "--platform-pubkey",
     "platform_pubkey_path",
     default=None,
@@ -4783,6 +4815,7 @@ def audit(
     recheck_timeout: int,
     tools_mode: str,
     full_output: bool,
+    expected_workspace_pq_fingerprint: str | None = None,
 ) -> None:
     """Verify an audit package, signed HTML report, or signed PDF report.
 
@@ -4877,6 +4910,7 @@ def audit(
             recheck_timeout=recheck_timeout,
             tools_mode=tools_mode,
             render=render,
+            expected_workspace_pq_fingerprint=expected_workspace_pq_fingerprint,
         )
     finally:
         # Any abort path (usage error, hard verification failure, an
@@ -4913,6 +4947,7 @@ def _audit_impl(
     recheck_timeout: int = 600,
     tools_mode: str = "local",
     platform_pq_pubkey_path: str | None = None,
+    expected_workspace_pq_fingerprint: str | None = None,
 ) -> None:
     """Audit-command implementation. See ``audit`` for the contract;
     ``render`` selects between the summary and full output modes."""
@@ -5116,6 +5151,27 @@ def _audit_impl(
                 expected_issuer=expected_anchor_issuer,
                 sigstore_tuf_url=sigstore_tuf_url,
                 sigstore_trust_config_path=sigstore_trust_config_path)
+
+    # The workspace key's post-quantum companion, pinned out-of-band from
+    # the customer as the ECDSA key is: a row signed by the pinned
+    # workspace key then requires an ML-DSA-87 signature by this key, so a
+    # stripped signature is refused (the pairing rule the platform's own
+    # keys follow, with the auditor's pin as the trusted pairing).
+    if expected_workspace_pq_fingerprint:
+        if not (expected_workspace_key_fingerprint or expected_customer_key_path):
+            console.print(
+                "[red]Error:[/red] --expected-workspace-pq-key pins the companion of "
+                "a workspace key: pin that key too (--expected-workspace-key or "
+                "--expected-customer-key).")
+            raise SystemExit(2)
+        from .post_quantum import TrustedKeys
+        _base_pq_trust = pq_trust
+
+        def pq_trust(ecdsa_kid: str):
+            if expected_workspace_key_fingerprint and ecdsa_kid == expected_workspace_key_fingerprint:
+                return TrustedKeys(source="--expected-workspace-pq-key",
+                                   companions={ecdsa_kid: expected_workspace_pq_fingerprint})
+            return _base_pq_trust(ecdsa_kid) if callable(_base_pq_trust) else _base_pq_trust
 
     import hashlib
     import base64
@@ -6200,6 +6256,7 @@ def _audit_impl(
                     dsse_bundle_raw,
                     content_hash=bind_hash,
                     expected_fingerprint=expected_fp,
+                    expected_pq_fingerprint=expected_workspace_pq_fingerprint or "",
                 )
                 content_verified = True
                 console.print(
@@ -6209,6 +6266,15 @@ def _audit_impl(
                     "  DSSE signature:  [green]VALID[/green] "
                     "(ECDSA P-256/SHA-256 over the DSSE PAE, offline)"
                 )
+                _dsse_pq = result.post_quantum
+                if _dsse_pq is not None and _dsse_pq.status == "dual":
+                    console.print(
+                        "  Post-quantum:    [green]VALID[/green] (ML-DSA-87 over the "
+                        "same PAE, " + ("pinned)" if _dsse_pq.pinned else
+                                        "by the bundle's own unpinned key)"))
+                elif _dsse_pq is not None:
+                    console.print(f"  Post-quantum:    [yellow]{_dsse_pq.status.upper()}"
+                                  f"[/yellow] ({_dsse_pq.detail})")
                 console.print(
                     f"  Identity pin:    [green]MATCHED[/green] "
                     f"(customer key = {expected_fp!r})"

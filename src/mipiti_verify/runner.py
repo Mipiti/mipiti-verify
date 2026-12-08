@@ -22,7 +22,7 @@ from .sigstore_signer import sign_verification_statement
 from .tier2 import ABSENCE_TYPES, SUBJECT_FEATURE_DESCRIPTION, SUBJECT_REPOSITORY_FILE
 from .verifiers import get_verifier
 from .verifiers.sound import SCOPE_TYPES
-from .workspace_key_signer import WorkspaceKeySigner
+from .workspace_key_signer import WorkspaceKeySigner, WorkspacePQSigner
 from .workspace_key_signer import results_hash as workspace_results_hash
 
 console = Console(stderr=True)
@@ -564,6 +564,7 @@ class Runner:
         customer_key_path: str | None = None,
         customer_key_passphrase: str | None = None,
         signing_prefer: str = "sigstore",
+        workspace_pq_signing_key_path: str | None = None,
         require_attestation: bool = False,
         dry_run: bool = False,
         reverify: bool = True,
@@ -669,6 +670,27 @@ class Runner:
             "MIPITI_CUSTOMER_SIGNING_KEY_PASSPHRASE", ""
         ) or None
 
+        # The workspace key's ML-DSA-87 companion. Where the workspace
+        # registered one, the platform accepts a run signed with the
+        # workspace key (a bare signature or a customer DSSE bundle) only
+        # with this signature beside the ECDSA one, over the same bytes.
+        # Keyless (Sigstore) runs carry none: their signature is Sigstore's.
+        pq_path = workspace_pq_signing_key_path or os.environ.get(
+            "MIPITI_WORKSPACE_PQ_SIGNING_KEY", ""
+        ) or None
+        self.pq_signer: WorkspacePQSigner | None = None
+        if pq_path:
+            if self.workspace_signer is None and not self.customer_key_path:
+                raise ValueError(
+                    "--workspace-pq-signing-key accompanies --workspace-signing-key "
+                    "or --customer-key: a post-quantum signature is made beside the "
+                    "workspace key's ECDSA one, never alone."
+                )
+            try:
+                self.pq_signer = WorkspacePQSigner(pq_path)
+            except ValueError as e:
+                raise ValueError(f"--workspace-pq-signing-key load failed: {e}") from e
+
         prefer = (signing_prefer or "sigstore").lower()
         if prefer not in ("sigstore", "workspace"):
             raise ValueError(
@@ -735,9 +757,19 @@ class Runner:
                 results=results,
                 key_path=self.customer_key_path,
                 passphrase=self.customer_key_passphrase,
+                pq_signer=self.pq_signer,
             )
         except ValueError as e:
             raise ValueError(f"--customer-key signing failed: {e}") from e
+
+    def _pq_fields(self, signature: str, signed_hash: str) -> dict[str, str]:
+        """The post-quantum fields a bare workspace signature carries: the
+        companion's ML-DSA-87 signature over the same results-hash string.
+        Empty without a companion key, or for a run not signed with the
+        workspace key (a DSSE bundle carries its own; Sigstore none)."""
+        if self.pq_signer is None or not signature or not signed_hash:
+            return {}
+        return self.pq_signer.fields(signed_hash.encode("utf-8"))
 
     def _choose_attestation(
         self,
@@ -1062,6 +1094,7 @@ class Runner:
                 signed_hash=signed_hash,
                 content_hash=content_hash,
                 dsse_bundle=dsse_bundle,
+                **self._pq_fields(signature, signed_hash),
             )
             run_ids.append(resp.get("run_id", ""))
         return run_ids
