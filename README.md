@@ -332,16 +332,20 @@ jobs:
           workspace-pq-signing-key: awskms:arn:aws:kms:<region>:<account>:key/<key-id>
 ```
 
-**Google Cloud KMS.** An external-mu key version is sent the message's `mu` (`digest.externalMu`); a pure one is sent the message itself, up to Cloud KMS's 64 KiB limit, so prefer the external-mu variant. The public key is read in `NIST_PQC` format. Credentials are Application Default Credentials; in GitHub Actions, authenticate through Workload Identity Federation as a service account granted only `cloudkms.cryptoKeyVersions.useToSign` and `cloudkms.cryptoKeyVersions.viewPublicKey` on that key:
+**Google Cloud KMS.** An external-mu key version is sent the message's `mu` (`digest.externalMu`); a pure one is sent the message itself, up to Cloud KMS's 64 KiB limit, so prefer the external-mu variant. The public key is read in `NIST_PQC` format. Credentials are an access token in `GOOGLE_OAUTH_ACCESS_TOKEN`, else Application Default Credentials. In GitHub Actions, authenticate through Workload Identity Federation as a service account granted only `cloudkms.cryptoKeyVersions.useToSign` and `cloudkms.cryptoKeyVersions.viewPublicKey` on that key, and pass the action the access token: the action runs in a container, which does not see the credentials file `google-github-actions/auth` writes on the runner.
 
 ```yaml
     steps:
       - uses: actions/checkout@<pinned-sha> # vX.Y.Z
-      - uses: google-github-actions/auth@<pinned-sha> # vX.Y.Z
+      - id: gcp
+        uses: google-github-actions/auth@<pinned-sha> # vX.Y.Z
         with:
           workload_identity_provider: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
           service_account: <companion-signer>@<project>.iam.gserviceaccount.com
+          token_format: access_token
       - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
+        env:
+          GOOGLE_OAUTH_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
         with:
           api-key: ${{ secrets.MIPITI_API_KEY }}
           workspace-pq-signing-key: gcpkms:projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>/cryptoKeyVersions/1
