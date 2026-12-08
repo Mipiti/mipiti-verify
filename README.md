@@ -39,13 +39,13 @@ API keys are workspace-scoped — `--all` verifies every model accessible by the
 | `unchanged` | the lines at the cited range are the lines the answer read (trailing whitespace ignored) |
 | `moved` | the same lines stand elsewhere in the file; the span takes the new range and the answer stays confirmed |
 | `changed` | the file stands and the lines are nowhere in it (also a file larger than 8 MiB, which is not read) |
-| `missing` | the path names no file git tracks at the checkout: gone, untracked, ignored, a symbolic link, or outside the tree; outside a git checkout every span reads `missing` |
+| `missing` | git listed the files the checkout tracks and the path names none of them: gone, untracked, ignored, a symbolic link, or outside the tree |
 | `unverifiable` | the span carries no digest to compare against; nothing is read for it |
-| `unchecked` | past the 500 spans one run reads; the run prints how many |
+| `unchecked` | not read: past the 500 spans one run reads, or git could not list the tracked files (git not installed, no repository, as in a checkout downloaded without `.git`, or a git error); the run prints why. A span is called `missing` only on git's word, never for want of it |
 
 An answer with a `changed` or `missing` span is shown on the model as unconfirmed, and what it established credits nothing until the answer is re-confirmed against the code as it is now, or corrected. The run's summary counts each status (`cited_spans`) and prints a line when spans changed. Reading or reporting the spans never changes the run's verdicts, and a dry run or a developer key reports none.
 
-What leaves the checkout: CI's status says only whether code the citing agent already sent the platform still stands there (an equality answer per span per run to a digest the platform holds); nothing else of the repository leaves the checkout. The verifier never sends a digest or any text of the code, never hashes a span that carries no digest, and reads only files git tracks.
+What leaves the checkout: CI's status says only whether code the citing agent already sent the platform still stands there (an equality answer per span per run to a digest the platform holds); nothing else of the repository leaves the checkout. The verifier never sends a digest or any text of the code, never hashes a span that carries no digest, and reads only files git tracks. The action's image carries git, and the verifier marks the checkout it reads (that one directory alone) as safe for git, since in the container it belongs to the runner's user.
 
 ### `verify` — Check a single assertion locally
 

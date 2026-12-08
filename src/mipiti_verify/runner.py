@@ -1021,7 +1021,10 @@ class Runner:
         spans = (got or {}).get("spans") or []
         if not spans:
             return {}
-        report = check_all(root, spans)
+        notes: list[str] = []
+        report = check_all(root, spans, notes)
+        for note in notes:
+            console.print(f"  [yellow]Cited code:[/yellow] {note}")
         counts = {s: sum(1 for r in report if r["status"] == s)
                   for s in ("unchanged", "moved", "changed", "missing", "unverifiable",
                             "unchecked")}
@@ -1037,9 +1040,6 @@ class Runner:
                 f"  [yellow]Cited code changed:[/yellow] {counts['changed'] + counts['missing']} "
                 f"of {len(report)} span(s); {len(unconfirmed)} answer(s) to re-confirm or "
                 "correct")
-        if counts["unchecked"]:
-            console.print(f"  [yellow]Cited code:[/yellow] {counts['unchecked']} span(s) past "
-                          "the cap of one run were not read")
         return {"checked": len(report), **counts, "unconfirmed": unconfirmed}
 
     def run(self, model_id: str) -> dict[str, Any]:

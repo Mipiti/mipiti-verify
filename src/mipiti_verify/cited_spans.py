@@ -9,10 +9,15 @@ the verifier reads every cited span on the checkout and reports it:
 - ``moved``: the same lines, by their digest, stand elsewhere in the file;
   reported with their new range;
 - ``changed``: the file stands and the lines are nowhere in it;
-- ``missing``: the path names no file git tracks at the checkout (gone,
-  untracked, ignored, a link, outside the tree);
+- ``missing``: git listed the files the checkout tracks and the path names
+  none of them as a regular file inside the tree (gone, untracked, ignored,
+  a link, outside the tree);
 - ``unverifiable``: the span carries no digest to compare against;
-- ``unchecked``: past the cap of spans read in one run.
+- ``unchecked``: not read: past the cap of spans read in one run, or git
+  could not list the tracked files (not installed, not a repository, an
+  error), which says nothing about whether the code stands. A checkout
+  fetched without its ``.git`` (an archive) is one git calls no repository:
+  its files may well be tracked, so nothing there is called missing.
 
 **What leaves the checkout.** Only those statuses, and a moved span's new
 range: the verifier never sends a digest or any text of the code. Each
@@ -49,15 +54,32 @@ def digest_lines(lines: list[str]) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def tracked_files(root: Path) -> frozenset[str] | None:
+class TrackedFilesUnavailable(Exception):
+    """git could not say which files the checkout tracks: git is not
+    installed, could not run, or refused (not a repository, or one it would
+    not read). Nothing is then known about any span."""
+
+
+def tracked_files(root: Path) -> frozenset[str]:
     """The paths git tracks at the checkout ``root`` (repository-relative,
-    forward slashes), or None where ``root`` is not a git checkout: then no
-    span is read."""
+    forward slashes). Raises :class:`TrackedFilesUnavailable` where git
+    cannot list them.
+
+    git is told the checkout is safe (``safe.directory``, scoped to ``root``
+    alone): in a container the checkout belongs to another user, and git
+    otherwise refuses it as of dubious ownership."""
+    top = Path(root).resolve()
     try:
-        out = subprocess.run(["git", "-C", str(root), "ls-files", "-z"],
-                             capture_output=True, check=True, timeout=60)
-    except (OSError, subprocess.SubprocessError):
-        return None
+        out = subprocess.run(["git", "-c", f"safe.directory={top}", "-C", str(top),
+                              "ls-files", "-z"], capture_output=True, timeout=60)
+    except FileNotFoundError as e:
+        raise TrackedFilesUnavailable("git is not installed") from e
+    except (OSError, subprocess.SubprocessError) as e:
+        raise TrackedFilesUnavailable(f"git could not run: {e}") from e
+    if out.returncode != 0:
+        err = out.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise TrackedFilesUnavailable("git could not list the tracked files: "
+                                      + (err[0] if err else f"exit {out.returncode}"))
     return frozenset(p for p in out.stdout.decode("utf-8", "replace").split("\0") if p)
 
 
@@ -103,22 +125,34 @@ def check_span(root: Path, span: dict[str, Any], tracked: frozenset[str]) -> dic
     return {"span_id": sid, "status": "changed"}
 
 
-def check_all(root: Path, spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def check_all(root: Path, spans: list[dict[str, Any]],
+              notes: list[str] | None = None) -> list[dict[str, Any]]:
     """The report of every span: the first :data:`MAX_SPANS_PER_RUN` read,
-    the rest ``unchecked``. Outside a git checkout nothing is read and every
-    span reads ``missing``."""
+    the rest ``unchecked``. Where git cannot list the tracked files (not
+    installed, not a repository, an error), nothing is read and every span
+    reads ``unchecked``: ``missing`` is said only where git listed the files
+    and the path names none of them. Why spans went unread is appended to
+    ``notes``, once."""
     spans = [s for s in spans if isinstance(s, dict)]
-    tracked = tracked_files(root)
+    tracked: frozenset[str] | None = frozenset()
+    if spans:
+        try:
+            tracked = tracked_files(root)
+        except TrackedFilesUnavailable as e:
+            tracked = None
+            if notes is not None:
+                notes.append(f"cited code not read: {e}")
     out = []
     for i, s in enumerate(spans):
-        if i >= MAX_SPANS_PER_RUN:
+        if tracked is None or i >= MAX_SPANS_PER_RUN:
             out.append({"span_id": s.get("span_id", ""), "status": "unchecked"})
-        elif tracked is None:
-            out.append({"span_id": s.get("span_id", ""), "status": "missing"})
         else:
             out.append(check_span(root, s, tracked))
+    if tracked is not None and len(spans) > MAX_SPANS_PER_RUN and notes is not None:
+        notes.append(f"{len(spans) - MAX_SPANS_PER_RUN} cited span(s) past the cap of "
+                     f"{MAX_SPANS_PER_RUN} one run reads were not read")
     return out
 
 
-__all__ = ["MAX_FILE_BYTES", "MAX_SPANS_PER_RUN", "check_all", "check_span", "digest_lines",
-           "tracked_files"]
+__all__ = ["MAX_FILE_BYTES", "MAX_SPANS_PER_RUN", "TrackedFilesUnavailable", "check_all",
+           "check_span", "digest_lines", "tracked_files"]

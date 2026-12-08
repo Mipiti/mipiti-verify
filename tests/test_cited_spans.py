@@ -2,13 +2,16 @@
 moved, changed or missing. What leaves the checkout is a status per span,
 never a digest or the code: a span without a digest is never hashed, files
 git does not track are never read, and a run reads a bounded number of
-spans."""
+spans. Where git cannot list the tracked files, every span is unchecked:
+missing is said only on git's word."""
 
 from __future__ import annotations
 
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock
+
+import pytest
 
 from mipiti_verify import cited_spans as cs
 from mipiti_verify.cited_spans import check_all, digest_lines
@@ -120,10 +123,43 @@ def test_a_tracked_link_to_an_ignored_file_is_never_followed(tmp_path):
         == "missing"
 
 
-def test_a_checkout_that_is_not_a_git_tree_reads_nothing(tmp_path):
+def test_a_checkout_git_calls_no_repository_reads_unchecked(tmp_path):
+    """A checkout fetched without its .git (an archive): its files may well
+    be tracked, so nothing is read and nothing is called missing."""
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "auth.py").write_text("\n".join(CODE) + "\n")
-    assert _one(tmp_path, _span())["status"] == "missing"
+    notes: list[str] = []
+    report = check_all(tmp_path, [_span(), _span(span_id="sp-2", path="src/gone.py")], notes)
+    assert [r["status"] for r in report] == ["unchecked", "unchecked"]
+    assert len(notes) == 1 and notes[0].startswith("cited code not read: git could not list")
+
+
+def test_without_git_every_span_is_unchecked_never_missing(tmp_path, monkeypatch):
+    """A runner or image without git: git says nothing, so no span is called
+    missing (which would leave every cited answer unconfirmed on every
+    run)."""
+    root = _repo(tmp_path)
+    empty = tmp_path / "no-git-bin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    notes: list[str] = []
+    report = check_all(root, [_span(), _span(span_id="sp-2", path="src/gone.py")], notes)
+    assert [r["status"] for r in report] == ["unchecked", "unchecked"]
+    assert notes == ["cited code not read: git is not installed"]
+
+
+def test_a_checkout_owned_by_another_user_is_read(tmp_path, monkeypatch):
+    """In the action's container the checkout belongs to the runner's uid,
+    and git refuses it as of dubious ownership unless told it is safe. The
+    verifier names that checkout, and only it, as safe."""
+    root = _repo(tmp_path)
+    monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+    plain = subprocess.run(["git", "-C", str(root), "ls-files"], capture_output=True)
+    if plain.returncode == 0:
+        pytest.skip("this git does not honour GIT_TEST_ASSUME_DIFFERENT_OWNER")
+    assert b"dubious ownership" in plain.stderr
+    assert _one(root, _span())["status"] == "unchanged"
+    assert cs.tracked_files(root) == frozenset({"src/auth.py", ".gitignore"})
 
 
 def test_a_file_past_the_size_cap_is_not_read(tmp_path, monkeypatch):
@@ -135,8 +171,10 @@ def test_a_file_past_the_size_cap_is_not_read(tmp_path, monkeypatch):
 def test_spans_past_the_cap_of_a_run_are_unchecked(tmp_path, monkeypatch):
     root = _repo(tmp_path)
     monkeypatch.setattr(cs, "MAX_SPANS_PER_RUN", 2)
-    report = check_all(root, [_span(span_id=f"sp-{i}") for i in range(4)])
+    notes: list[str] = []
+    report = check_all(root, [_span(span_id=f"sp-{i}") for i in range(4)], notes)
     assert [r["status"] for r in report] == ["unchanged", "unchanged", "unchecked", "unchecked"]
+    assert notes == ["2 cited span(s) past the cap of 2 one run reads were not read"]
 
 
 def test_a_span_past_the_end_of_the_file_is_changed(tmp_path):
