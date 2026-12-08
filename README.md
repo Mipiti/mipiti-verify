@@ -32,6 +32,17 @@ mipiti-verify run <model_id> \
 
 API keys are workspace-scoped — `--all` verifies every model accessible by the key that is bound to the repository the verifier runs in: a model whose provenance names another repository is skipped with a notice, one that names this repository has every coverage gap reported, and one that names none is reported only if it has at least one assertion bound here (otherwise a single line says so).
 
+**Code an answer cites.** An answer to a model's behavioural question may cite the lines of code it was read from. On every run, `run` reads each cited span on the checkout (paths are relative to the repository root) and reports it:
+
+| Status | Meaning |
+|---|---|
+| `unchanged` | the lines at the cited range are the lines the answer read (trailing whitespace ignored) |
+| `moved` | the same lines stand elsewhere in the file; the span takes the new range and the answer stays confirmed |
+| `changed` | the file stands and the lines are nowhere in it |
+| `missing` | the file is gone |
+
+An answer with a `changed` or `missing` span is shown on the model as unconfirmed, and what it established credits nothing until the answer is re-confirmed against the code as it is now, or corrected. The run's summary counts each status (`cited_spans`) and prints a line when spans changed. Reading or reporting the spans never changes the run's verdicts, and a dry run or a developer key reports none.
+
 ### `verify` — Check a single assertion locally
 
 ```bash
