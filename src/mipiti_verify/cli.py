@@ -4172,13 +4172,6 @@ def _verify_contributing_runs(
                     "this run's results were modified after signing.",
                     _HINT_RUN_TAMPER,
                 ))
-        # The pinned workspace companion's signature over this run's results
-        # hash, whatever signed the run.
-        if workspace_pq_pin:
-            pin_failure = _workspace_pq_pin_failure(rci, results_hash, workspace_pq_pin)
-            if pin_failure:
-                tamper = True
-                notes.append((pin_failure, _HINT_RUN_TAMPER))
         elif unverifiable_flag:
             unverifiable = True
             notes.append((
@@ -4187,6 +4180,13 @@ def _verify_contributing_runs(
                 "modified.",
                 _HINT_UNVERIFIABLE_SERIALIZATION,
             ))
+        # The pinned workspace companion's signature over this run's results
+        # hash, whatever signed the run.
+        if workspace_pq_pin:
+            pin_failure = _workspace_pq_pin_failure(rci, results_hash, workspace_pq_pin)
+            if pin_failure:
+                tamper = True
+                notes.append((pin_failure, _HINT_RUN_TAMPER))
 
         # 2. Signature over the stored hash string bytes.
         signature_b64 = rci.get("signature", "")
