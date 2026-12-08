@@ -1023,7 +1023,8 @@ class Runner:
             return {}
         report = check_all(root, spans)
         counts = {s: sum(1 for r in report if r["status"] == s)
-                  for s in ("unchanged", "moved", "changed", "missing")}
+                  for s in ("unchanged", "moved", "changed", "missing", "unverifiable",
+                            "unchecked")}
         try:
             out = self.client.report_cited_spans(
                 model_id, report, commit=str(pipeline.get("commit_sha") or ""))
@@ -1036,6 +1037,9 @@ class Runner:
                 f"  [yellow]Cited code changed:[/yellow] {counts['changed'] + counts['missing']} "
                 f"of {len(report)} span(s); {len(unconfirmed)} answer(s) to re-confirm or "
                 "correct")
+        if counts["unchecked"]:
+            console.print(f"  [yellow]Cited code:[/yellow] {counts['unchecked']} span(s) past "
+                          "the cap of one run were not read")
         return {"checked": len(report), **counts, "unconfirmed": unconfirmed}
 
     def run(self, model_id: str) -> dict[str, Any]:
