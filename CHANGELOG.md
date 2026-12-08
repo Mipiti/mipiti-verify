@@ -9,6 +9,12 @@ Every merged change is released: a version's section is written by its
 release, from the changelog entry in the description of each pull request it
 ships.
 
+## [0.60.2] - 2026-12-08
+
+### Changed
+
+- Bump python from `191083c` to `5b5fe80` (#478)
+
 ## [0.60.1] - 2026-12-08
 
 ### Fixed
