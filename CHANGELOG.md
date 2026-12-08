@@ -9,6 +9,12 @@ Every merged change is released: a version's section is written by its
 release, from the changelog entry in the description of each pull request it
 ships.
 
+## [0.60.1] - 2026-12-08
+
+### Fixed
+
+- A failed signature check now says why it failed, instead of printing an empty reason. (#483)
+
 ## [0.60.0] - 2026-12-07
 
 ### Added
