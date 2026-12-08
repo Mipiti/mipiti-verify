@@ -3971,18 +3971,27 @@ def _fingerprint_of_key(public_key) -> str:
 
 
 def _run_pq_failure(ci: dict, signed_hash: str, ecdsa_kid: str, key_url: str,
-                    field: str = "signature", pq_trust=None) -> str:
+                    field: str = "signature", pq_trust=None, workspace_pin: str = "") -> str:
     """Why a run's ML-DSA-87 signature over ``signed_hash`` (its
     ``post_quantum`` block's ``field``) fails, or ``""`` where it verifies or
     nothing requires one. Checked against ``pq_trust`` (a key set, or a
     function of the ECDSA kid giving one), else the JWKS this run fetched,
-    where it fetched one, else the run's own copy of the key."""
+    where it fetched one, else the run's own copy of the key. A
+    workspace-signed run whose ECDSA key that set pairs with nothing is
+    paired with the auditor's pin of the workspace's companion
+    (``workspace_pin``, ``--expected-workspace-pq-key``): the pin is the key
+    set the auditor holds for that workspace."""
     from . import post_quantum as PQ
 
     if callable(pq_trust):
         pq_trust = pq_trust(ecdsa_kid)
     if pq_trust is None:
         pq_trust = _pq_trust_from_jwks(key_url)
+    if workspace_pin and (ci or {}).get("key_source") == "workspace" and not (
+            pq_trust is not None and pq_trust.companion_of(ecdsa_kid)):
+        pq_trust = PQ.TrustedKeys(
+            source="--expected-workspace-pq-key", companions={ecdsa_kid: workspace_pin},
+            keys=dict(pq_trust.keys) if pq_trust is not None else {})
 
     block = ci.get("post_quantum")
     block = block if isinstance(block, dict) else {}
@@ -4302,7 +4311,7 @@ def _verify_contributing_runs(
                 # ECDSA key with a companion.
                 pq_failure = _run_pq_failure(
                     rci, results_hash, _fingerprint_of_key(pub_key), key_url,
-                    pq_trust=pq_trust)
+                    pq_trust=pq_trust, workspace_pin=workspace_pq_pin)
                 if pq_failure:
                     signature_ok = False
                     tamper = True
@@ -6537,8 +6546,9 @@ def _audit_impl(
                 console.print(f"  Key fingerprint: {computed_fp}")
                 console.print("  Signature:       [green]VALID[/green]")
                 # The platform's ML-DSA-87 signature over the same hash.
-                ci_pq_failure = _run_pq_failure(ci, stored_hash, computed_fp, key_url,
-                                                pq_trust=pq_trust)
+                ci_pq_failure = _run_pq_failure(
+                    ci, stored_hash, computed_fp, key_url, pq_trust=pq_trust,
+                    workspace_pin=expected_workspace_pq_fingerprint or "")
                 if ci_pq_failure:
                     content_verified = False
                     console.print(f"  Post-quantum:    [red]FAILED: {ci_pq_failure}[/red]")
