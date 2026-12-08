@@ -252,7 +252,7 @@ def verify_customer_dsse_bundle(
         value = bundle.get(name, "")
         return value if isinstance(value, str) else ""
 
-    trusted = (PQ.TrustedKeys(source="--expected-customer-pq-key",
+    trusted = (PQ.TrustedKeys(source="--expected-workspace-pq-key",
                               companions={computed_fp: expected_pq_fingerprint})
                if expected_pq_fingerprint else None)
     pq = PQ.check(pae, ecdsa_kid=computed_fp, signature_b64=_text("pq_signature"),
