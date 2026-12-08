@@ -54,7 +54,11 @@ anthropic = ["anthropic>=0.40"]
 # VHDL). Without it every language still resolves through the block
 # fallbacks; the attestation records which strategy isolated each span.
 ast = ["tree-sitter-language-pack>=0.7"]
-all = ["mipiti-verify[openai,anthropic,ast]"]
+# Signing with the workspace's post-quantum companion held in AWS KMS
+# (--workspace-pq-signing-key awskms:<key ARN>); ML-DSA keys need a recent
+# boto3.
+aws = ["boto3>=1.39"]
+all = ["mipiti-verify[openai,anthropic,ast,aws]"]
 dev = [
     "pytest>=8",
     "pytest-mock>=3",

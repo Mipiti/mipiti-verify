@@ -65,7 +65,7 @@ inputs:
     required: false
     default: ""
   workspace-pq-signing-key:
-    description: "Path to a PEM ML-DSA-87 private key, the workspace's post-quantum companion. Every attested submission (keyless with id-token: write, or workspace-signing-key) then also carries an ML-DSA-87 signature by it over the run's results hash; required for every run where the workspace registered the matching public key as its post-quantum key."
+    description: "The workspace's post-quantum companion: the path of a PEM ML-DSA-87 private key, or awskms:<key ARN> for an ML_DSA_87 key held in AWS KMS (credentials from the job's AWS environment, such as aws-actions/configure-aws-credentials with id-token: write), so the job holds no key material. Every attested submission (keyless with id-token: write, or workspace-signing-key) then also carries an ML-DSA-87 signature by it over the run's results hash; required for every run where the workspace registered the matching public key as its post-quantum key."
     required: false
     default: ""
   signing-prefer:

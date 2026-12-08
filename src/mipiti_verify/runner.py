@@ -22,7 +22,7 @@ from .sigstore_signer import sign_verification_statement
 from .tier2 import ABSENCE_TYPES, SUBJECT_FEATURE_DESCRIPTION, SUBJECT_REPOSITORY_FILE
 from .verifiers import get_verifier
 from .verifiers.sound import SCOPE_TYPES
-from .workspace_key_signer import WorkspaceKeySigner, WorkspacePQSigner
+from .workspace_key_signer import WorkspaceKeySigner, WorkspacePQSigner, load_pq_signer
 from .workspace_key_signer import results_hash as workspace_results_hash
 
 console = Console(stderr=True)
@@ -679,7 +679,8 @@ class Runner:
         # with no way to attest (no workspace key, no customer key, no OIDC
         # token) is refused here rather than submitted with the companion's
         # signature alone, since an ML-DSA-87 signature by itself names no CI
-        # identity and the platform would refuse the run anyway.
+        # identity and the platform would refuse the run anyway. The key is a
+        # PEM file, or ``awskms:<key ARN>`` for one held in AWS KMS.
         pq_path = workspace_pq_signing_key_path or os.environ.get(
             "MIPITI_WORKSPACE_PQ_SIGNING_KEY", ""
         ) or None
@@ -694,7 +695,7 @@ class Runner:
                     "would carry the post-quantum signature alone."
                 )
             try:
-                self.pq_signer = WorkspacePQSigner(pq_path)
+                self.pq_signer = load_pq_signer(pq_path)
             except ValueError as e:
                 raise ValueError(f"--workspace-pq-signing-key load failed: {e}") from e
 

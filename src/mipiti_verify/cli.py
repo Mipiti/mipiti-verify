@@ -1300,10 +1300,16 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
     "--workspace-pq-signing-key",
     "workspace_pq_signing_key_path",
     default=None,
-    type=click.Path(exists=True, dir_okay=False),
+    # A path or an awskms: URI, so not a click.Path: a path that cannot be
+    # read is refused when the signer loads it.
+    type=str,
     envvar="MIPITI_WORKSPACE_PQ_SIGNING_KEY",
     help=(
-        "PEM ML-DSA-87 private key, the workspace's post-quantum companion. "
+        "The workspace's post-quantum companion: the path of a PEM ML-DSA-87 "
+        "private key, or awskms:<key ARN> for an ML_DSA_87 key held in AWS "
+        "KMS (needs mipiti-verify[aws]; credentials from the AWS default "
+        "chain, such as a role assumed through GitHub OIDC), so CI holds no "
+        "key material. "
         "Every attested submission then also carries an ML-DSA-87 signature "
         "by it: over the same bytes as a workspace-key signature "
         "(--workspace-signing-key) or customer DSSE bundle (--customer-key), "

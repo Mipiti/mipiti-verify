@@ -295,6 +295,32 @@ Sigstore still proves the CI identity of a keyless run, and that proof is classi
 
 An auditor pins the companion with `--expected-workspace-pq-key`: every run in the package must then carry its signature, whatever else signed it. The signature is what ties a run to the pinned workspace; the package's own workspace fields are unsigned and never read for it. Pin it for runs made after the companion was registered.
 
+#### Holding the companion in AWS KMS
+
+So that CI holds no post-quantum key material, the companion can be an AWS KMS key with key spec `ML_DSA_87` and usage `SIGN_VERIFY`. Pass `awskms:<key ARN>` in place of the PEM path (needs `pip install 'mipiti-verify[aws]'`; the action image includes it). Each signature is made in KMS (`kms:Sign` with `MessageType=EXTERNAL_MU` over the message's FIPS 204 `mu`, so any message length is signed), and the result is a standard ML-DSA-87 signature over the message. Register the public half on the workspace from `aws kms get-public-key --key-id <ARN>`.
+
+Credentials come from the AWS SDK's default chain. In GitHub Actions, assume a role through the job's OIDC token, a role whose trust policy admits only your repository (and, better, one environment of it), with a policy allowing only `kms:Sign`, `kms:GetPublicKey` and `kms:DescribeKey` on that key:
+
+```yaml
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    environment: verify
+    permissions:
+      contents: read
+      id-token: write   # Sigstore keyless signing, and the AWS role
+    steps:
+      - uses: actions/checkout@<pinned-sha> # vX.Y.Z
+      - uses: aws-actions/configure-aws-credentials@<pinned-sha> # vX.Y.Z
+        with:
+          role-to-assume: arn:aws:iam::<account>:role/<companion-signer>
+          aws-region: <region>
+      - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
+        with:
+          api-key: ${{ secrets.MIPITI_API_KEY }}
+          workspace-pq-signing-key: awskms:arn:aws:kms:<region>:<account>:key/<key-id>
+```
+
 ## API Key Scopes
 
 | Prefix | Scope | Use |
@@ -657,7 +683,7 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 | `sigstore-tuf-url` | No | `""` | Custom Sigstore TUF root URL for private deployments (default public `sigstore.dev`) |
 | `sigstore-trust-config` | No | `""` | Path to a pre-downloaded Sigstore ClientTrustConfig JSON for fully air-gapped CI (skips all TUF fetches) |
 | `workspace-signing-key` | No | `""` | PEM ECDSA P-256 private key for workspace-attested submission. Used when no OIDC token is available (Jenkins, Buildkite, self-managed GitLab without ID tokens) or when `signing-prefer=workspace` |
-| `workspace-pq-signing-key` | No | `""` | PEM ML-DSA-87 private key, the workspace's post-quantum companion: every attested submission (workspace key, customer key or keyless) also carries an ML-DSA-87 signature by it |
+| `workspace-pq-signing-key` | No | `""` | The workspace's post-quantum companion, a PEM ML-DSA-87 private key or `awskms:<key ARN>` for a key held in AWS KMS: every attested submission (workspace key, customer key or keyless) also carries an ML-DSA-87 signature by it |
 | `signing-prefer` | No | `sigstore` | When both an OIDC token and a workspace key are available, prefer this signer (`sigstore` or `workspace`) |
 | `require-attestation` | No | `false` | Fail the run when no attestation is produced. Default behaviour is to log a warning and submit unsigned when both Sigstore and workspace-ECDSA signing are unavailable; set to `true` for security-sensitive CI gates that should fail-close on missing attestation |
 | `junit-report` | No | `""` | JUnit XML report(s) your test step wrote, relative to `project-root`; recorded as a signed test-result attestation before verifying |
