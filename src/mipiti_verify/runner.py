@@ -23,6 +23,7 @@ from .tier2 import ABSENCE_TYPES, SUBJECT_FEATURE_DESCRIPTION, SUBJECT_REPOSITOR
 from .verifiers import get_verifier
 from .verifiers.sound import SCOPE_TYPES
 from .workspace_key_signer import WorkspaceKeySigner
+from .workspace_key_signer import results_hash as workspace_results_hash
 
 console = Console(stderr=True)
 
@@ -684,19 +685,20 @@ class Runner:
         self.changed_files = changed_files
         self.concurrency = max(1, concurrency)
 
-    def _sign_with_workspace_key(self, content_hash: str) -> tuple[str, str]:
-        """Sign ``content_hash`` with the workspace ECDSA key.
+    def _sign_with_workspace_key(self, results: list[dict[str, Any]]) -> tuple[str, str]:
+        """Sign the results hash of ``results`` (the rows submitted, as they
+        are sent) with the workspace ECDSA key.
 
-        Returns ``(signature_b64, signed_hex)`` accepted by the backend's
+        Returns ``(signature_b64, signed_hash)`` for the submission's
         ``signature`` + ``signed_hash`` body fields, or ``("", "")`` if no
         workspace key is configured. Failures are logged and also return
-        empty strings — the run still submits unsigned, mirroring the
+        empty strings: the run still submits unsigned, mirroring the
         Sigstore fallback path.
         """
         if self.workspace_signer is None:
             return "", ""
         try:
-            return self.workspace_signer.sign(content_hash)
+            return self.workspace_signer.sign(workspace_results_hash(results))
         except Exception as e:
             console.print(
                 f"  [yellow]Workspace-key signing failed: {e} — submitting without attestation[/yellow]"
@@ -794,7 +796,7 @@ class Runner:
             # Sigstore failed — fall through to workspace key if available.
 
         if self.workspace_signer is not None:
-            signature, signed_hash = self._sign_with_workspace_key(content_hash)
+            signature, signed_hash = self._sign_with_workspace_key(results)
             if signature:
                 if self.verbose:
                     console.print(f"  [dim]Tier {tier} attestation: workspace-ecdsa[/dim]")
