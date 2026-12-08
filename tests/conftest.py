@@ -140,3 +140,23 @@ _AMBIENT_CI_ENV = (
 def _no_ambient_ci_env(monkeypatch):
     for var in _AMBIENT_CI_ENV:
         monkeypatch.delenv(var, raising=False)
+
+
+# The command line refuses a classically signed artifact unless told
+# otherwise, and most fixtures here are signed with ECDSA alone because they
+# test something else. Every test runs as with --allow-classical; a test of
+# the default removes the variable (`requires_post_quantum_by_default`). The
+# switch a run sets is put back after each test, so no test reads another's.
+@pytest.fixture(autouse=True)
+def _classical_fixtures_allowed(monkeypatch):
+    from mipiti_verify import post_quantum
+    from mipiti_verify.cli import REQUIRE_PQ_ENVVAR
+    monkeypatch.setenv(REQUIRE_PQ_ENVVAR, "0")
+    monkeypatch.setitem(post_quantum.REQUIRE, "on", False)
+
+
+@pytest.fixture
+def requires_post_quantum_by_default(monkeypatch):
+    """The command line as a user runs it: no variable, so the default holds."""
+    from mipiti_verify.cli import REQUIRE_PQ_ENVVAR
+    monkeypatch.delenv(REQUIRE_PQ_ENVVAR, raising=False)

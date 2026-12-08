@@ -1634,7 +1634,10 @@ def _run_cells(indices: list, tmp_dir: str, trust_args: list) -> tuple:
             ["audit", path]
             + _pin_args(pins_resolved)
             + _customer_key_args(tmp_path, pkg_resolved)
-            + trust_args,
+            + trust_args
+            # The spec models the ECDSA half alone: its packages carry no
+            # ML-DSA-87 signature, so they are read as classically signed.
+            + ["--allow-classical"],
         )
         rows.append((i, j, _classify(result), result.output))
     return rows, skip_reasons

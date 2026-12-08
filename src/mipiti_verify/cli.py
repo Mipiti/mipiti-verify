@@ -2012,9 +2012,15 @@ def _github_output(report: dict, model_title: str | None = None) -> None:
         click.echo("::endgroup::")
 
 
+#: The environment variable ``--require-post-quantum/--allow-classical`` reads
+#: when neither is given ("0" allows a classically signed artifact).
+REQUIRE_PQ_ENVVAR = "MIPITI_REQUIRE_POST_QUANTUM"
+
+
 def _set_require_post_quantum(value: bool) -> None:
-    """``--require-post-quantum``: every post-quantum check this run makes
-    refuses a classically signed artifact (``post_quantum.REQUIRE``)."""
+    """``--require-post-quantum`` (the default) or ``--allow-classical``:
+    whether every post-quantum check this run makes refuses a classically
+    signed artifact (``post_quantum.REQUIRE``)."""
     from . import post_quantum
     post_quantum.REQUIRE["on"] = bool(value)
 
@@ -4583,17 +4589,19 @@ def _verify_contributing_runs(
     ),
 )
 @click.option(
-    "--require-post-quantum",
-    is_flag=True,
-    default=False,
+    "--require-post-quantum/--allow-classical",
+    default=True,
+    show_default=True,
+    envvar=REQUIRE_PQ_ENVVAR,
     expose_value=False,
     callback=lambda _ctx, _param, value: _set_require_post_quantum(value),
     help=(
-        "Refuse every platform signature that does not carry a verifying "
-        "ML-DSA-87 signature, including artifacts signed before the platform "
-        "held a post-quantum key: such an artifact is protected by ECDSA "
-        "alone, which a break of ECDSA could forge under a key retired before "
-        "the cutover."
+        "By default every platform signature must carry a verifying "
+        "ML-DSA-87 signature, so an artifact signed before the platform held "
+        "a post-quantum key is refused: it is protected by ECDSA alone, which "
+        "a break of ECDSA could forge under a key retired before the cutover. "
+        "--allow-classical accepts such an artifact on its ECDSA signature "
+        f"(also {REQUIRE_PQ_ENVVAR}=0)."
     ),
 )
 @click.option(
@@ -7443,10 +7451,12 @@ def _audit_impl(
               help="The platform's ML-DSA-87 public key (PEM, raw, or base64), held "
                    "by the auditor, beside --platform-pubkey: the bundle's "
                    "post-quantum signature is checked against it.")
-@click.option("--require-post-quantum", is_flag=True, default=False, expose_value=False,
+@click.option("--require-post-quantum/--allow-classical", default=True, show_default=True,
+              envvar=REQUIRE_PQ_ENVVAR, expose_value=False,
               callback=lambda _ctx, _param, value: _set_require_post_quantum(value),
-              help="Refuse the bundle unless its manifest carries a verifying "
-                   "ML-DSA-87 signature.")
+              help="By default the bundle is refused unless its manifest carries a "
+                   "verifying ML-DSA-87 signature; --allow-classical accepts one "
+                   f"signed with ECDSA alone (also {REQUIRE_PQ_ENVVAR}=0).")
 @click.option("--recheck", is_flag=True, default=False,
               help="Run Apalache on every certificate and tlapm on every proof.")
 @click.option("--tools", "tools_mode", type=click.Choice(["auto", "local", "image"]),

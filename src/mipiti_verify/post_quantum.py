@@ -35,9 +35,11 @@ from typing import Optional
 #: The algorithm the platform's post-quantum signatures use.
 ML_DSA_87 = "ML-DSA-87"
 
-#: Set by ``--require-post-quantum``: an artifact with no ML-DSA-87 signature
-#: that verifies is refused, whatever the key set says, so a classically
-#: signed artifact (one an ECDSA break alone could forge) is never accepted.
+#: Whether an artifact with no ML-DSA-87 signature that verifies is refused,
+#: whatever the key set says, so a classically signed artifact (one an ECDSA
+#: break alone could forge) is never accepted. The command line sets it on
+#: every run, on unless ``--allow-classical`` (``--require-post-quantum`` is
+#: its default); a program calling these checks directly starts with it off.
 REQUIRE = {"on": False}
 
 #: What a check found.
@@ -162,13 +164,14 @@ class Check:
 
 
 def check(message: bytes, **kwargs) -> Check:
-    """:func:`_check`, with ``--require-post-quantum`` turning a classically
-    signed or unchecked artifact into a failure."""
+    """:func:`_check`, with :data:`REQUIRE` turning a classically signed or
+    unchecked artifact into a failure."""
     result = _check(message, **kwargs)
     if REQUIRE["on"] and result.status in (CLASSICAL, UNCHECKED):
-        return Check(FAILED, "no verifying ML-DSA-87 signature, and "
-                             "--require-post-quantum refuses a classically signed "
-                             f"artifact ({result.detail})", kid=result.kid)
+        return Check(FAILED, "no verifying ML-DSA-87 signature, and a classically "
+                             f"signed artifact is refused ({result.detail}); "
+                             "--allow-classical accepts it on its ECDSA signature",
+                     kid=result.kid)
     return result
 
 
