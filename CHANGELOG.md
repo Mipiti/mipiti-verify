@@ -9,6 +9,28 @@ Every merged change is released: a version's section is written by its
 release, from the changelog entry in the description of each pull request it
 ships.
 
+## [0.62.0] - 2026-12-08
+
+### Added
+
+- `--workspace-pq-signing-key` (`run`, env `MIPITI_WORKSPACE_PQ_SIGNING_KEY`, action input `workspace-pq-signing-key`): the workspace's ML-DSA-87 companion signs every attested submission, keyless (Sigstore) runs included, over the run's results hash (a customer DSSE bundle's PAE for that path). Refused where the run would carry no attestation. (#494)
+- `--workspace-pq-signing-key awskms:<key ARN>`: the companion held in AWS KMS (an `ML_DSA_87` key), with credentials from the AWS default chain; needs the new `aws` extra, which `all` and the action image include. (#494)
+- `--workspace-pq-signing-key gcpkms:<key version name>`: the companion held in Google Cloud KMS (`PQ_SIGN_ML_DSA_87_EXTERNAL_MU` or `PQ_SIGN_ML_DSA_87`), with Application Default Credentials (the new `gcp` extra) or `GOOGLE_OAUTH_ACCESS_TOKEN`. (#494)
+- `--workspace-pq-signing-key vault-transit:<mount>/<key>`: the companion held in a HashiCorp Vault Enterprise or OpenBao transit key, at `VAULT_ADDR` with `VAULT_TOKEN` or a JWT login (`VAULT_ROLE`, `VAULT_JWT` or the CI's OIDC token for `VAULT_JWT_AUDIENCE`); `VAULT_NAMESPACE` honoured. (#494)
+- `--expected-workspace-pq-key` (`audit`): requires the pinned companion's signature on every run in the package, keyless runs included; the signature, not the package's workspace fields, ties a run to the workspace. (#494)
+- `formal/AuditPostQuantum.tla` and its TLAPS proof: the post-quantum acceptance of an artifact and of a package, model-checked with its mutants in CI, the shipped functions driven through every state of the model, and the `audit` command swept against it. (#495)
+
+### Changed
+
+- **Breaking:** a workspace key signs the results-hash string `sha256:<hex>` of the rows as submitted, the form the platform checks and the audit envelope records; the earlier form is refused. (#494)
+- With `--require-post-quantum` (the default), an artifact is accepted only with a verifying ML-DSA-87 signature under a key the auditor's key set holds or pairs with its ECDSA key: the platform's key set, `--platform-pq-pubkey`, or `--expected-workspace-pq-key` for a workspace's runs. A key only the artifact itself names or carries is refused, since an ECDSA forger could write it. `--allow-classical` accepts such an artifact on its ECDSA signature. (#495)
+
+### Fixed
+
+- `audit` verifies a contributing customer DSSE run's bundle against `--expected-customer-key`, its Statement bound to the run, as it does the latest run's; without the pinned key or a bundle, the run fails. (#495)
+- `audit --expected-workspace-pq-key` checks every customer DSSE row, latest and contributing, over its bundle's PAE. (#495)
+- `audit --expected-workspace-pq-key` pairs a workspace-signed run's own post-quantum check with the pinned companion, so a genuine pinned run passes under the default requirement. (#495)
+
 ## [0.61.0] - 2026-12-08
 
 ### Added
