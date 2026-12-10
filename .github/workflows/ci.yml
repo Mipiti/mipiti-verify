@@ -190,9 +190,18 @@ jobs:
       # reach on a runner image that ships none of them.
       - name: Install HDL toolchains for the end-to-end mutation tests
         if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.docs_only != 'true' }}
+        # A runner's package index is sometimes fetched incomplete, and the
+        # install then cannot locate packages that exist: the index is
+        # fetched again, up to three times, before the step fails.
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends iverilog verilator ghdl
+          for attempt in 1 2 3; do
+            sudo apt-get update -qq -o Acquire::Retries=3 \
+              && sudo apt-get install -y --no-install-recommends iverilog verilator ghdl \
+              && exit 0
+            echo "::warning::HDL toolchain install failed (attempt $attempt of 3); fetching the index again"
+            sleep $((attempt * 15))
+          done
+          exit 1
 
       - name: Run tests (excluding spec-invariants which needs Fulcio OIDC)
         # The declared toolchains must be present rather than silently
