@@ -323,7 +323,7 @@ openssl genpkey -algorithm ML-DSA-87 -out workspace-pq.pem
 openssl pkey -in workspace-pq.pem -pubout -out workspace-pq.pub.pem
 ```
 
-Pass the private half with `--workspace-pq-signing-key` (env: `MIPITI_WORKSPACE_PQ_SIGNING_KEY`; action input `workspace-pq-signing-key`). Every submission then also carries an ML-DSA-87 signature by the companion: over the results-hash string for a workspace signature, over the DSSE PAE for a customer bundle, and over the run's results-hash string (`sha256:<hex>` of the rows as submitted) for a keyless (Sigstore) run. Once a workspace registers a companion, it accepts **every** run only with that signature, keyless runs included, so a break of ECDSA alone forges no run's contents. The companion accompanies an attestation and is never one by itself: with no workspace key, customer key or OIDC token, `mipiti-verify run` refuses it.
+Pass the private half with `--workspace-pq-signing-key` (env: `MIPITI_WORKSPACE_PQ_SIGNING_KEY`; action input `workspace-pq-signing-key`): the PEM file's path, or the PEM text itself (see "A private key held as a CI secret"). Every submission then also carries an ML-DSA-87 signature by the companion: over the results-hash string for a workspace signature, over the DSSE PAE for a customer bundle, and over the run's results-hash string (`sha256:<hex>` of the rows as submitted) for a keyless (Sigstore) run. Once a workspace registers a companion, it accepts **every** run only with that signature, keyless runs included, so a break of ECDSA alone forges no run's contents. The companion accompanies an attestation and is never one by itself: with no workspace key, customer key or OIDC token, `mipiti-verify run` refuses it.
 
 Sigstore still proves the CI identity of a keyless run, and that proof is classical: the public Sigstore instance certifies ECDSA P-256 keys only (its ML-DSA support is still experimental). The companion is what makes the run's contents survive a break of ECDSA.
 
@@ -342,9 +342,79 @@ So that CI holds no post-quantum key material, the companion can be a key held i
 
 The action image includes every extra. Before signing anything, mipiti-verify checks the key is ML-DSA-87 (another algorithm or parameter set is refused), and it verifies each signature the service returns against the key's public half over the very message before using it. Register the key's public half on the workspace: `aws kms get-public-key --key-id <ARN>`, `gcloud kms keys versions get-public-key <n> ... --public-key-format=nist-pqc`, or the `public_key` of the transit key's latest version.
 
-Azure Key Vault and Managed HSM offer no ML-DSA keys yet, so they cannot hold the companion; use a PEM key held as a CI secret there, or one of the services above.
+Azure Key Vault and Managed HSM offer no ML-DSA keys yet, so they cannot hold the companion; use a PEM key held as a CI secret there (see "A private key held as a CI secret"), or one of the services above.
 
-**AWS KMS.** Each signature is `kms:Sign` with `MessageType=EXTERNAL_MU` over the message's FIPS 204 `mu`, so any message length is signed. Credentials come from the AWS SDK's default chain. In GitHub Actions, assume a role through the job's OIDC token, a role whose trust policy admits only your repository (and, better, one environment of it), with a policy allowing only `kms:Sign`, `kms:GetPublicKey` and `kms:DescribeKey` on that key:
+**AWS KMS.** Each signature is `kms:Sign` with `MessageType=EXTERNAL_MU` over the message's FIPS 204 `mu`, so any message length is signed. Credentials come from the AWS SDK's default chain. In GitHub Actions, assume a role through the job's OIDC token, a role whose trust policy admits only your repository (and, better, one environment of it), with a policy allowing only `kms:Sign`, `kms:GetPublicKey` and `kms:DescribeKey` on that key. Setting it up once, with the AWS CLI (replace `<region>`, `<account>`, `<owner>/<repo>` and `<environment>`):
+
+1. Create the key, in a region whose KMS offers ML-DSA, and give it an alias:
+
+   ```bash
+   aws kms create-key --region <region> --key-spec ML_DSA_87 --key-usage SIGN_VERIFY \
+     --description "Mipiti post-quantum companion" --query KeyMetadata.Arn --output text
+   aws kms create-alias --region <region> --alias-name alias/mipiti-pq \
+     --target-key-id <key ARN printed above>
+   ```
+
+2. Make sure the account trusts GitHub's OIDC issuer. `aws iam list-open-id-connect-providers` lists an ARN ending `token.actions.githubusercontent.com` where it already does, and `aws iam get-open-id-connect-provider --open-id-connect-provider-arn <that ARN>` should list `sts.amazonaws.com` as a client ID. Where it is missing:
+
+   ```bash
+   aws iam create-open-id-connect-provider --url https://token.actions.githubusercontent.com \
+     --client-id-list sts.amazonaws.com
+   ```
+
+3. Create the role the workflow assumes, admitting only jobs of your repository that run in one GitHub environment:
+
+   ```bash
+   cat > trust.json <<'EOF'
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Effect": "Allow",
+       "Principal": {"Federated": "arn:aws:iam::<account>:oidc-provider/token.actions.githubusercontent.com"},
+       "Action": "sts:AssumeRoleWithWebIdentity",
+       "Condition": {
+         "StringEquals": {
+           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+           "token.actions.githubusercontent.com:sub": "repo:<owner>/<repo>:environment:<environment>"
+         }
+       }
+     }]
+   }
+   EOF
+   aws iam create-role --role-name mipiti-pq-signer --assume-role-policy-document file://trust.json \
+     --query Role.Arn --output text
+   ```
+
+   A job that names a GitHub environment presents `repo:<owner>/<repo>:environment:<environment>` as its subject, whatever branch it runs on; to admit several repositories or environments, list each subject in an array.
+
+4. Let the role sign with this key and nothing else:
+
+   ```bash
+   cat > sign.json <<'EOF'
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Effect": "Allow",
+       "Action": ["kms:Sign", "kms:GetPublicKey", "kms:DescribeKey"],
+       "Resource": "<key ARN>"
+     }]
+   }
+   EOF
+   aws iam put-role-policy --role-name mipiti-pq-signer --policy-name mipiti-pq-sign \
+     --policy-document file://sign.json
+   ```
+
+5. Export the public key as PEM:
+
+   ```bash
+   aws kms get-public-key --region <region> --key-id alias/mipiti-pq \
+     --query PublicKey --output text | base64 -d > pq-public.der
+   openssl pkey -pubin -inform DER -in pq-public.der -out pq-public.pem
+   ```
+
+6. Register `pq-public.pem` on the workspace (in Mipiti: Settings > Workspaces > Security, **Register Post-Quantum Key**). Do this when the workflow below is ready to sign: from then on the workspace accepts only runs carrying the companion's signature, and a workspace with no companion registered refuses a run that carries one. One key may be registered on several workspaces.
+
+7. In the workflow, assume the role and name the key:
 
 ```yaml
 jobs:
@@ -397,6 +467,21 @@ jobs:
           api-key: ${{ secrets.MIPITI_API_KEY }}
           workspace-pq-signing-key: vault-transit:transit/mipiti-companion
 ```
+
+#### A private key held as a CI secret
+
+Every private-key option takes the PEM text itself as well as a file's path: `--workspace-signing-key`, `--customer-key`, `--workspace-pq-signing-key`, `--signing-key`, their environment variables, and the action inputs `workspace-signing-key`, `workspace-pq-signing-key` and `attestation-signing-key`. A value beginning `-----BEGIN` is the key; anything else is a path (or, for the companion, a key-service URI). So a key stored as a CI secret is passed as the secret holds it, with no step writing it to disk:
+
+```yaml
+      - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
+        with:
+          api-key: ${{ secrets.MIPITI_API_KEY }}
+          workspace-pq-signing-key: ${{ secrets.MIPITI_PQ_KEY }}   # the PEM text of pq-private.pem
+```
+
+The text is read in memory and written nowhere, and an error names it as given inline without quoting it. The action hands a key input to mipiti-verify in its environment, never on the command line. Store the PEM exactly as `openssl` wrote it, line breaks included. Outside the action, prefer the environment variable to the option for PEM text, since a command-line argument is visible to anything that lists processes.
+
+A key service keeps the key out of CI altogether; a secret puts it in every job that can read the secret.
 
 ## API Key Scopes
 
@@ -759,13 +844,13 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 | `base-url` | No | `https://api.mipiti.io` | API base URL |
 | `sigstore-tuf-url` | No | `""` | Custom Sigstore TUF root URL for private deployments (default public `sigstore.dev`) |
 | `sigstore-trust-config` | No | `""` | Path to a pre-downloaded Sigstore ClientTrustConfig JSON for fully air-gapped CI (skips all TUF fetches) |
-| `workspace-signing-key` | No | `""` | PEM ECDSA P-256 private key for workspace-attested submission. Used when no OIDC token is available (Jenkins, Buildkite, self-managed GitLab without ID tokens) or when `signing-prefer=workspace` |
-| `workspace-pq-signing-key` | No | `""` | The workspace's post-quantum companion, a PEM ML-DSA-87 private key, or a key held in a key service (`awskms:`, `gcpkms:`, `vault-transit:`; see "Holding the companion in a key service"): every attested submission (workspace key, customer key or keyless) also carries an ML-DSA-87 signature by it |
+| `workspace-signing-key` | No | `""` | PEM ECDSA P-256 private key for workspace-attested submission, its text (a secret as held) or a file's path. Used when no OIDC token is available (Jenkins, Buildkite, self-managed GitLab without ID tokens) or when `signing-prefer=workspace` |
+| `workspace-pq-signing-key` | No | `""` | The workspace's post-quantum companion, a PEM ML-DSA-87 private key (its text or a file's path), or a key held in a key service (`awskms:`, `gcpkms:`, `vault-transit:`; see "Holding the companion in a key service"): every attested submission (workspace key, customer key or keyless) also carries an ML-DSA-87 signature by it |
 | `signing-prefer` | No | `sigstore` | When both an OIDC token and a workspace key are available, prefer this signer (`sigstore` or `workspace`) |
 | `require-attestation` | No | `false` | Fail the run when no attestation is produced. Default behaviour is to log a warning and submit unsigned when both Sigstore and workspace-ECDSA signing are unavailable; set to `true` for security-sensitive CI gates that should fail-close on missing attestation |
 | `junit-report` | No | `""` | JUnit XML report(s) your test step wrote, relative to `project-root`; recorded as a signed test-result attestation before verifying |
 | `attestation-env` | No | `""` | Environment variable names the attestation records |
-| `attestation-signing-key` | No | `""` | ECDSA P-256 key (PEM) to sign attestations on CI without a workload identity |
+| `attestation-signing-key` | No | `""` | ECDSA P-256 key (PEM: its text or a file's path) to sign attestations on CI without a workload identity |
 | `coverage-report` | No | `""` | coverage.py JSON export with contexts, relative to `project-root`; passed to `attest-tests --coverage` so each test records what it reached |
 | `dependence-pairs` | No | `""` | Space-separated `test=file::symbol` pairs. When set, the action runs `attest-dependence` before verifying. **Runs those tests** with the mechanism disabled through the project's runner; opt-in |
 | `reach-pairs` | No | `""` | Space-separated `test=file::symbol` pairs. When set, the action runs `attest-reach` before verifying: each test alone under coverage. **Runs those tests**; opt-in |
