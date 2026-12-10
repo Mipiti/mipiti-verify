@@ -235,8 +235,9 @@ class _FakeOpenAIClient:
         self._captured = captured
 
         class _Completions:
-            def create(_self, *, model, messages, temperature):
+            def create(_self, *, model, messages, **kwargs):
                 captured["model"] = model
+                captured.setdefault("requests", []).append(kwargs)
                 captured["messages"] = messages
                 msg = type("M", (), {"content": "YES\nlooks good"})
                 choice = type("C", (), {"message": msg})
@@ -263,6 +264,50 @@ class TestProviderEvaluate:
         content = captured["messages"][0]["content"]
         assert "Assertion type: function_exists" in content
         assert _boundaries(content), "runner-side render must mint a boundary token"
+
+    @pytest.mark.parametrize("model, sends_temperature", [
+        ("gpt-4o-mini", True),
+        ("gpt-5-chat-latest", True),
+        ("gpt-5.2", False),
+        ("gpt-6-luna", False),
+        ("o3-mini", False),
+    ])
+    def test_openai_reasoning_models_are_sent_no_temperature(self, model, sends_temperature):
+        from mipiti_verify.tier2 import OpenAIProvider
+
+        captured: dict = {}
+        prov = OpenAIProvider.__new__(OpenAIProvider)
+        prov.model = model
+        prov.client = _FakeOpenAIClient(captured)
+        prov.evaluate(assertion_type="function_exists",
+                      assertion_params={"name": "foo", "file": "x.py"},
+                      source_code="def foo(): pass")
+        assert ("temperature" in captured["requests"][0]) is sends_temperature
+        if sends_temperature:
+            assert captured["requests"][0]["temperature"] == 0
+
+    def test_openai_temperature_refusal_is_retried_without_it(self):
+        from mipiti_verify.tier2 import OpenAIProvider
+
+        requests: list = []
+
+        class _Completions:
+            def create(_self, **kwargs):
+                requests.append(dict(kwargs))
+                if "temperature" in kwargs:
+                    raise RuntimeError("Unsupported value: 'temperature' does not "
+                                       "support 0 with this model.")
+                msg = type("M", (), {"content": "NO\nnot shown"})
+                return type("R", (), {"choices": [type("C", (), {"message": msg})]})
+
+        prov = OpenAIProvider.__new__(OpenAIProvider)
+        prov.model = "future-reasoning-model"
+        prov.client = type("Cl", (), {"chat": type("Chat", (), {"completions": _Completions()})})()
+        passed, reasoning = prov.evaluate(assertion_type="function_exists",
+                                          assertion_params={"name": "foo", "file": "x.py"},
+                                          source_code="def foo(): pass")
+        assert (passed, reasoning) == (False, "not shown")
+        assert [("temperature" in r) for r in requests] == [True, False]
 
     def test_openai_unknown_type_propagates(self):
         from mipiti_verify.tier2 import OpenAIProvider
