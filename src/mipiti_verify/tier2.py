@@ -148,19 +148,34 @@ class OpenAIProvider(Tier2Provider):
             source_code=source_code,
             subject_kind=subject_kind,
         )
-        messages = [{"role": "user", "content": message}]
-        # Newer OpenAI models (o-series, gpt-5+) require max_completion_tokens
-        # instead of max_tokens.  Try the new param first, fall back on error.
+        request: dict[str, Any] = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": message}],
+        }
+        # A reasoning model accepts only its default temperature: an explicit
+        # one, the deterministic 0 included, is refused. Others are asked at 0.
+        if not _openai_reasoning_model(self.model):
+            request["temperature"] = 0
         try:
-            resp = self.client.chat.completions.create(
-                model=self.model, messages=messages, temperature=0,
-            )
-        except Exception:
-            resp = self.client.chat.completions.create(
-                model=self.model, messages=messages, temperature=0,
-            )
+            resp = self.client.chat.completions.create(**request)
+        except Exception as e:
+            # One retry. A refusal of the temperature (a reasoning model whose
+            # name the check above does not know) is retried without it.
+            if "temperature" in request and "temperature" in str(e).lower():
+                del request["temperature"]
+            resp = self.client.chat.completions.create(**request)
         text = resp.choices[0].message.content or ""
         return _parse_response(text)
+
+
+# The OpenAI reasoning families. Their "chat" variants are not reasoning models.
+_OPENAI_REASONING_PREFIXES = ("gpt-5", "gpt-6", "o1", "o3", "o4")
+
+
+def _openai_reasoning_model(model: str) -> bool:
+    """True for an OpenAI reasoning model, which refuses an explicit temperature."""
+    m = (model or "").lower()
+    return m.startswith(_OPENAI_REASONING_PREFIXES) and "chat" not in m
 
 
 class AnthropicProvider(Tier2Provider):
