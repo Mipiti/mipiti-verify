@@ -9,6 +9,12 @@ Every merged change is released: a version's section is written by its
 release, from the changelog entry in the description of each pull request it
 ships.
 
+## [0.63.1] - 2026-12-10
+
+### Fixed
+
+- Fixed: tier-2 checks run on OpenAI reasoning models (gpt-5, gpt-6, o-series), which refuse an explicit temperature. (#503)
+
 ## [0.63.0] - 2026-12-08
 
 ### Added
