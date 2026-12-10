@@ -88,11 +88,12 @@ jobs:
           BRANCH="chore/pin-action-image-${TAG}"
 
           HEAD=$(gh api "repos/${REPO}/git/ref/heads/main" --jq '.object.sha')
-          CONTENT=$(base64 -w 0 action.yml)
           BASE_TREE=$(gh api "repos/${REPO}/git/commits/${HEAD}" --jq '.tree.sha')
 
-          BLOB_SHA=$(gh api "repos/${REPO}/git/blobs" \
-            -f "content=${CONTENT}" -f "encoding=base64" --jq '.sha')
+          # The blob goes in as a JSON body, never as an argument, which
+          # the kernel bounds in length.
+          base64 -w 0 action.yml | jq -Rs '{content: ., encoding: "base64"}' > "$RUNNER_TEMP/blob.json"
+          BLOB_SHA=$(gh api "repos/${REPO}/git/blobs" --input "$RUNNER_TEMP/blob.json" --jq '.sha')
 
           TREE=$(gh api "repos/${REPO}/git/trees" \
             -f "base_tree=${BASE_TREE}" \

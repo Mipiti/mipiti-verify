@@ -200,11 +200,12 @@ jobs:
           BRANCH="chore/update-readme-pin-$TAG"
 
           HEAD=$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')
-          CONTENT=$(base64 -w 0 README.md)
           BASE_TREE=$(gh api "repos/$REPO/git/commits/$HEAD" --jq '.tree.sha')
 
-          BLOB_SHA=$(gh api "repos/$REPO/git/blobs" \
-            -f "content=$CONTENT" -f "encoding=base64" --jq '.sha')
+          # The blob goes in as a JSON body: inline as an argument, the
+          # encoded README exceeds the kernel's limit on one argument.
+          base64 -w 0 README.md | jq -Rs '{content: ., encoding: "base64"}' > "$RUNNER_TEMP/blob.json"
+          BLOB_SHA=$(gh api "repos/$REPO/git/blobs" --input "$RUNNER_TEMP/blob.json" --jq '.sha')
 
           TREE=$(gh api "repos/$REPO/git/trees" \
             -f "base_tree=$BASE_TREE" \
