@@ -22,6 +22,24 @@ from .runner import Runner, BINDING_OTHER_REPO, BINDING_UNBOUND, model_binding, 
 os.environ.setdefault("PYTHONUNBUFFERED", "1")
 
 
+class _PrivateKeyParam(click.ParamType):
+    """A private key option's value: the PEM text itself, or the path of an
+    existing PEM file (:mod:`.key_material`). The text is never echoed in an
+    error."""
+
+    name = "pem-or-path"
+
+    def convert(self, value, param, ctx):
+        from .key_material import is_inline_pem
+
+        if value is None or is_inline_pem(value):
+            return value
+        return click.Path(exists=True, dir_okay=False).convert(value, param, ctx)
+
+
+PRIVATE_KEY = _PrivateKeyParam()
+
+
 # SAN-prefix → OIDC-issuer registry. Maps the auditor-pinned SAN to
 # the issuer the auditor implicitly trusts when they pin that SAN
 # (e.g. pinning `https://github.com/Customer/...` means the auditor
@@ -413,7 +431,7 @@ def main() -> None:
 @click.option("--invocation", default="", help="Command the run executed, recorded for the reader")
 @click.option("--signing-key", "key_path", envvar="MIPITI_ATTESTATION_KEY",
               default="", type=click.Path(dir_okay=False),
-              help="ECDSA P-256 private key (PEM) for CI with no workload identity. Ignored where a CI identity is available, which signs keylessly.")
+              help="ECDSA P-256 private key (PEM: the file's path, or the PEM text itself) for CI with no workload identity. Ignored where a CI identity is available, which signs keylessly.")
 @click.option("--key-passphrase", envvar="MIPITI_ATTESTATION_KEY_PASSPHRASE",
               default="", help="Passphrase for an encrypted signing key.")
 @click.option("--sigstore-tuf-url", default=None, help="Custom Sigstore TUF root URL")
@@ -588,7 +606,7 @@ def _attest_run_options(command):
                            "after the budget is spent are recorded as not run "
                            "(status error, with a reason), never as an outcome")),
         click.option("--signing-key", "key_path", envvar="MIPITI_ATTESTATION_KEY",
-                     default="", help="ECDSA P-256 private key (PEM) for CI without a workload identity"),
+                     default="", help="ECDSA P-256 private key (PEM: the file's path, or the PEM text itself) for CI without a workload identity"),
         click.option("--key-passphrase", envvar="MIPITI_ATTESTATION_KEY_PASSPHRASE",
                      default="", help="Passphrase for --signing-key"),
         click.option("--sigstore-tuf-url", default=None, help="Custom Sigstore TUF root URL"),
@@ -1001,7 +1019,8 @@ def _signing_options(command):
                      help="Commit the statement covers (default: CI env or .git/HEAD)"),
         click.option("--signing-key", "key_path", envvar="MIPITI_ATTESTATION_KEY",
                      default="", type=click.Path(dir_okay=False),
-                     help=("ECDSA P-256 private key (PEM) for CI with no workload identity. "
+                     help=("ECDSA P-256 private key (PEM: the file's path, or the PEM text "
+                           "itself) for CI with no workload identity. "
                            "Ignored where a CI identity is available, which signs keylessly.")),
         click.option("--key-passphrase", envvar="MIPITI_ATTESTATION_KEY_PASSPHRASE",
                      default="", help="Passphrase for an encrypted signing key."),
@@ -1255,10 +1274,11 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
     "--workspace-signing-key",
     "workspace_signing_key_path",
     default=None,
-    type=click.Path(exists=True, dir_okay=False),
+    type=PRIVATE_KEY,
     envvar="MIPITI_WORKSPACE_SIGNING_KEY",
     help=(
-        "PEM ECDSA P-256 private key for workspace-attested submission. "
+        "PEM ECDSA P-256 private key for workspace-attested submission: "
+        "the file's path, or the PEM text itself (a CI secret as held). "
         "Used when no OIDC token is available (Jenkins, Buildkite, "
         "self-managed GitLab without ID tokens), or when "
         "--signing-prefer=workspace. The matching public key must be "
@@ -1269,11 +1289,11 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
     "--customer-key",
     "customer_key_path",
     default=None,
-    type=click.Path(exists=True, dir_okay=False),
+    type=PRIVATE_KEY,
     envvar="MIPITI_CUSTOMER_SIGNING_KEY",
     help=(
         "PEM ECDSA P-256 private key for customer-keyed offline DSSE "
-        "attestation. For air-gapped / non-Sigstore CI (Jenkins, "
+        "attestation: the file's path, or the PEM text itself. For air-gapped / non-Sigstore CI (Jenkins, "
         "self-managed or older GitLab, Buildkite/CircleCI without OIDC, "
         "regulated networks) that cannot reach Sigstore at sign time. "
         "Produces a self-contained, customer-controlled, "
@@ -1300,13 +1320,13 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
     "--workspace-pq-signing-key",
     "workspace_pq_signing_key_path",
     default=None,
-    # A path or an awskms: URI, so not a click.Path: a path that cannot be
-    # read is refused when the signer loads it.
+    # A path, PEM text or an awskms: URI, so not a click.Path: a path that
+    # cannot be read is refused when the signer loads it.
     type=str,
     envvar="MIPITI_WORKSPACE_PQ_SIGNING_KEY",
     help=(
-        "The workspace's post-quantum companion: the path of a PEM ML-DSA-87 "
-        "private key, or a key held in a key service so CI holds no key "
+        "The workspace's post-quantum companion: a PEM ML-DSA-87 private key "
+        "(the file's path, or the PEM text itself), or a key held in a key service so CI holds no key "
         "material: awskms:<key ARN> (AWS KMS, mipiti-verify[aws]), "
         "gcpkms:<key version name> (Google Cloud KMS, mipiti-verify[gcp]), or "
         "vault-transit:<mount>/<key> (Vault Enterprise or OpenBao transit, "

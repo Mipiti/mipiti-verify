@@ -61,11 +61,11 @@ inputs:
     required: false
     default: ""
   workspace-signing-key:
-    description: "Path to a PEM ECDSA P-256 private key for workspace-attested submission. Used when no OIDC token is available (e.g. self-hosted runners without id-token: write), or when signing-prefer=workspace. The matching public key must be registered on the Mipiti workspace."
+    description: "A PEM ECDSA P-256 private key for workspace-attested submission: the PEM text itself (pass the secret as it is held) or a file's path. Used when no OIDC token is available (e.g. self-hosted runners without id-token: write), or when signing-prefer=workspace. The matching public key must be registered on the Mipiti workspace."
     required: false
     default: ""
   workspace-pq-signing-key:
-    description: "The workspace's post-quantum companion: the path of a PEM ML-DSA-87 private key, or a key held in a key service so the job holds no key material: awskms:<key ARN> (AWS KMS, credentials from the job's AWS environment such as aws-actions/configure-aws-credentials), gcpkms:<key version name> (Google Cloud KMS, credentials from google-github-actions/auth), or vault-transit:<mount>/<key> (Vault Enterprise or OpenBao transit, with VAULT_ADDR and VAULT_TOKEN or VAULT_ROLE in the step's env). Every attested submission (keyless with id-token: write, or workspace-signing-key) then also carries an ML-DSA-87 signature by it over the run's results hash; required for every run where the workspace registered the matching public key as its post-quantum key."
+    description: "The workspace's post-quantum companion: a PEM ML-DSA-87 private key (the PEM text itself, passed as the secret holds it, or a file's path), or a key held in a key service so the job holds no key material: awskms:<key ARN> (AWS KMS, credentials from the job's AWS environment such as aws-actions/configure-aws-credentials), gcpkms:<key version name> (Google Cloud KMS, credentials from google-github-actions/auth), or vault-transit:<mount>/<key> (Vault Enterprise or OpenBao transit, with VAULT_ADDR and VAULT_TOKEN or VAULT_ROLE in the step's env). Every attested submission (keyless with id-token: write, or workspace-signing-key) then also carries an ML-DSA-87 signature by it over the run's results hash; required for every run where the workspace registered the matching public key as its post-quantum key."
     required: false
     default: ""
   signing-prefer:
@@ -85,7 +85,7 @@ inputs:
     required: false
     default: ""
   attestation-signing-key:
-    description: "Path to an ECDSA P-256 private key (PEM) used to sign the test-result attestation on CI that has no workload identity. Leave unset on GitHub Actions: the run already mints an OIDC token and the attestation is signed keylessly through Sigstore, which needs no secret and binds the repository, ref and workflow."
+    description: "An ECDSA P-256 private key (PEM: the PEM text itself, or a file's path) used to sign the test-result attestation on CI that has no workload identity. Leave unset on GitHub Actions: the run already mints an OIDC token and the attestation is signed keylessly through Sigstore, which needs no secret and binds the repository, ref and workflow."
     required: false
     default: ""
   coverage-report:

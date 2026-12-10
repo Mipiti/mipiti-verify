@@ -18,7 +18,7 @@ matching public key on their Mipiti workspace. This module:
    ``sort_keys=True`` + compact separators, UTF-8 NFC-normalised).
 3. Computes the DSSE Pre-Authentication Encoding (PAE) over that payload.
 4. Signs the PAE with the customer's ECDSA P-256 / SHA-256 private key
-   (loaded from a PEM file, with an optional passphrase).
+   (loaded from a PEM file or the PEM text, with an optional passphrase).
 5. Emits a self-describing ``customer-dsse`` bundle (payload, signature,
    and the public key PEM for auditor convenience).
 
@@ -38,6 +38,8 @@ from pathlib import Path
 from typing import Any
 
 from cryptography.hazmat.primitives import hashes, serialization
+
+from .key_material import read_private_key_pem
 from cryptography.hazmat.primitives.asymmetric import ec
 
 # Reuse the exact predicate type + compression tag the Sigstore path uses,
@@ -157,18 +159,15 @@ def _load_private_key(
     key_path: str | Path,
     passphrase: str | None,
 ) -> ec.EllipticCurvePrivateKey:
-    """Load a PEM ECDSA P-256 private key, with an optional passphrase.
+    """Load a PEM ECDSA P-256 private key, with an optional passphrase:
+    ``key_path`` is the PEM file's path or the PEM text (:mod:`.key_material`).
 
     Raises ``ValueError`` (message suitable for the CLI) on any failure:
     unreadable file, wrong/missing passphrase, non-EC key, or wrong curve.
     Mirrors ``WorkspaceKeySigner``'s validation so the customer-DSSE path
     enforces the same curve the backend verifier expects.
     """
-    path = Path(key_path)
-    try:
-        data = path.read_bytes()
-    except OSError as e:
-        raise ValueError(f"Cannot read customer signing key at {path}: {e}") from e
+    data, where = read_private_key_pem(key_path, "Customer signing key")
 
     password = passphrase.encode("utf-8") if passphrase else None
     try:
@@ -181,17 +180,17 @@ def _load_private_key(
             "or is not a valid PEM private key"
         )
         raise ValueError(
-            f"Customer signing key at {path} {hint}: {e}"
+            f"{where} {hint}: {e}"
         ) from e
 
     if not isinstance(key, ec.EllipticCurvePrivateKey):
         raise ValueError(
-            f"Customer signing key at {path} is not an EC private key "
+            f"{where} is not an EC private key "
             f"(got {type(key).__name__}). Mipiti expects ECDSA P-256."
         )
     if not isinstance(key.curve, ec.SECP256R1):
         raise ValueError(
-            f"Customer signing key at {path} uses curve "
+            f"{where} uses curve "
             f"{key.curve.name!r}; Mipiti expects P-256 (secp256r1)."
         )
     return key
@@ -225,7 +224,8 @@ def sign_verification_statement(
         pipeline: CI pipeline metadata carried in the predicate.
         assertions: Full assertion definitions that were verified.
         results: Per-assertion tier verdicts.
-        key_path: Path to the customer's PEM ECDSA P-256 private key.
+        key_path: The customer's PEM ECDSA P-256 private key: its file's
+            path, or its text.
         passphrase: Optional passphrase for an encrypted PEM key.
         pq_signer: The key's ML-DSA-87 companion
             (``workspace_key_signer.WorkspacePQSigner``), or None. With one,

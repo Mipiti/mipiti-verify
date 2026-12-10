@@ -21,7 +21,8 @@ The platform checks the same message the same way, and the audit envelope
 carries the string as ``results_hash``, so the platform, an auditor and a
 client signing by hand (``openssl dgst -sha256 -sign``) all read one form.
 
-The private key is loaded from a PEM file on disk, once per signer.
+The private key is loaded once per signer, from a PEM file or from the PEM
+text itself (:mod:`.key_material`).
 """
 
 from __future__ import annotations
@@ -35,6 +36,8 @@ from typing import Any
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+
+from .key_material import read_private_key_pem
 
 _RESULTS_HASH = re.compile(r"sha256:[0-9a-f]{64}")
 
@@ -62,28 +65,24 @@ class WorkspaceKeySigner:
     """
 
     def __init__(self, key_path: str | Path) -> None:
-        path = Path(key_path)
-        try:
-            data = path.read_bytes()
-        except OSError as e:
-            raise ValueError(f"Cannot read workspace signing key at {path}: {e}") from e
+        data, where = read_private_key_pem(key_path, "Workspace signing key")
 
         try:
             key = serialization.load_pem_private_key(data, password=None)
         except Exception as e:
             raise ValueError(
-                f"Workspace signing key at {path} is not a valid unencrypted PEM private key: {e}"
+                f"{where} is not a valid unencrypted PEM private key: {e}"
             ) from e
 
         if not isinstance(key, ec.EllipticCurvePrivateKey):
             raise ValueError(
-                f"Workspace signing key at {path} is not an EC private key "
+                f"{where} is not an EC private key "
                 f"(got {type(key).__name__}). The Mipiti platform expects ECDSA P-256."
             )
 
         if not isinstance(key.curve, ec.SECP256R1):
             raise ValueError(
-                f"Workspace signing key at {path} uses curve "
+                f"{where} uses curve "
                 f"{key.curve.name!r}; the Mipiti platform expects P-256 (secp256r1)."
             )
 
@@ -121,20 +120,15 @@ class WorkspacePQSigner:
     def __init__(self, key_path: str | Path) -> None:
         from cryptography.hazmat.primitives.asymmetric import mldsa
 
-        path = Path(key_path)
-        try:
-            data = path.read_bytes()
-        except OSError as e:
-            raise ValueError(f"Cannot read workspace post-quantum key at {path}: {e}") from e
+        data, where = read_private_key_pem(key_path, "Workspace post-quantum key")
         try:
             key = serialization.load_pem_private_key(data, password=None)
         except Exception as e:
             raise ValueError(
-                f"Workspace post-quantum key at {path} is not a valid unencrypted "
-                f"PEM private key: {e}") from e
+                f"{where} is not a valid unencrypted PEM private key: {e}") from e
         if not isinstance(key, mldsa.MLDSA87PrivateKey):
             raise ValueError(
-                f"Workspace post-quantum key at {path} is not an ML-DSA-87 private key "
+                f"{where} is not an ML-DSA-87 private key "
                 f"(got {type(key).__name__}).")
         self._key = key
         #: Hex SHA-256 of the raw public key: the name the platform and an
@@ -157,7 +151,8 @@ class WorkspacePQSigner:
 def load_pq_signer(spec: str) -> Any:
     """The companion signer ``spec`` names: a key held in a key service
     (``awskms:``, ``gcpkms:``, ``vault-transit:``; :mod:`.pq_key_services`),
-    else the path of an ML-DSA-87 PEM private key."""
+    else an ML-DSA-87 PEM private key, its text or its file's path
+    (:mod:`.key_material`)."""
     from .pq_key_services import remote_signer
 
     return remote_signer(spec) or WorkspacePQSigner(spec)

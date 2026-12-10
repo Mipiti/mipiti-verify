@@ -56,7 +56,8 @@ if [ -n "$INPUT_JUNIT_REPORT" ]; then
       fi
     fi
     if [ -n "$INPUT_ATTESTATION_SIGNING_KEY" ]; then
-      ATTEST_ARGS+=("--signing-key" "$INPUT_ATTESTATION_SIGNING_KEY")
+      # In the environment, never on the command line: it may be PEM text.
+      export MIPITI_ATTESTATION_KEY="$INPUT_ATTESTATION_SIGNING_KEY"
     fi
     if [ -n "$INPUT_SIGSTORE_TUF_URL" ]; then
       ATTEST_ARGS+=("--sigstore-tuf-url" "$INPUT_SIGSTORE_TUF_URL")
@@ -92,7 +93,8 @@ run_options() {
     RUN_ARGS+=("--build-cmd" "$INPUT_BUILD_CMD")
   fi
   if [ -n "$INPUT_ATTESTATION_SIGNING_KEY" ]; then
-    RUN_ARGS+=("--signing-key" "$INPUT_ATTESTATION_SIGNING_KEY")
+    # In the environment, never on the command line: it may be PEM text.
+    export MIPITI_ATTESTATION_KEY="$INPUT_ATTESTATION_SIGNING_KEY"
   fi
   if [ -n "$INPUT_SIGSTORE_TUF_URL" ]; then
     RUN_ARGS+=("--sigstore-tuf-url" "$INPUT_SIGSTORE_TUF_URL")
@@ -189,12 +191,15 @@ if [ -n "$INPUT_SIGSTORE_TRUST_CONFIG" ]; then
   ARGS+=("--sigstore-trust-config" "$INPUT_SIGSTORE_TRUST_CONFIG")
 fi
 
+# Key inputs travel in the environment the options read, never on the
+# command line: an input may be the PEM text itself, which an argument would
+# expose to anything that lists processes.
 if [ -n "$INPUT_WORKSPACE_SIGNING_KEY" ]; then
-  ARGS+=("--workspace-signing-key" "$INPUT_WORKSPACE_SIGNING_KEY")
+  export MIPITI_WORKSPACE_SIGNING_KEY="$INPUT_WORKSPACE_SIGNING_KEY"
 fi
 
 if [ -n "${INPUT_WORKSPACE_PQ_SIGNING_KEY:-}" ]; then
-  ARGS+=("--workspace-pq-signing-key" "$INPUT_WORKSPACE_PQ_SIGNING_KEY")
+  export MIPITI_WORKSPACE_PQ_SIGNING_KEY="$INPUT_WORKSPACE_PQ_SIGNING_KEY"
 fi
 
 if [ -n "$INPUT_SIGNING_PREFER" ] && [ "$INPUT_SIGNING_PREFER" != "sigstore" ]; then
