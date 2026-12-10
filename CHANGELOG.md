@@ -9,6 +9,14 @@ Every merged change is released: a version's section is written by its
 release, from the changelog entry in the description of each pull request it
 ships.
 
+## [0.64.0] - 2026-12-10
+
+### Added
+
+- Added: every private-key option, environment variable and action input takes the PEM text itself as well as a file's path, so a key held as a CI secret is passed as the secret holds it. (#507)
+- Changed: the action passes key inputs to mipiti-verify in its environment, never on the command line. (#507)
+- Docs: step-by-step provisioning of the post-quantum companion in AWS KMS. (#507)
+
 ## [0.63.1] - 2026-12-10
 
 ### Fixed
