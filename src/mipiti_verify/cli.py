@@ -1601,7 +1601,7 @@ def run(
             report.get("tier1_fail", 0) > 0
             or report.get("tier2_fail", 0) > 0
             or report.get("suff_insufficient", 0) > 0
-            or (output_format == "github" and report.get("tier2_skip", 0) > 0)
+            or (output_format == "github" and _tier2_unjudged(report) > 0)
         ):
             has_failures = True
 
@@ -1962,6 +1962,40 @@ def _model_prefix(model_id: str | None, model_title: str | None) -> str:
     return ""
 
 
+def _tier2_skip_causes(report: dict) -> tuple[int, int, int]:
+    """The run's tier-2 skips as (no judge ran, judge undecided, other).
+
+    A report that does not break its skips down by cause counts every skip
+    as no judge having run, which is what a skip meant before the causes
+    were reported."""
+    total = int(report.get("tier2_skip", 0) or 0)
+    if "tier2_skip_no_provider" not in report and "tier2_undecided" not in report:
+        return total, 0, 0
+    no_provider = int(report.get("tier2_skip_no_provider", 0) or 0)
+    undecided = int(report.get("tier2_undecided", 0) or 0)
+    return no_provider, undecided, max(0, total - no_provider - undecided)
+
+
+def _tier2_unjudged(report: dict) -> int:
+    """Tier-2 skips that are not an answer about the evidence: no judge ran,
+    or the cause is unknown. An undecided verdict is an answer (the judge ran
+    and did not affirm), credits nothing, and is reported apart."""
+    no_provider, _undecided, other = _tier2_skip_causes(report)
+    return no_provider + other
+
+
+_NO_PROVIDER_NOTE = ("no provider configured. Controls cannot reach verified status "
+                     "without tier 2.")
+
+
+def _undecided_note(count: int) -> str:
+    return (f"{count} tier-2 verdict(s) undecided: the judge ran and did not decide "
+            f"(its judgments split, or each declined), so these credit nothing. "
+            f"An undecided verdict is "
+            f"kept while the evidence is unchanged; --rejudge <assertion id> asks "
+            f"again.")
+
+
 def _text_output(report: dict, verbose: bool, model_title: str | None = None) -> None:
     """Pretty-print verification results."""
     prefix = _model_prefix(report.get("model_id"), model_title)
@@ -1988,9 +2022,13 @@ def _text_output(report: dict, verbose: bool, model_title: str | None = None) ->
                 if details:
                     console.print(f"    [red]{sd['control_id']}[/red]: [blue]{details}[/blue]")
 
-    t2s = report.get("tier2_skip", 0)
-    if t2s:
-        console.print(f"\n  [yellow]{t2s} tier2 skipped — no provider configured. Controls cannot reach verified status without tier 2.[/yellow]")
+    no_provider, undecided, other = _tier2_skip_causes(report)
+    if no_provider:
+        console.print(f"\n  [yellow]{no_provider} tier2 skipped — {_NO_PROVIDER_NOTE}[/yellow]")
+    if undecided:
+        console.print(f"\n  [yellow]{_undecided_note(undecided)}[/yellow]")
+    if other:
+        console.print(f"\n  [yellow]{other} tier2 skipped; see each assertion's details.[/yellow]")
 
     if report.get("dry_run"):
         console.print("\n  [yellow]Dry run — results not submitted[/yellow]")
@@ -2064,14 +2102,20 @@ def _github_output(report: dict, model_title: str | None = None) -> None:
 
     t1f = report.get("tier1_fail", 0)
     t2f = report.get("tier2_fail", 0)
-    t2s = report.get("tier2_skip", 0)
+    no_provider, undecided, other = _tier2_skip_causes(report)
     if t1f or t2f:
         click.echo(f"::error title={pfx}Verification Summary::{t1f} tier1 failures, {t2f} tier2 failures")
     else:
         total = report.get("tier1_pass", 0) + report.get("tier2_pass", 0)
         msg = f"{total} assertions verified"
-        if t2s:
-            click.echo(f"::error title={pfx}Tier 2 Skipped::{t2s} tier2 assertions skipped — no provider configured. Controls cannot reach verified status without tier 2.")
+        if no_provider:
+            click.echo(f"::error title={pfx}Tier 2 Skipped::{no_provider} tier2 assertions "
+                       f"skipped — {_NO_PROVIDER_NOTE}")
+        if other:
+            click.echo(f"::error title={pfx}Tier 2 Skipped::{other} tier2 assertions "
+                       f"skipped; see each assertion's details.")
+        if undecided:
+            click.echo(f"::warning title={pfx}Tier 2 Undecided::{_undecided_note(undecided)}")
         click.echo(f"::notice title={pfx}Verification Passed::{msg}")
 
     if report.get("unbound_note"):
