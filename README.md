@@ -569,7 +569,7 @@ jobs:
           # sigstore-tuf-url: "..."    # Private Sigstore deployment (default: public sigstore.dev)
 ```
 
-All assertions are re-verified by default. Use `reverify: false` to only check new assertions (reduces Tier 2 API costs on PRs). Omitting `tier2-provider` runs Tier 1 only — controls won't reach "verified" status without Tier 2.
+All assertions are re-verified by default. Use `reverify: false` to only check new assertions (reduces Tier 2 API costs on PRs). Omitting `tier2-provider` runs Tier 1 only — controls won't reach "verified" status without Tier 2, and in `github` output the run fails on each assertion Tier 2 skipped for that reason. A Tier 2 verdict the judge reached without deciding (its judgments split, or each declined) is reported as undecided: it credits nothing, is kept while the evidence is unchanged, raises a warning rather than failing the run, and `--rejudge <assertion id>` asks again.
 
 ### Requiring an attestation (recommended)
 

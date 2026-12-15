@@ -1105,6 +1105,12 @@ class Runner:
             "tier2_pass": sum(1 for r in t2_results if r["result"] == "pass"),
             "tier2_fail": sum(1 for r in t2_results if r["result"] == "fail"),
             "tier2_skip": sum(1 for r in t2_results if r["result"] == "skipped"),
+            # The skips by cause (SKIP_*): no judge ran, or one ran and did
+            # not decide. A skip of neither cause is counted in neither.
+            "tier2_skip_no_provider": sum(
+                1 for d in t2_details if d.get("skip_reason") == SKIP_NO_PROVIDER),
+            "tier2_undecided": sum(
+                1 for d in t2_details if d.get("skip_reason") == SKIP_UNDECIDED),
             "suff_sufficient": sum(1 for r in suff_all if r["result"] == "sufficient"),
             "suff_insufficient": sum(1 for r in suff_all if r["result"] == "insufficient"),
             "suff_skip": 0,
@@ -1316,14 +1322,7 @@ class Runner:
                         a_type = assertion["type"]
                         result = future.result()
                         results.append(_result_row(a_id, a_type, tier, result))
-                        details.append({
-                            "assertion_id": a_id,
-                            "type": a_type,
-                            "tier": tier,
-                            "passed": result["status"] == "pass",
-                            "skipped": result["status"] == "skipped",
-                            "details": result["details"],
-                        })
+                        details.append(_detail_record(a_id, a_type, tier, result))
                         progress.advance(task)
             else:
                 # Sequential (tier1 or concurrency=1)
@@ -1337,14 +1336,7 @@ class Runner:
                         result = self._verify_tier2(assertion)
 
                     results.append(_result_row(a_id, a_type, tier, result))
-                    details.append({
-                        "assertion_id": a_id,
-                        "type": a_type,
-                        "tier": tier,
-                        "passed": result["status"] == "pass",
-                        "skipped": result["status"] == "skipped",
-                        "details": result["details"],
-                    })
+                    details.append(_detail_record(a_id, a_type, tier, result))
                     progress.advance(task)
 
         return results, details, all_assertions
@@ -1396,7 +1388,8 @@ class Runner:
         CLI/backend versions can upgrade.
         """
         if self.tier2_provider_name is None:
-            return {"status": "skipped", "details": "No --tier2-provider specified"}
+            return {"status": "skipped", "details": "No --tier2-provider specified",
+                    "skip_reason": SKIP_NO_PROVIDER}
 
         a_type = assertion.get("type", "") or ""
         a_params = assertion.get("params", {})
@@ -1773,7 +1766,7 @@ class Runner:
                 # the repetition this caching exists to prevent.
                 and a_id not in self.rejudge
             ):
-                return {
+                reused = {
                     "status": cached["status"],
                     "details": "Reused the stored tier-2 verdict; the evidence is unchanged.",
                     "reasoning": str(cached.get("reasoning", "")),
@@ -1781,6 +1774,17 @@ class Runner:
                     "tier2_evidence_hash": ev_hash,
                     "tier2_consistency_n": int(cached.get("consistency_n", 0) or 0),
                 }
+                if cached["status"] == "skipped":
+                    # A stored `skipped` is only ever an undecided verdict
+                    # (a split, or every judgment declining): the two answers
+                    # below that carry an evidence hash.
+                    reused["skip_reason"] = SKIP_UNDECIDED
+                    reused["details"] = (
+                        "Reused the stored tier-2 verdict, which was undecided; the "
+                        "evidence is unchanged. It credits nothing; --rejudge "
+                        f"{a_id or '<assertion id>'} asks the judge again."
+                    )
+                return reused
 
             provider = get_provider(
                 self.tier2_provider_name,
@@ -1855,6 +1859,7 @@ class Runner:
                     "reviewer": reviewer,
                     "tier2_evidence_hash": ev_hash,
                     "tier2_consistency_n": n,
+                    "skip_reason": SKIP_UNDECIDED,
                 }
             # A split is a verdict the judge REACHED without deciding, and it
             # is stored like any other: it carries the evidence hash, so the
@@ -1882,9 +1887,11 @@ class Runner:
                 ),
                 "reasoning": last_fail or last_pass,
                 "reviewer": reviewer,
+                "skip_reason": SKIP_UNDECIDED,
             }
         except ImportError as e:
-            return {"status": "skipped", "details": f"Provider not available: {e}"}
+            return {"status": "skipped", "details": f"Provider not available: {e}",
+                    "skip_reason": SKIP_NO_PROVIDER}
         except Exception as e:
             return {"status": "fail", "details": f"Tier 2 error: {e}"}
 
@@ -2011,6 +2018,30 @@ def _auto_detect_repo(project_root: Path) -> str:
 #: answers ABOUT the evidence, so all three are reusable while that evidence is
 #: unchanged. `pending` is the absence of an answer and is never one.
 _REUSABLE_TIER2_STATUSES = ("pass", "fail", "skipped")
+
+#: Why a tier-2 result is `skipped`. The status alone does not say, and the
+#: causes call for different things: no judge ran at all (no provider named,
+#: or its package missing), which is a configuration to fix; or a judge ran
+#: and did not decide (its judgments split, or every one declined), which is
+#: an answer about the evidence and is reused while that evidence stands.
+#: Reported, never submitted: the platform reads the status.
+SKIP_NO_PROVIDER = "no_provider"
+SKIP_UNDECIDED = "undecided"
+
+
+def _detail_record(a_id: str, a_type: str, tier: int, result: dict) -> dict:
+    """One assertion's line in the run's report."""
+    record = {
+        "assertion_id": a_id,
+        "type": a_type,
+        "tier": tier,
+        "passed": result["status"] == "pass",
+        "skipped": result["status"] == "skipped",
+        "details": result["details"],
+    }
+    if result["status"] == "skipped" and result.get("skip_reason"):
+        record["skip_reason"] = result["skip_reason"]
+    return record
 
 #: Bumped when the hashed payload changes shape. A bump voids every
 #: stored verdict once, which is the honest cost of correcting a key.
