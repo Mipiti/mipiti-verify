@@ -9,6 +9,16 @@ Every merged change is released: a version's section is written by its
 release, from the changelog entry in the description of each pull request it
 ships.
 
+## [0.64.1] - 2026-12-15
+
+### Changed
+
+- The README's GitHub Action snippet names v0.64.0. (#511)
+
+### Fixed
+
+- Fixed: a reused undecided tier-2 verdict was reported as "no provider configured" and failed a `github` run. It is now reported as undecided, with a warning and the `--rejudge` call to ask again. A run with no tier-2 provider still fails as before. (#512)
+
 ## [0.64.0] - 2026-12-10
 
 ### Added
