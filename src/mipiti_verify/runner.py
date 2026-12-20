@@ -1730,14 +1730,18 @@ class Runner:
             )
 
         try:
-            from .tier2 import get_provider
+            from .tier2 import get_provider, resolved_model
 
+            # The judge is the model the provider is asked with, the default
+            # included: a verdict a default gave is re-opened when the default
+            # changes, as one a named model gave is when the name changes.
+            judge_model = resolved_model(self.tier2_provider_name, self.tier2_model)
             ev_hash = _tier2_evidence_hash(
                 a_type, a_params, hashed_source, subject_kind,
-                self.tier2_provider_name, self.tier2_model,
+                self.tier2_provider_name, judge_model,
                 structural_fact_shown=structural_fact_shown,
             )
-            reviewer = f"ai:{self.tier2_provider_name}/{self.tier2_model or 'default'}"
+            reviewer = f"ai:{self.tier2_provider_name}/{judge_model or 'default'}"
 
             # Reuse a stored verdict when the evidence is unchanged: the verdict
             # is a function of the evidence, so an unchanged hash needs no judge

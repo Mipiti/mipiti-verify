@@ -20,7 +20,7 @@ pip install mipiti-verify           # Tier 1 only (no AI provider)
 mipiti-verify run --all \
   --api-key $MIPITI_API_KEY \
   --tier2-provider openai \
-  --tier2-model gpt-4o-mini \
+  --tier2-model gpt-6-luna \
   --project-root .
 
 # Verify a single model
@@ -504,7 +504,7 @@ Developer keys skip result submission automatically — no `--dry-run` needed.
 | `--dry-run` | off | Run verifiers but don't submit results. |
 | `--output` | `text` | Output format: `text`, `json`, or `github` (GitHub Actions annotations). |
 | `--tier2-provider` | none | AI provider: `openai`, `anthropic`, or `ollama`. Omit for Tier 1 only. |
-| `--tier2-model` | `gpt-4o` | Model name (e.g., `gpt-4o-mini`, `claude-sonnet-4-5-20250514`). |
+| `--tier2-model` | per provider | Model name. Defaults: `gpt-6-luna` (openai), `claude-sonnet-5-5` (anthropic), `llama3.1` (ollama). A stored verdict is re-judged when the model changes, the default included. |
 | `--verbose` | off | Show per-assertion detail. |
 | `--repo` | auto-detected | Repository name for multi-repo setups. Auto-detected from `GITHUB_REPOSITORY` or git remote. |
 
@@ -557,7 +557,7 @@ jobs:
 
           # Tier 2 semantic verification (omit for Tier 1 only)
           tier2-provider: openai       # openai, anthropic, or ollama
-          tier2-model: gpt-4o-mini     # e.g. gpt-4o, claude-sonnet-4-5-20250514
+          tier2-model: gpt-6-luna      # or omit for the provider's default
           tier2-api-key: ${{ secrets.OPENAI_API_KEY }}
 
           # Optional
@@ -835,7 +835,7 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 | `model-id` | No | `""` | Specific model ID (omit if using `all`) |
 | `all` | No | `false` | Verify all models in the workspace |
 | `tier2-provider` | No | `""` | AI provider: `openai`, `anthropic`, or `ollama` |
-| `tier2-model` | No | `""` | Model name (e.g., `gpt-4o`, `gpt-4o-mini`, `claude-sonnet-4-5-20250514`) |
+| `tier2-model` | No | `""` | Model name; empty for the provider's default (`gpt-6-luna`, `claude-sonnet-5-5`, `llama3.1`) |
 | `tier2-api-key` | No | `""` | Provider API key (OpenAI or Anthropic) |
 | `project-root` | No | `"."` | Project root directory |
 | `reverify` | No | `true` | Re-verify all assertions, not just pending. Catches regressions. |

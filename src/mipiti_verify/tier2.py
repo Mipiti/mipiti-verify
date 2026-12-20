@@ -131,7 +131,7 @@ class OpenAIProvider(Tier2Provider):
         except ImportError:
             raise ImportError("openai package required: pip install mipiti-verify[openai]")
 
-        self.model = model or "gpt-4o"
+        self.model = resolved_model("openai", model)
         self.client = OpenAI(api_key=api_key or os.environ.get("OPENAI_API_KEY"))
 
     def evaluate(
@@ -157,15 +157,66 @@ class OpenAIProvider(Tier2Provider):
         if not _openai_reasoning_model(self.model):
             request["temperature"] = 0
         try:
-            resp = self.client.chat.completions.create(**request)
+            try:
+                resp = self.client.chat.completions.create(**request)
+            except Exception as e:
+                # One retry. A refusal of the temperature (a reasoning model whose
+                # name the check above does not know) is retried without it.
+                if "temperature" in request and "temperature" in str(e).lower():
+                    del request["temperature"]
+                resp = self.client.chat.completions.create(**request)
         except Exception as e:
-            # One retry. A refusal of the temperature (a reasoning model whose
-            # name the check above does not know) is retried without it.
-            if "temperature" in request and "temperature" in str(e).lower():
-                del request["temperature"]
-            resp = self.client.chat.completions.create(**request)
+            retired = _openai_retirement(self.model)
+            if retired:
+                raise RetiredModelError(
+                    f"Tier 2 model {self.model!r} was retired by OpenAI on {retired}. "
+                    f"Set --tier2-model (the action's tier2-model input) to a current "
+                    f"model, or leave it unset for the default, "
+                    f"{DEFAULT_MODELS['openai']}."
+                ) from e
+            raise
         text = resp.choices[0].message.content or ""
         return _parse_response(text)
+
+
+# The default model of each provider, used where the run names none. The
+# runner keys a stored verdict on the model resolved here, so changing a
+# default re-opens the verdicts the earlier default gave.
+DEFAULT_MODELS: Mapping[str, str] = {
+    "openai": "gpt-6-luna",
+    "anthropic": "claude-sonnet-5-5",
+    "ollama": "llama3.1",
+}
+
+
+def resolved_model(provider: str, model: str | None) -> str:
+    """The model a provider is asked with: the one named, else its default."""
+    return model or DEFAULT_MODELS.get((provider or "").lower(), "")
+
+
+class RetiredModelError(RuntimeError):
+    """The named model is one its provider has retired."""
+
+
+# OpenAI models retired from its API, with the date their access ended. A
+# call naming one fails; the error names the retirement instead of the bare
+# API refusal. Dated snapshots of a family are retired with it.
+_OPENAI_RETIRED: Mapping[str, str] = {
+    "gpt-4o": "2027-01-14",
+    "gpt-4o-mini": "2027-01-14",
+    "gpt-4.1": "2027-01-14",
+    "gpt-4.1-mini": "2027-01-14",
+}
+
+
+def _openai_retirement(model: str) -> str:
+    """The retirement date of a retired OpenAI model, or "" for any other."""
+    m = (model or "").lower()
+    if m in _OPENAI_RETIRED:
+        return _OPENAI_RETIRED[m]
+    # A dated snapshot: the family name followed by a date (gpt-4o-2024-08-06).
+    match = re.match(r"^(.*)-\d{4}-\d{2}-\d{2}$", m)
+    return _OPENAI_RETIRED.get(match.group(1), "") if match else ""
 
 
 # The OpenAI reasoning families. Their "chat" variants are not reasoning models.
@@ -187,7 +238,7 @@ class AnthropicProvider(Tier2Provider):
         except ImportError:
             raise ImportError("anthropic package required: pip install mipiti-verify[anthropic]")
 
-        self.model = model or "claude-sonnet-4-5-20250514"
+        self.model = resolved_model("anthropic", model)
         self.client = anthropic.Anthropic(api_key=api_key or os.environ.get("ANTHROPIC_API_KEY"))
 
     def evaluate(
@@ -224,7 +275,7 @@ class OllamaProvider(Tier2Provider):
         import httpx
         from ._tls import tls_context
 
-        self.model = model or "llama3.1"
+        self.model = resolved_model("ollama", model)
         self.url = ollama_url.rstrip("/")
         self._client = httpx.Client(
             timeout=httpx.Timeout(connect=10.0, read=300.0),

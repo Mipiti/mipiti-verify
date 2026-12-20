@@ -1264,7 +1264,7 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
     default=None,
     help="AI provider for Tier 2 semantic verification",
 )
-@click.option("--tier2-model", default=None, help="Model name (e.g. gpt-4o, claude-sonnet-4-5-20250514)")
+@click.option("--tier2-model", default=None, help="Model name (default per provider: gpt-6-luna for openai, claude-sonnet-5-5 for anthropic, llama3.1 for ollama)")
 @click.option("--tier2-api-key", default=None, help="Provider API key (or OPENAI_API_KEY / ANTHROPIC_API_KEY)")
 @click.option("--ollama-url", default="http://localhost:11434", help="Ollama endpoint URL")
 @click.option("--oidc-token", default=None, help="OIDC token used locally to mint a Sigstore bundle (auto-detected from GitHub Actions / GitLab CI)")
