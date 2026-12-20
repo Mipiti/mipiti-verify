@@ -9,6 +9,13 @@ Every merged change is released: a version's section is written by its
 release, from the changelog entry in the description of each pull request it
 ships.
 
+## [0.64.2] - 2026-12-20
+
+### Fixed
+
+- Changed: tier-2 defaults to `gpt-6-luna` (OpenAI) and `claude-sonnet-5-5` (Anthropic); OpenAI retires `gpt-4o`, `gpt-4o-mini`, `gpt-4.1` and `gpt-4.1-mini` on 2027-01-14. A run naming no model judges its assertions again once with the new default, and the recorded reviewer names the model. (#516)
+- Fixed: a tier-2 call naming a retired OpenAI model fails with an error naming the retirement. (#516)
+
 ## [0.64.1] - 2026-12-15
 
 ### Changed
