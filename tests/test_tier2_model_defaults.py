@@ -64,10 +64,29 @@ def _evaluate(prov):
                          source_code="def foo(): pass")
 
 
-def test_a_retired_model_fails_naming_its_retirement():
+@pytest.mark.parametrize("today", ["2027-01-14", "2027-03-01"])
+def test_a_retired_model_fails_naming_its_retirement(monkeypatch, today):
+    monkeypatch.setattr(tier2, "_today", lambda: today)
     prov = _provider("gpt-4o-mini", RuntimeError("The model `gpt-4o-mini` does not exist"))
-    with pytest.raises(RetiredModelError, match="retired by OpenAI on 2027-01-14"):
+    with pytest.raises(RetiredModelError, match="retired by OpenAI on 2027-01-14") as info:
         _evaluate(prov)
+    assert "does not exist" in str(info.value), "the provider's own message is kept"
+
+
+def test_before_its_retirement_a_failure_is_the_providers_own(monkeypatch):
+    """Before the date the model still answers: a rate limit or a network
+    failure on it is raised as it came, never as a retirement."""
+    monkeypatch.setattr(tier2, "_today", lambda: "2027-01-13")
+    prov = _provider("gpt-4o-mini", RuntimeError("rate limited"))
+    with pytest.raises(RuntimeError, match="rate limited") as info:
+        _evaluate(prov)
+    assert not isinstance(info.value, RetiredModelError)
+
+
+def test_today_is_an_iso_date():
+    import re as _re
+
+    assert _re.fullmatch(r"\d{4}-\d{2}-\d{2}", tier2._today())
 
 
 def test_a_current_model_failing_raises_the_providers_error():

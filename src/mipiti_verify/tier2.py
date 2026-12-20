@@ -166,13 +166,16 @@ class OpenAIProvider(Tier2Provider):
                     del request["temperature"]
                 resp = self.client.chat.completions.create(**request)
         except Exception as e:
+            # Only once the retirement date has come: before it the model
+            # still answers, and a failure is the provider's own (a rate
+            # limit, the network), raised as it came.
             retired = _openai_retirement(self.model)
-            if retired:
+            if retired and _today() >= retired:
                 raise RetiredModelError(
                     f"Tier 2 model {self.model!r} was retired by OpenAI on {retired}. "
                     f"Set --tier2-model (the action's tier2-model input) to a current "
                     f"model, or leave it unset for the default, "
-                    f"{DEFAULT_MODELS['openai']}."
+                    f"{DEFAULT_MODELS['openai']}. The provider answered: {e}"
                 ) from e
             raise
         text = resp.choices[0].message.content or ""
@@ -198,9 +201,17 @@ class RetiredModelError(RuntimeError):
     """The named model is one its provider has retired."""
 
 
-# OpenAI models retired from its API, with the date their access ended. A
-# call naming one fails; the error names the retirement instead of the bare
-# API refusal. Dated snapshots of a family are retired with it.
+def _today() -> str:
+    """Today's date in UTC, as ISO text comparable with a retirement date."""
+    import datetime
+
+    return datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+
+
+# OpenAI models retired from its API, with the date their access ends. A call
+# naming one that fails on or after that date raises an error naming the
+# retirement, with the provider's own message; a failure before it is raised
+# as it came. Dated snapshots of a family are retired with it.
 _OPENAI_RETIRED: Mapping[str, str] = {
     "gpt-4o": "2027-01-14",
     "gpt-4o-mini": "2027-01-14",
