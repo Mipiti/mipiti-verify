@@ -10,14 +10,23 @@ export HOME=/home/verifier
 
 # Attestations are written under the project root by default. The checkout
 # belongs to the runner's uid, which the `verifier` user often cannot write
-# to; when that directory cannot be created, write and read attestations
-# from the container's own home instead. Both the attest and the verify
-# step of one job read the same variable, so nothing else needs to change.
+# to, and a directory another job's attestations were downloaded into exists
+# but belongs to that uid too. Where the directory is not writable, write and
+# read attestations from the container's own home instead, holding a copy of
+# every attestation already in the checkout's directory, so those are read
+# as well. The attest and the verify step of this job read the same
+# variable, so nothing else needs to change.
 if [ -z "${MIPITI_ATTESTATION_DIR:-}" ]; then
-  if ! mkdir -p "${INPUT_PROJECT_ROOT:-.}/.mipiti/attestations" 2>/dev/null; then
+  checkout_attestations="${INPUT_PROJECT_ROOT:-.}/.mipiti/attestations"
+  if ! { mkdir -p "$checkout_attestations" 2>/dev/null && [ -w "$checkout_attestations" ]; }; then
     export MIPITI_ATTESTATION_DIR=/home/verifier/attestations
     mkdir -p "$MIPITI_ATTESTATION_DIR"
-    echo "::notice::.mipiti/attestations is not writable in this checkout; attestations are kept in $MIPITI_ATTESTATION_DIR for this job"
+    if [ -d "$checkout_attestations" ]; then
+      # Regular files only: a link would name content outside the directory.
+      find "$checkout_attestations" -maxdepth 1 -type f -name '*.json' \
+        -exec cp -- {} "$MIPITI_ATTESTATION_DIR/" \;
+    fi
+    echo "::notice::.mipiti/attestations is not writable in this checkout; attestations are kept in $MIPITI_ATTESTATION_DIR for this job, with a copy of those already in the checkout"
   fi
 fi
 
@@ -69,68 +78,16 @@ if [ -n "$INPUT_JUNIT_REPORT" ]; then
   done
 fi
 
-# Dependence and reach are the two opt-in steps that run tests: each named
-# test once, with its mechanism disabled (dependence) or alone under
-# coverage (reach), in this job. Nothing below these blocks executes
-# project code.
-run_options() {
-  if [ -n "${INPUT_RUNNER:-}" ]; then
-    RUN_ARGS+=("--runner" "$INPUT_RUNNER")
-  fi
-  if [ -n "${INPUT_RUN_CMD:-}" ]; then
-    RUN_ARGS+=("--run-cmd" "$INPUT_RUN_CMD")
-  fi
-  if [ -n "${INPUT_COVERAGE_CMD:-}" ]; then
-    RUN_ARGS+=("--coverage-cmd" "$INPUT_COVERAGE_CMD")
-  fi
-  if [ -n "${INPUT_COVERAGE_FILE:-}" ]; then
-    RUN_ARGS+=("--coverage-file" "$INPUT_COVERAGE_FILE")
-  fi
-  if [ -n "${INPUT_STRATEGY:-}" ]; then
-    RUN_ARGS+=("--strategy" "$INPUT_STRATEGY")
-  fi
-  if [ -n "${INPUT_BUILD_CMD:-}" ]; then
-    RUN_ARGS+=("--build-cmd" "$INPUT_BUILD_CMD")
-  fi
-  if [ -n "$INPUT_ATTESTATION_SIGNING_KEY" ]; then
-    # In the environment, never on the command line: it may be PEM text.
-    export MIPITI_ATTESTATION_KEY="$INPUT_ATTESTATION_SIGNING_KEY"
-  fi
-  if [ -n "$INPUT_SIGSTORE_TUF_URL" ]; then
-    RUN_ARGS+=("--sigstore-tuf-url" "$INPUT_SIGSTORE_TUF_URL")
-  fi
-  if [ -n "$INPUT_SIGSTORE_TRUST_CONFIG" ]; then
-    RUN_ARGS+=("--sigstore-trust-config" "$INPUT_SIGSTORE_TRUST_CONFIG")
-  fi
-}
-
-if [ -n "${INPUT_DEPENDENCE_PAIRS:-}" ]; then
-  RUN_ARGS=("attest-dependence" "--project-root" "$INPUT_PROJECT_ROOT")
-  for pair in $INPUT_DEPENDENCE_PAIRS; do
-    RUN_ARGS+=("--pair" "$pair")
-  done
-  if [ -n "${INPUT_SUITE_CMD:-}" ]; then
-    RUN_ARGS+=("--suite-cmd" "$INPUT_SUITE_CMD")
-  fi
-  if [ -n "${INPUT_SUITE_JUNIT:-}" ]; then
-    RUN_ARGS+=("--suite-junit" "$INPUT_SUITE_JUNIT")
-  fi
-  run_options
-  mipiti-verify "${RUN_ARGS[@]}"
-fi
-
-if [ -n "${INPUT_REACH_PAIRS:-}" ]; then
-  RUN_ARGS=("attest-reach" "--project-root" "$INPUT_PROJECT_ROOT")
-  for pair in $INPUT_REACH_PAIRS; do
-    RUN_ARGS+=("--pair" "$pair")
-  done
-  # Suite mode: one whole-suite run; the record is suite-level reach
-  # (reach_scope = suite), which never establishes per-test reach.
-  if [ -n "${INPUT_SUITE_CMD:-}" ]; then
-    RUN_ARGS+=("--suite-cmd" "$INPUT_SUITE_CMD")
-  fi
-  run_options
-  mipiti-verify "${RUN_ARGS[@]}"
+# The action runs no test. This step holds the Mipiti API key, the tier-2
+# provider key and any signing key it is given, and a test, or anything the
+# test imports, could read each of them. attest-dependence and attest-reach
+# run in a job of their own through the CLI, holding none of those keys, and
+# this step verifies what that job signed (README: "Dependence and reach in a
+# job of their own"). The two inputs stay declared so that a workflow setting
+# one fails here instead of having the input ignored.
+if [ -n "${INPUT_DEPENDENCE_PAIRS:-}" ] || [ -n "${INPUT_REACH_PAIRS:-}" ]; then
+  echo "::error title=Tests run in their own job::The action does not run attest-dependence or attest-reach: this step holds your Mipiti API key and provider key, which a test could read. Run 'mipiti-verify attest-dependence' / 'attest-reach' in a job with no Mipiti or provider secrets, upload .mipiti/attestations as an artifact, and download it into the checkout before this step. See 'Dependence and reach in a job of their own' in the mipiti-verify README."
+  exit 1
 fi
 
 ARGS=("run")
