@@ -107,7 +107,7 @@ outputs:
 
 runs:
   using: docker
-  image: docker://ghcr.io/mipiti/mipiti-verify:v0.64.2@sha256:189933b1e31e621c6fdde06ef684b611c5f45ec7a8a8a3e69bece97d6af30a8b
+  image: docker://ghcr.io/mipiti/mipiti-verify:v0.65.0@sha256:8b53e3b4bfb7a9b05bbb7bb7a6558d63b32ee35e46d6191336a07fcc0d20aa4a
   env:
     MIPITI_API_KEY: ${{ inputs.api-key }}
     MIPITI_BASE_URL: ${{ inputs.base-url }}
