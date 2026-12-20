@@ -9,6 +9,14 @@ Every merged change is released: a version's section is written by its
 release, from the changelog entry in the description of each pull request it
 ships.
 
+## [0.65.0] - 2026-12-20
+
+### Fixed
+
+- Changed (breaking): the action no longer runs `attest-dependence` or `attest-reach`. Setting `dependence-pairs` or `reach-pairs` fails the step; run the commands with the CLI in a step or job holding no Mipiti or provider key. The inputs `runner`, `run-cmd`, `coverage-cmd`, `coverage-file`, `suite-cmd`, `suite-junit`, `strategy` and `build-cmd` are removed. (#520)
+- Fixed: the action reads attestations downloaded into a checkout directory its container user cannot write, and writes its own beside a copy of them. (#520)
+- Docs: what the public Rekor log records for a keyless signature, and how to sign with keys instead. (#520)
+
 ## [0.64.2] - 2026-12-20
 
 ### Fixed
