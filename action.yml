@@ -110,7 +110,7 @@ inputs:
     required: false
     default: ""
   seen-fail:
-    description: "Fail the step where the seen check finds code no review covers, a model with no baseline, an excluded file the model's answers cite, or cannot run: 'true', or a tier (low, medium, high, critical) to fail only where that code is in a component whose objectives reach it. Default: a warning only."
+    description: "Fail the step where the seen check finds code no review covers, a model with no baseline, an excluded file the model points at, or cannot run: 'true', or a tier (low, medium, high, critical) to fail only where that code is in a component whose objectives stand at that tier or above. Default: a warning only."
     required: false
     default: "false"
 

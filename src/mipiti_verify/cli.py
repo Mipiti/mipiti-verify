@@ -1872,8 +1872,8 @@ def _seen_label(component: str) -> str:
 @click.option("--fail", is_flag=True, help="Exit 1 where anything is left for a review")
 @click.option("--fail-tier", type=click.Choice(["low", "medium", "high", "critical"]),
               default=None,
-              help="Exit 1 only where what is left is in a component whose objectives reach "
-                   "this tier (implies --fail)")
+              help="Exit 1 only where what is left is in a component whose objectives stand "
+                   "at this tier or above (implies --fail)")
 @click.option("--new-key", is_flag=True, help="Print a fresh secret for MIPITI_SEEN_KEY and exit")
 @click.option("--output", "output_format", type=click.Choice(["text", "json"]), default="text")
 @click.option("--api-key", envvar="MIPITI_API_KEY", help="Mipiti API key")
