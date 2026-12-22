@@ -1854,8 +1854,9 @@ def cite(spans: tuple[str, ...], project_root: str) -> None:
 
 def _seen_label(component: str) -> str:
     """A component as the seen check prints it: ``*`` is the whole
-    repository (no component names it), ``""`` the exclusion file."""
-    return {"*": "(repository)", "": "(exclusion file)"}.get(component, component)
+    repository (no component names it), ``""`` the files that exclude others
+    (the exclusion file and git's attributes files)."""
+    return {"*": "(repository)", "": "(exclusion files)"}.get(component, component)
 
 
 @main.command()

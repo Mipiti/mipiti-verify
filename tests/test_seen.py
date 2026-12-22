@@ -274,9 +274,26 @@ def test_a_baseline_naming_no_scope_answers_for_nothing(repo):
     assert {i.path for i in result.items} == {"src/a.py", "src/b.py"}
 
 
-def test_an_excluded_path_a_model_points_at_is_a_conflict(repo):
+def test_attributes_changed_alongside_code_hide_nothing_until_seen(repo):
+    """A change cannot mark its own code generated: git's attributes, like the
+    exclusion file, exclude nothing until their own change is seen, wherever
+    the attributes file stands."""
     base = git(repo, "rev-parse", "HEAD")
+    (repo / ".gitattributes").write_text("src/new.py linguist-generated\n")
+    write(repo, "src/new.py", ["code nobody reviewed"])
+    commit(repo)
+    first = run(repo, base)
+    assert {i.path for i in first.items} == {".gitattributes", "src/new.py"}
+    assert {i.component for i in first.items if i.path == ".gitattributes"} == {""}
+    key = S.load_key(SECRET)
+    attrs = [i for i in first.items if i.path == ".gitattributes"]
+    marks = {key.path_token(".gitattributes"): [key.unit_token(i.path, i.unit) for i in attrs]}
+    assert run(repo, base, marks=marks).items == []
+
+
+def test_an_excluded_path_a_model_points_at_is_a_conflict(repo):
     (repo / ".gitattributes").write_text("src/b.py linguist-generated\n")
+    base = commit(repo)
     write(repo, "src/b.py", ["regenerated"])
     commit(repo)
     result = run(repo, base, protected=["src/b.py"])
@@ -287,8 +304,8 @@ def test_an_excluded_path_a_model_points_at_is_a_conflict(repo):
 
 
 def test_a_component_that_is_one_file_cannot_be_excluded(repo):
-    base = git(repo, "rev-parse", "HEAD")
     (repo / ".gitattributes").write_text("src/b.py linguist-generated\n")
+    base = commit(repo)
     write(repo, "src/b.py", ["regenerated"])
     commit(repo)
     one_file = [{"id": "C1", "repo_url": "github.com/acme/shop", "path": "src/b.py"}]
@@ -377,6 +394,12 @@ def test_the_working_tree_is_compared_when_asked(repo):
     k = S.load_key(SECRET)
     result = C.check(repo, state(base), k, working_tree=True, env={}, marks_for=lambda t: {})
     assert {i.path for i in result.items} == {"src/w.py"}
+    # A file never added is in the working tree too; an ignored one is not.
+    write(repo, "src/untracked.py", ["not added"])
+    (repo / ".gitignore").write_text("src/ignored.py\n")
+    write(repo, "src/ignored.py", ["ignored"])
+    result = C.check(repo, state(base), k, working_tree=True, env={}, marks_for=lambda t: {})
+    assert {i.path for i in result.items} == {"src/w.py", "src/untracked.py"}
 
 
 class _Client:

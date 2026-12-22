@@ -28,6 +28,15 @@ from .seen import CHUNKER_VERSION, END, START, SeenKey, Unit, file_units, marker
 
 #: Where a repository declares its exclusions (gitignore syntax).
 EXCLUDE_FILE = ".mipiti/seen-exclude"
+ATTRIBUTES_FILE = ".gitattributes"
+
+
+def is_exclusion_source(rel: str) -> bool:
+    """A file that excludes others: the exclusion file and every git
+    attributes file. Each is in every model's scope and excludes nothing
+    until its own change is seen (spec E1, E2)."""
+    return (rel == EXCLUDE_FILE or rel == ATTRIBUTES_FILE
+            or rel.endswith("/" + ATTRIBUTES_FILE))
 
 #: The report's caps (docs/code-seen-spec.md §12): units and files beyond
 #: them are counted, not listed.
@@ -184,13 +193,18 @@ class Change:
 
 def changes(root: Path, base: str, working_tree: bool) -> dict[str, Change]:
     """Every path whose entry differs from ``base`` at HEAD (or, with
-    ``working_tree``, in the working tree), renames read as a removal and an
-    addition."""
+    ``working_tree``, in the working tree, untracked files included: a diff
+    leaves them out), renames read as a removal and an addition."""
     args = ["diff", "--raw", "-z", "--no-renames", "--abbrev=40", base]
     if not working_tree:
         args.append("HEAD")
     out = _git(root, *args).split(b"\0")
     found: dict[str, Change] = {}
+    if working_tree:
+        for raw in _git(root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0"):
+            if raw:
+                path = raw.decode("utf-8", "surrogateescape")
+                found[path] = Change(path, "000000", "100644", "0" * 40, "0" * 40)
     i = 0
     while i + 1 < len(out):
         meta = out[i].decode("utf-8", "replace")
@@ -332,10 +346,11 @@ class Base:
 
     def covers(self, comp: str, rel: str) -> bool:
         """Whether this baseline answers for ``rel`` in ``comp``: in its scope
-        (the exclusion file always is) and not excluded there."""
+        (an exclusion source always is) and not excluded there."""
         if rel in self.excluded:
             return False
-        return rel == EXCLUDE_FILE or WHOLE in self.components or comp in self.components
+        return (is_exclusion_source(rel) or WHOLE in self.components
+                or comp in self.components)
 
 
 @dataclass
@@ -418,7 +433,7 @@ def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
             root, b.commit, names_at(root, b.commit)))) for b in bases]
 
     def comp_of(rel: str) -> str | None:
-        return "" if rel == EXCLUDE_FILE else component_of(comps, repo, rel)
+        return "" if is_exclusion_source(rel) else component_of(comps, repo, rel)
 
     # A file is wholly seen where some baseline answers for it and holds it
     # as it is here; every other file is examined.
@@ -456,10 +471,16 @@ def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
     if key is None:
         return result
     marks = _read_marks(key, [rel for _, rel in scoped] + [EXCLUDE_FILE], marks_for)
-    # The exclusion file counts only once its own change is seen (spec E2).
+    # The exclusion file counts only once its own change is seen (spec E2),
+    # and git's attributes only once every attributes file changed since the
+    # baselines is (E1): otherwise a change could mark its own code generated.
     exclusion_seen = _path_seen(root, key, bases, EXCLUDE_FILE, working_tree, marks)
+    attributes_seen = all(_path_seen(root, key, bases, rel, working_tree, marks)
+                          for rel in paths
+                          if is_exclusion_source(rel) and rel != EXCLUDE_FILE)
     scoped_paths = [rel for _, rel in scoped]
-    excluded_here = (attribute_excluded(root, rev, scoped_paths) if use_attributes else set())
+    excluded_here = (attribute_excluded(root, rev, scoped_paths)
+                     if use_attributes and attributes_seen else set())
     if exclusion_seen:
         excluded_here |= declared_excluded(root, rev, scoped_paths)
     for comp, rel in scoped:
