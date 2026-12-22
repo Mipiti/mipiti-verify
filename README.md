@@ -162,7 +162,7 @@ Two facts a sound witness cannot establish by reading the repository, signed wit
 
 Neither statement changes a verdict. Each replaces "taken on the author's word" with "recorded in a signed statement" in the facts a reader sees.
 
-### `seen` — The code a model has not seen
+### `seen`: the code a model has not seen
 
 ```bash
 mipiti-verify seen --new-key                 # a fresh secret, held as a CI secret, never committed
@@ -933,7 +933,7 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 | `attestation-env` | No | `""` | Environment variable names the attestation records |
 | `attestation-signing-key` | No | `""` | ECDSA P-256 key (PEM: its text or a file's path) to sign attestations on CI without a workload identity |
 | `coverage-report` | No | `""` | coverage.py JSON export with contexts, relative to `project-root`; passed to `attest-tests --coverage` so each test records what it reached |
-| `seen` | No | `true` | Report the code each model has not seen (see [`seen`](#seen--the-code-a-model-has-not-seen)): keyed tokens and counts only. Needs `fetch-depth: 0` on the checkout. `false` turns it off |
+| `seen` | No | `true` | Report the code each model has not seen (see [`seen`](#seen-the-code-a-model-has-not-seen)): keyed tokens and counts only. Needs `fetch-depth: 0` on the checkout. `false` turns it off |
 | `seen-key` | No | `""` | The seen key: a secret from your CI's secret store, or `awskms:` / `gcpkms:` / `vault-transit:` naming a MAC key. Without it a run reports counts only |
 | `seen-fail` | No | `false` | Fail the step where the seen check leaves something for a review or cannot run (`true`), or only where that code is in a component whose objectives reach a tier (`low`, `medium`, `high`, `critical`); otherwise a warning |
 | `dependence-pairs`, `reach-pairs` | No | `""` | Not run by the action: setting either fails the step. The commands run tests, and this step holds the Mipiti and provider keys; run them with the CLI where no key is (see [Dependence and reach in a job of their own](#dependence-and-reach-in-a-job-of-their-own)) |
