@@ -34,11 +34,11 @@ ATTRIBUTES_FILE = ".gitattributes"
 def is_exclusion_source(rel: str) -> bool:
     """A file that excludes others: the exclusion file and every git
     attributes file. Each is in every model's scope and excludes nothing
-    until its own change is seen (spec E1, E2)."""
+    until its own change is seen."""
     return (rel == EXCLUDE_FILE or rel == ATTRIBUTES_FILE
             or rel.endswith("/" + ATTRIBUTES_FILE))
 
-#: The report's caps (docs/code-seen-spec.md §12): units and files beyond
+#: The report's caps, as the platform takes them: units and files beyond
 #: them are counted, not listed.
 MAX_UNITS = 5000
 MAX_FILES = 1000
@@ -107,7 +107,7 @@ class Component:
 
 def components_of(seen_state: dict[str, Any], repo: str) -> tuple[list[Component], bool]:
     """The model's components naming ``repo``, and whether the model's scope
-    is the whole repository because none names it (spec SC1)."""
+    is the whole repository because none names it."""
     comps = [Component(str(c.get("id")), str(c.get("repo_url") or ""), str(c.get("path") or ""))
              for c in seen_state.get("components") or []]
     named = [c for c in comps if c.repo and normalise_repo(c.repo) == repo]
@@ -173,7 +173,9 @@ def is_ancestor(root: Path, older: str, newer: str) -> bool:
 
 def maximal_ancestors(root: Path, baselines: Iterable[str], head: str) -> list[str]:
     """The baselines that are ancestors of ``head``, keeping only those no
-    other such baseline descends from (spec B2)."""
+    other such baseline descends from: every branch merged in keeps the
+    baseline it advanced, which a newest-by-date pick (dates can be forged)
+    would drop."""
     usable = [b for b in dict.fromkeys(baselines) if has_commit(root, b)
               and is_ancestor(root, b, head)]
     return [b for b in usable
@@ -276,7 +278,7 @@ class AttributesUnreadable(SeenError):
 
 def attribute_excluded(root: Path, rev: str | None, paths: list[str]) -> set[str]:
     """Paths git attributes at ``rev`` (the working tree where ``None``) mark
-    ``linguist-generated`` or ``linguist-vendored`` (spec E1)."""
+    ``linguist-generated`` or ``linguist-vendored``."""
     if not paths:
         return set()
     args = ["check-attr", "-z", "--stdin"]
@@ -314,7 +316,7 @@ def pattern_matches(patterns: bytes, paths: list[str]) -> set[str]:
 
 def declared_excluded(root: Path, rev: str | None, paths: list[str]) -> set[str]:
     """Paths the repository's exclusion file at ``rev`` (the working tree
-    where ``None``) matches, in gitignore syntax (spec E2)."""
+    where ``None``) matches, in gitignore syntax."""
     data = blob_at(root, rev, EXCLUDE_FILE) if rev else (
         (root / EXCLUDE_FILE).read_bytes() if (root / EXCLUDE_FILE).is_file() else None)
     return pattern_matches(data or b"", [p for p in paths if p != EXCLUDE_FILE])
@@ -365,7 +367,7 @@ class Result:
     changed_files: dict[str, int] = field(default_factory=dict)
     outside: int = 0
     # Of the files outside the model, those no other model of the workspace
-    # holds either (spec SC2).
+    # holds either.
     in_no_model: int = 0
     refused: list[tuple[str, str]] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)
@@ -445,7 +447,7 @@ def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
         open_here = changed | uncovered | {p for p in b.excluded if comp_of(p) is not None}
         candidates = open_here if candidates is None else candidates & open_here
     paths = sorted(candidates or ())
-    # What an exclusion may not hide (spec E3): a path the model's answers
+    # What an exclusion may not hide: a path the model's answers
     # cite or its assertions name, and everything under a directory one
     # names; and a component's own path where it names one file.
     named = {str(p).strip("/") for p in seen_state.get("protected_paths") or []} - {""}
@@ -471,9 +473,9 @@ def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
     if key is None:
         return result
     marks = _read_marks(key, [rel for _, rel in scoped] + [EXCLUDE_FILE], marks_for)
-    # The exclusion file counts only once its own change is seen (spec E2),
-    # and git's attributes only once every attributes file changed since the
-    # baselines is (E1): otherwise a change could mark its own code generated.
+    # The exclusion file counts only once its own change is seen, and git's
+    # attributes only once every attributes file changed since the baselines
+    # is: otherwise a change could exclude its own code.
     exclusion_seen = _path_seen(root, key, bases, EXCLUDE_FILE, working_tree, marks)
     attributes_seen = all(_path_seen(root, key, bases, rel, working_tree, marks)
                           for rel in paths
@@ -570,7 +572,7 @@ def _compare(root: Path, key: SeenKey, bases: list[Base], rel: str, comp: str,
 
 def report_body(result: Result, key: SeenKey | None, *, ref: str,
                 model_id: str = "") -> dict[str, Any]:
-    """The report sent to the platform (spec §12). Without a key it carries
+    """The report sent to the platform. Without a key it carries
     no path and no token. The model id is part of what a run signs, so a
     report signed for one model is not taken for another."""
     body: dict[str, Any] = {
