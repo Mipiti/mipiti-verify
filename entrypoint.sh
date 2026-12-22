@@ -199,9 +199,12 @@ if [ "${INPUT_SEEN:-true}" != "false" ]; then
   if [ "$INPUT_DRY_RUN" != "true" ]; then
     SEEN_ARGS+=("--report")
   fi
-  if [ "${INPUT_SEEN_FAIL:-false}" = "true" ]; then
-    SEEN_ARGS+=("--fail")
-  fi
+  SEEN_FAILS=true
+  case "${INPUT_SEEN_FAIL:-false}" in
+    true) SEEN_ARGS+=("--fail") ;;
+    low|medium|high|critical) SEEN_ARGS+=("--fail-tier" "$INPUT_SEEN_FAIL") ;;
+    *) SEEN_FAILS=false ;;
+  esac
   if [ -n "${MODEL_ID:-}" ]; then
     SEEN_ARGS+=("--" "$MODEL_ID")
   else
@@ -212,7 +215,7 @@ if [ "${INPUT_SEEN:-true}" != "false" ]; then
   seen_status=$?
   set -e
   if [ "$seen_status" -ne 0 ]; then
-    if [ "${INPUT_SEEN_FAIL:-false}" = "true" ]; then
+    if [ "$SEEN_FAILS" = "true" ]; then
       echo "::error title=Code the model has not seen::The seen check found code no review covers, or could not run. Review it against the model and report it seen, or see the log."
       [ "$run_status" -ne 0 ] || run_status=$seen_status
     else

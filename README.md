@@ -178,7 +178,7 @@ Files are cut into line chunks by their content (any language, any text), and ea
 
 The check needs the commit history: a shallow checkout is deepened (commits and trees only), and one that cannot be is refused. In GitHub Actions, check out with `fetch-depth: 0`. A file listed in `.mipiti/seen-exclude` is left out once that change is itself seen; an excluded file the model's answers cite is reported. With `--report` a run in CI with an identity signs its report with Sigstore; a signed run whose scope and baselines match and that finds nothing unseen advances the model's baseline to its commit.
 
-Exits 0, or with `--fail` 1 where anything is left for a review: unseen code, no baseline, an excluded file the answers cite, or (without a key) any change.
+Exits 0, or with `--fail` 1 where anything is left for a review: unseen code, no baseline, an excluded file the answers cite, or (without a key) any change. `--fail-tier high` fails only where unseen code is in a component whose objectives reach that tier; what no component holds (no baseline, a conflict, changes a run without a key cannot place) is at the model's highest tier.
 
 ## Audit Envelope Contract
 
@@ -935,7 +935,7 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 | `coverage-report` | No | `""` | coverage.py JSON export with contexts, relative to `project-root`; passed to `attest-tests --coverage` so each test records what it reached |
 | `seen` | No | `true` | Report the code each model has not seen (see [`seen`](#seen--the-code-a-model-has-not-seen)): keyed tokens and counts only. Needs `fetch-depth: 0` on the checkout. `false` turns it off |
 | `seen-key` | No | `""` | The seen key: a secret from your CI's secret store, or `awskms:` / `gcpkms:` / `vault-transit:` naming a MAC key. Without it a run reports counts only |
-| `seen-fail` | No | `false` | Fail the step where the seen check leaves something for a review or cannot run; otherwise a warning |
+| `seen-fail` | No | `false` | Fail the step where the seen check leaves something for a review or cannot run (`true`), or only where that code is in a component whose objectives reach a tier (`low`, `medium`, `high`, `critical`); otherwise a warning |
 | `dependence-pairs`, `reach-pairs` | No | `""` | Not run by the action: setting either fails the step. The commands run tests, and this step holds the Mipiti and provider keys; run them with the CLI where no key is (see [Dependence and reach in a job of their own](#dependence-and-reach-in-a-job-of-their-own)) |
 
 ### Action Output

@@ -101,6 +101,9 @@ def test_what_the_seen_check_finds_warns_unless_asked_to_fail(tmp_path):
     failed, calls = _run(tmp_path / "b", seen_status=1, INPUT_SEEN_FAIL="true")
     assert failed.returncode == 1
     assert "--fail" in calls.read_text().splitlines()[1]
+    tiered, calls = _run(tmp_path / "c", seen_status=1, INPUT_SEEN_FAIL="high")
+    assert tiered.returncode == 1
+    assert "--fail-tier high" in calls.read_text().splitlines()[1]
 
 
 def test_the_runs_own_failure_is_kept(tmp_path):

@@ -437,6 +437,23 @@ def test_fail_is_opt_in_and_clean_passes(repo, monkeypatch):
     assert _cli(monkeypatch, repo, clean, "m", "--fail").exit_code == 0
 
 
+def test_fail_tier_fails_only_on_code_in_components_at_that_tier_or_above(repo, monkeypatch):
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, "src/n.py", body_lines("n", 5))
+    commit(repo)
+
+    def at(tiers):
+        return _Client({"m": {**state(base), "tiers": tiers}})
+    medium = at({"C1": "medium", "": "critical"})
+    assert _cli(monkeypatch, repo, medium, "m", "--fail-tier", "high").exit_code == 0
+    assert _cli(monkeypatch, repo, medium, "m", "--fail-tier", "medium").exit_code == 1
+    # A tier the platform does not serve is the highest.
+    assert _cli(monkeypatch, repo, at({}), "m", "--fail-tier", "critical").exit_code == 1
+    # What is not placed in a component (here, no key) is at the model's tier.
+    out = _cli(monkeypatch, repo, medium, "m", "--fail-tier", "high", key=None)
+    assert out.exit_code == 1, out.output
+
+
 def test_a_run_without_a_key_fails_on_changes_it_cannot_place(repo, monkeypatch):
     base = git(repo, "rev-parse", "HEAD")
     write(repo, "src/n.py", body_lines("n", 5))

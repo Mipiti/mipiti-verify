@@ -1868,14 +1868,18 @@ def _seen_label(component: str) -> str:
 @click.option("--report", "send", is_flag=True, help="Submit the report to the platform")
 @click.option("--all", "every_model", is_flag=True,
               help="Every model of the workspace with a component in this repository")
-@click.option("--fail", is_flag=True, help="Exit 1 where anything is unseen")
+@click.option("--fail", is_flag=True, help="Exit 1 where anything is left for a review")
+@click.option("--fail-tier", type=click.Choice(["low", "medium", "high", "critical"]),
+              default=None,
+              help="Exit 1 only where what is left is in a component whose objectives reach "
+                   "this tier (implies --fail)")
 @click.option("--new-key", is_flag=True, help="Print a fresh secret for MIPITI_SEEN_KEY and exit")
 @click.option("--output", "output_format", type=click.Choice(["text", "json"]), default="text")
 @click.option("--api-key", envvar="MIPITI_API_KEY", help="Mipiti API key")
 @click.option("--base-url", envvar="MIPITI_BASE_URL", default=None, help="API base URL")
 def seen(model_id: str | None, project_root: str, key_spec: str | None, working_tree: bool,
-         send: bool, every_model: bool, fail: bool, new_key: bool, output_format: str,
-         api_key: str | None, base_url: str | None) -> None:
+         send: bool, every_model: bool, fail: bool, fail_tier: str | None, new_key: bool,
+         output_format: str, api_key: str | None, base_url: str | None) -> None:
     """List the code MODEL_ID's model has not seen.
 
     Compares this checkout with every baseline of the model that is an
@@ -1936,22 +1940,25 @@ def seen(model_id: str | None, project_root: str, key_spec: str | None, working_
         for mid, state in targets:
             if every_model and output_format != "json":
                 console.print(f"[bold]{mid}[/bold]")
-            failed |= _seen_one(client, root, mid, repo, state, key, working_tree=working_tree,
-                                send=send, output_format=output_format)
+            left = _seen_one(client, root, mid, repo, state, key, working_tree=working_tree,
+                             send=send, output_format=output_format)
+            failed |= _seen_fails(left, state.get("tiers") or {}, fail_tier)
     except SeenError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
     finally:
         client.close()
-    if fail and failed:
+    if (fail or fail_tier) and failed:
         sys.exit(1)
 
 
 def _seen_one(client: MipitiClient, root, model_id: str, repo: str, state: dict, key, *,
-              working_tree: bool, send: bool, output_format: str) -> bool:
+              working_tree: bool, send: bool, output_format: str) -> set[str]:
     """One model's seen check: computed, reported where ``send``, and shown.
-    True where something is left for a review (unseen code, no baseline, an
-    excluded file the model's answers cite)."""
+    The components holding something left for a review: unseen code by its
+    component, and ``""`` (the model as a whole) for no baseline, an excluded
+    file the model points at, units past the caps, or changes a run without
+    a key cannot place."""
     from .provenance import resolve_provenance
     from .runner import _auto_detect_oidc
     from .seen import CHUNKER_VERSION
@@ -2013,8 +2020,29 @@ def _seen_one(client: MipitiClient, root, model_id: str, repo: str, state: dict,
     # Without a key the run cannot tell which changed code is unseen: a
     # change is left for a review until a keyed run or a reconcile says not.
     unkeyed_changes = key is None and any(result.changed_files.values())
-    return bool(unseen or body.get("unseen_over_caps") or result.no_baseline
-                or result.conflicts or unkeyed_changes)
+    open_components = {i.component for i in result.items}
+    if (body.get("unseen_over_caps") or result.no_baseline or result.conflicts
+            or unkeyed_changes):
+        # Not placed in one component: at the model's highest tier.
+        open_components.add("")
+    return open_components
+
+
+#: The tiers a model's objectives are rated at, lowest first.
+SEEN_TIERS = ("low", "medium", "high", "critical")
+
+
+def _seen_fails(open_components: set[str], tiers: dict, fail_tier: str | None) -> bool:
+    """Whether what a model's check left open fails the run: anything, or
+    with ``fail_tier`` code in a component at that tier or above. A tier the
+    platform did not serve is taken as the highest."""
+    if not open_components:
+        return False
+    if fail_tier is None:
+        return True
+    floor = SEEN_TIERS.index(fail_tier)
+    return any(SEEN_TIERS.index(t) >= floor if (t := str(tiers.get(c) or "")) in SEEN_TIERS
+               else True for c in open_components)
 
 
 @main.command(name="list")
