@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import stat
+import struct
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -45,12 +46,18 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 AGENTS_FILE = ".mipiti/seen-agents"
 ALGORITHM = "mlkem1024"
 SCHEME = "mlkem1024-hkdf-sha256-aes256gcm-v1"
-#: The padding: a slot per file's path, and per unit for its token and lines.
+#: The padding: a slot per file's path, and per unit for its file and lines.
 FILE_SLOT = 256
-UNIT_SLOT = 96
-#: The bounds the platform takes.
+UNIT_SLOT = 16
+#: The bounds the platform takes: the plaintext's size (the ciphertext adds
+#: GCM's 16-byte tag) and the recipients.
+MAX_PLAINTEXT = 512 * 1024
 MAX_RECIPIENTS = 50
-MAX_CIPHERTEXT = 1 << 20
+
+
+def path_slots(path: str) -> int:
+    """How many 256-byte slots ``path`` takes in the files' table."""
+    return -(-(2 + len(path.encode("utf-8", "surrogateescape"))) // FILE_SLOT)
 
 ENV_KEY = "MIPITI_SEEN_AGENT_KEY"
 KEYCHAIN_SERVICE = "mipiti-verify-seen"
@@ -127,18 +134,29 @@ def roster_line(name: str, public: bytes) -> str:
 # --- sealing and opening ---------------------------------------------------------
 
 
+def unit_order(unseen: dict[str, list[dict[str, Any]]]) -> list[str]:
+    """The report's unit tokens in the order its locations are sealed: its
+    components by id, each one's units as listed."""
+    return [str(u.get("unit_token", "")) for comp in sorted(unseen) for u in unseen[comp]]
+
+
 def associated_data(*, model_id: str, repo: str, ref: str, commit: str,
-                    chunker_version: int, key_fingerprint: str) -> bytes:
-    """What binds a report's locations to that report."""
+                    chunker_version: int, key_fingerprint: str,
+                    unit_tokens: list[str]) -> bytes:
+    """What binds a report's locations to that report, and each location to
+    its unit: the report's identity and the digest of its unit tokens in
+    order."""
+    order = hashlib.sha256("\n".join(unit_tokens).encode("ascii")).hexdigest()
     return json.dumps({"model_id": model_id, "repo": repo, "ref": ref, "commit": commit,
-                       "chunker_version": chunker_version, "key_fingerprint": key_fingerprint},
+                       "chunker_version": chunker_version, "key_fingerprint": key_fingerprint,
+                       "units": order},
                       separators=(",", ":"), sort_keys=True).encode("utf-8")
 
 
 def padded_size(files: int, units: int, needed: int) -> int:
-    """The plaintext's size: a slot per file and per unit, or, where long
+    """The plaintext's size: ``256 × files + 16 × units``, or, where long
     paths pass that, the next power of two above what is needed."""
-    base = FILE_SLOT * files + UNIT_SLOT * units + 4
+    base = FILE_SLOT * files + UNIT_SLOT * units
     if needed <= base:
         return base
     size = 1
@@ -147,19 +165,45 @@ def padded_size(files: int, units: int, needed: int) -> int:
     return size
 
 
-def _plaintext(entries: list[tuple[str, str, str]]) -> bytes:
-    files: list[str] = []
+def _range(lines: str) -> tuple[int, int]:
+    first, _, last = str(lines).partition("-")
+    return int(first), int(last or first)
+
+
+def _plaintext(entries: list[tuple[str, str]]) -> bytes:
+    """The units' table (a file index, the first and last line, and four
+    bytes kept zero: 16 bytes a unit) in the report's order, then the files'
+    table (each path's length in two bytes and its bytes, in 256-byte
+    slots), then zeros to :func:`padded_size`."""
+    files: list[bytes] = []
     index: dict[str, int] = {}
-    units: list[list[Any]] = []
-    for unit_token, path, lines in entries:
+    units = bytearray()
+    for path, lines in entries:
         if path not in index:
             index[path] = len(files)
-            files.append(path)
-        units.append([unit_token, index[path], lines])
-    raw = json.dumps({"files": files, "units": units}, separators=(",", ":"),
-                     ensure_ascii=False).encode("utf-8")
-    framed = len(raw).to_bytes(4, "big") + raw
-    return framed + b"\0" * (padded_size(len(files), len(units), len(framed)) - len(framed))
+            files.append(path.encode("utf-8", "surrogateescape"))
+        first, last = _range(lines)
+        units += struct.pack(">IIII", index[path], first, last, 0)
+    table = bytearray()
+    for raw in files:
+        if len(raw) > 0xFFFF:
+            raise LocationsError("a path longer than 65535 bytes")
+        slot = len(raw).to_bytes(2, "big") + raw
+        table += slot + b"\0" * (-len(slot) % FILE_SLOT)
+    data = bytes(units + table)
+    return data + b"\0" * (padded_size(len(files), len(entries), len(data)) - len(data))
+
+
+def _parse_plaintext(data: bytes, units: int) -> list[tuple[str, str]]:
+    rows = [struct.unpack_from(">IIII", data, UNIT_SLOT * i) for i in range(units)]
+    count = max((r[0] for r in rows), default=-1) + 1
+    paths: list[str] = []
+    at = UNIT_SLOT * units
+    for _ in range(count):
+        size = int.from_bytes(data[at:at + 2], "big")
+        paths.append(data[at + 2:at + 2 + size].decode("utf-8", "surrogateescape"))
+        at += 2 + size + (-(2 + size) % FILE_SLOT)
+    return [(paths[f], str(a) if a == b else f"{a}-{b}") for f, a, b, _ in rows]
 
 
 def _kek(shared: bytes, aad: bytes) -> bytes:
@@ -167,9 +211,9 @@ def _kek(shared: bytes, aad: bytes) -> bytes:
                 info=_INFO + aad).derive(shared)
 
 
-def seal(entries: list[tuple[str, str, str]], agents: list[Agent], aad: bytes) -> dict[str, Any]:
-    """The locations of ``entries`` (``(unit_token, path, lines)``), sealed
-    to ``agents``."""
+def seal(entries: list[tuple[str, str]], agents: list[Agent], aad: bytes) -> dict[str, Any]:
+    """The locations of the report's units (``(path, lines)`` in
+    :func:`unit_order`), sealed to ``agents``."""
     content_key = AESGCM.generate_key(bit_length=256)
     nonce = os.urandom(12)
     ciphertext = AESGCM(content_key).encrypt(nonce, _plaintext(entries), aad)
@@ -186,9 +230,10 @@ def seal(entries: list[tuple[str, str, str]], agents: list[Agent], aad: bytes) -
 
 
 def open_sealed(locations: dict[str, Any], private: mlkem.MLKEM1024PrivateKey,
-                aad: bytes) -> dict[str, tuple[str, str]]:
-    """``{unit_token: (path, lines)}`` from a report's locations, with this
-    agent's private key."""
+                aad: bytes, units: int) -> list[tuple[str, str]]:
+    """Each of the report's ``units`` units' ``(path, lines)``, in
+    :func:`unit_order`, from its locations, with this agent's private
+    key."""
     if not isinstance(locations, dict) or locations.get("scheme") != SCHEME:
         raise LocationsError("the report's locations are not in a scheme this version reads")
     mine = hashlib.sha256(private.public_key().public_bytes_raw()).hexdigest()[:32]
@@ -202,18 +247,18 @@ def open_sealed(locations: dict[str, Any], private: mlkem.MLKEM1024PrivateKey,
         content_key = AESGCM(_kek(shared, aad)).decrypt(
             _unb64(entry.get("nonce"), "a nonce"), _unb64(entry.get("wrapped_key"), "a key"),
             aad)
-        framed = AESGCM(content_key).decrypt(_unb64(locations.get("nonce"), "a nonce"),
-                                             _unb64(locations.get("ciphertext"), "the locations"),
-                                             aad)
+        data = AESGCM(content_key).decrypt(_unb64(locations.get("nonce"), "a nonce"),
+                                           _unb64(locations.get("ciphertext"), "the locations"),
+                                           aad)
     except LocationsError:
         raise
     except Exception as e:
         raise LocationsError("the locations do not open for this report: they were sealed "
                              "for another report, or altered") from e
-    size = int.from_bytes(framed[:4], "big")
-    body = json.loads(framed[4:4 + size].decode("utf-8"))
-    files = body["files"]
-    return {str(token): (files[i], str(lines)) for token, i, lines in body["units"]}
+    try:
+        return _parse_plaintext(data, units)
+    except (struct.error, IndexError, ValueError) as e:
+        raise LocationsError("the locations do not hold the report's units") from e
 
 
 # --- the agent's private key ------------------------------------------------------
@@ -386,4 +431,4 @@ def signature_problem(bundle_json: str, body: dict[str, Any], verifier: Any = No
 
 __all__ = ["AGENTS_FILE", "Agent", "LocationsError", "associated_data", "key_file_path",
            "load_agent_key", "new_agent_key", "open_sealed", "padded_size", "parse_roster",
-           "roster_line", "seal", "signature_problem"]
+           "roster_line", "seal", "signature_problem", "unit_order"]

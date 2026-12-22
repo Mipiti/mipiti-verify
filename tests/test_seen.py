@@ -409,10 +409,17 @@ def _agent(name: str = "alice-laptop"):
     return private, L.roster_line(name, private.public_key().public_bytes_raw())
 
 
-def _aad(body: dict, model_id: str = "") -> bytes:
+def _aad(body: dict, model_id: str = "", order=None) -> bytes:
     return L.associated_data(model_id=model_id, repo=body["repo"], ref=body["ref"],
                              commit=body["commit"], chunker_version=body["chunker_version"],
-                             key_fingerprint=body["key_fingerprint"])
+                             key_fingerprint=body["key_fingerprint"],
+                             unit_tokens=L.unit_order(body["unseen"]) if order is None else order)
+
+
+def _opened(body: dict, private, model_id: str = "m") -> dict:
+    order = L.unit_order(body["unseen"])
+    return dict(zip(order, L.open_sealed(body["locations"], private, _aad(body, model_id),
+                                         len(order))))
 
 
 def _listed_change(repo: Path, roster: list[str]) -> tuple[str, dict]:
@@ -426,12 +433,12 @@ def _listed_change(repo: Path, roster: list[str]) -> tuple[str, dict]:
 
 def test_a_listed_agent_opens_each_units_file_and_lines(repo):
     alice, line = _agent()
-    _, body = _listed_change(repo, [line])
-    where = L.open_sealed(body["locations"], alice, _aad(body, "m"))
-    tokens = [u["unit_token"] for units in body["unseen"].values() for u in units]
-    assert set(where) == set(tokens) and tokens
-    assert {p for p, _ in where.values()} == {"src/secret_name_here.py"}
-    assert all(lines for _, lines in where.values())
+    base, body = _listed_change(repo, [line])
+    where = _opened(body, alice)
+    key = S.load_key(SECRET)
+    expected = {key.unit_token(i.path, i.unit): (i.path, i.unit.lines)
+                for i in run(repo, base).items}
+    assert where == expected and where
 
 
 def test_the_report_carries_no_path_and_no_line_range_in_the_clear(repo):
@@ -447,7 +454,7 @@ def test_an_agent_not_listed_cannot_open_the_locations(repo):
     mallory, _ = _agent("mallory")
     _, body = _listed_change(repo, [line])
     with pytest.raises(L.LocationsError, match="not among the report's recipients"):
-        L.open_sealed(body["locations"], mallory, _aad(body, "m"))
+        _opened(body, mallory)
 
 
 def test_the_agents_are_read_from_the_commit_never_from_the_platform(repo):
@@ -476,20 +483,48 @@ def test_an_agent_removed_from_the_roster_cannot_open_the_next_report(repo):
     write(repo, "src/later.py", ["later"])
     commit(repo)
     body = C.report_body(run(repo, base), S.load_key(SECRET), ref="main", model_id="m")
-    assert L.open_sealed(body["locations"], alice, _aad(body, "m"))
+    assert _opened(body, alice)
     with pytest.raises(L.LocationsError):
-        L.open_sealed(body["locations"], bob, _aad(body, "m"))
+        _opened(body, bob)
 
 
-def test_locations_moved_to_another_report_do_not_open(repo):
+def test_locations_moved_to_another_report_or_reordered_do_not_open(repo):
     alice, line = _agent()
     _, body = _listed_change(repo, [line])
+    order = L.unit_order(body["unseen"])
+    assert len(order) > 1
+
+    def opens(aad):
+        return L.open_sealed(body["locations"], alice, aad, len(order))
     for field, value in (("commit", "0" * 40), ("repo", "github.com/acme/other"),
-                         ("ref", "refs/heads/x"), ("key_fingerprint", "f" * 32)):
+                         ("ref", "refs/heads/x"), ("key_fingerprint", "f" * 32),
+                         ("chunker_version", 99)):
         with pytest.raises(L.LocationsError, match="do not open"):
-            L.open_sealed(body["locations"], alice, _aad({**body, field: value}, "m"))
+            opens(_aad({**body, field: value}, "m"))
     with pytest.raises(L.LocationsError, match="do not open"):
-        L.open_sealed(body["locations"], alice, _aad(body, "another-model"))
+        opens(_aad(body, "another-model"))
+    # Units listed in another order would take each other's locations.
+    with pytest.raises(L.LocationsError, match="do not open"):
+        opens(_aad(body, "m", order=order[::-1]))
+
+
+def test_the_locations_open_whatever_order_a_store_returns_the_components_in(repo):
+    alice, line = _agent()
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, L.AGENTS_FILE, [line])
+    write(repo, "src/n.py", ["n"])
+    write(repo, "docs/new.md", ["d"])
+    commit(repo)
+    comps = [{"id": "Z", "repo_url": "github.com/acme/shop", "path": "docs"},
+             {"id": "A", "repo_url": "github.com/acme/shop", "path": "src"}]
+    result = C.check(repo, state(base, comps=comps), S.load_key(SECRET), env={},
+                     marks_for=lambda t: {})
+    body = C.report_body(result, S.load_key(SECRET), ref="main", model_id="m")
+    assert list(body["unseen"]) == ["Z", "A"]
+    for unseen in (dict(reversed(list(body["unseen"].items()))),
+                   json.loads(json.dumps(body["unseen"], sort_keys=True))):
+        where = _opened({**body, "unseen": unseen}, alice)
+        assert {p for p, _ in where.values()} == {"docs/new.md", "src/n.py"}
 
 
 def test_no_agent_listed_sends_no_locations(repo):
@@ -503,12 +538,18 @@ def test_no_agent_listed_sends_no_locations(repo):
 def test_the_ciphertexts_size_depends_on_the_counts_not_the_names():
     from cryptography.hazmat.primitives.asymmetric import mlkem
 
+    import base64
+
     agent = L.Agent("a", mlkem.MLKEM1024PrivateKey.generate().public_key().public_bytes_raw())
-    short = L.seal([("t" * 64, "a.py", "1-9")], [agent], b"x")
-    longer = L.seal([("t" * 64, "src/" + "n" * 150 + ".py", "1000-1255")], [agent], b"x")
-    assert len(short["ciphertext"]) == len(longer["ciphertext"])
-    two = L.seal([("t" * 64, "a.py", "1"), ("u" * 64, "b.py", "2")], [agent], b"x")
-    assert len(two["ciphertext"]) > len(short["ciphertext"])
+
+    def size(entries):
+        return len(base64.b64decode(L.seal(entries, [agent], b"x")["ciphertext"])) - 16
+    assert size([("a.py", "1-9")]) == size([("src/" + "n" * 150 + ".py", "1000-1255")]) \
+        == 256 + 16
+    assert size([("a.py", "1"), ("a.py", "2")]) == 256 + 2 * 16
+    assert size([("a.py", "1"), ("b.py", "2")]) == 2 * 256 + 2 * 16
+    # A path past its slot: the next power of two above what is needed.
+    assert size([("d/" * 200 + "f.py", "1")]) == 1024
 
 
 def test_a_path_longer_than_its_slot_still_opens():
@@ -517,8 +558,21 @@ def test_a_path_longer_than_its_slot_still_opens():
     private = mlkem.MLKEM1024PrivateKey.generate()
     agent = L.Agent("a", private.public_key().public_bytes_raw())
     long_path = "d/" * 400 + "f.py"
-    sealed = L.seal([("t" * 64, long_path, "1-3")], [agent], b"x")
-    assert L.open_sealed(sealed, private, b"x") == {"t" * 64: (long_path, "1-3")}
+    entries = [(long_path, "1-3"), ("b.py", "0"), (long_path, "7")]
+    sealed = L.seal(entries, [agent], b"x")
+    assert L.open_sealed(sealed, private, b"x", 3) == entries
+
+
+def test_units_past_what_one_reports_locations_hold_are_counted_not_listed():
+    long_paths = [f"{i:04d}/" + "p" * 600 for i in range(900)]
+    result = C.Result(commit="c" * 40, repo="github.com/acme/shop", baselines=[],
+                      whole_repo=False, agents=[L.parse_roster(_agent()[1])[0]])
+    result.items = [C.Item("C1", p, S.file_units(b"x\n")[0], "added") for p in long_paths]
+    body = C.report_body(result, S.load_key(SECRET), ref="main", model_id="m")
+    listed = len(body["unseen"]["C1"])
+    import base64
+    assert 0 < listed < 900 and body["unseen_over_caps"] == 900 - listed
+    assert len(base64.b64decode(body["locations"]["ciphertext"])) - 16 <= L.MAX_PLAINTEXT
 
 
 def test_a_roster_line_that_is_not_one_is_refused():

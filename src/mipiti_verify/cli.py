@@ -1992,7 +1992,7 @@ def _seen_open(root, model_id: str, ref: str | None, allow_unsigned: bool, outpu
     since, opened with this machine's agent key: the exit status."""
     from .seen_check import SeenError, _git, repo_identity
     from .seen_locations import LocationsError, associated_data, load_agent_key, open_sealed
-    from .seen_locations import signature_problem
+    from .seen_locations import signature_problem, unit_order
 
     try:
         repo = repo_identity(root)
@@ -2026,26 +2026,28 @@ def _seen_open(root, model_id: str, ref: str | None, allow_unsigned: bool, outpu
         click.echo("Error: the report's locations were sealed to no agent: add this "
                    "machine's line to .mipiti/seen-agents and let CI report again.", err=True)
         return 1
+    unseen = body.get("unseen") or {}
+    order = unit_order(unseen)
     try:
         where = open_sealed(locations, private, associated_data(
             model_id=model_id, repo=str(body.get("repo", "")), ref=str(body.get("ref", "")),
             commit=str(body.get("commit", "")),
             chunker_version=int(body.get("chunker_version") or 0),
-            key_fingerprint=str(body.get("key_fingerprint", ""))))
+            key_fingerprint=str(body.get("key_fingerprint", "")), unit_tokens=order),
+            len(order))
     except LocationsError as e:
         click.echo(f"Error: {e}", err=True)
         return 1
     marked = set(got.get("marked") or [])
+    listed = [(comp, u) for comp in sorted(unseen) for u in unseen[comp]]
     units = []
-    for comp, listed in sorted((body.get("unseen") or {}).items()):
-        for u in listed:
-            token = str(u.get("unit_token", ""))
-            if token in marked or token not in where:
-                continue
-            path, lines = where[token]
-            units.append({"component_id": comp, "path": path, "lines": lines,
-                          "kind": u.get("kind", ""), "path_token": u.get("path_token", ""),
-                          "unit_token": token})
+    for (comp, u), (path, lines) in zip(listed, where):
+        token = str(u.get("unit_token", ""))
+        if token in marked:
+            continue
+        units.append({"component_id": comp, "path": path, "lines": lines,
+                      "kind": u.get("kind", ""), "path_token": u.get("path_token", ""),
+                      "unit_token": token})
     if output_format == "json":
         click.echo(json.dumps({"repo": body.get("repo"), "ref": ref,
                                "commit": body.get("commit"), "signed": not problem,

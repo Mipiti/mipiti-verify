@@ -26,7 +26,9 @@ from typing import Any, Iterable
 
 from . import file_access
 from .seen import CHUNKER_VERSION, END, START, SeenKey, Unit, file_units, marker_unit
-from .seen_locations import AGENTS_FILE, Agent, LocationsError, associated_data, parse_roster, seal
+from .seen_locations import (AGENTS_FILE, FILE_SLOT, MAX_PLAINTEXT, Agent, LocationsError,
+                             associated_data, padded_size, parse_roster, path_slots, seal,
+                             unit_order)
 
 #: Where a repository declares its exclusions (gitignore syntax).
 EXCLUDE_FILE = ".mipiti/seen-exclude"
@@ -572,26 +574,36 @@ def report_body(result: Result, key: SeenKey | None, *, ref: str,
     body["keyed"] = True
     body["key_fingerprint"] = key.fingerprint
     listed: dict[str, list[dict[str, str]]] = {}
-    entries: list[tuple[str, str, str]] = []
+    where: dict[str, tuple[str, str]] = {}
     files: set[str] = set()
+    slots = 0
     over = 0
-    for n, item in enumerate(result.items):
-        if n >= MAX_UNITS or (item.path not in files and len(files) >= MAX_FILES):
+    for item in result.items:
+        new_file = item.path not in files
+        grown = slots + (path_slots(item.path) if new_file else 0)
+        units = sum(map(len, listed.values())) + 1
+        # The units past the caps, or past what one report's locations hold
+        # (long paths take more than their slot), are counted, not listed.
+        if (units > MAX_UNITS or (new_file and len(files) >= MAX_FILES)
+                or padded_size(len(files) + new_file, units, FILE_SLOT * grown + 16 * units)
+                > MAX_PLAINTEXT):
             over += 1
             continue
         files.add(item.path)
+        slots = grown
         unit_token = key.unit_token(item.path, item.unit)
         listed.setdefault(item.component, []).append({
             "path_token": key.path_token(item.path), "unit_token": unit_token,
             "kind": item.kind})
-        entries.append((unit_token, item.path, item.unit.lines))
+        where[unit_token] = (item.path, item.unit.lines)
     body["unseen"] = listed
     body["unseen_over_caps"] = over
     body["conflicts"] = [key.path_token(p) for p in result.conflicts]
-    body["locations"] = (seal(entries, result.agents, associated_data(
+    order = unit_order(listed)
+    body["locations"] = (seal([where[t] for t in order], result.agents, associated_data(
         model_id=model_id, repo=result.repo, ref=ref, commit=result.commit,
-        chunker_version=CHUNKER_VERSION, key_fingerprint=key.fingerprint))
-        if result.agents and entries else None)
+        chunker_version=CHUNKER_VERSION, key_fingerprint=key.fingerprint, unit_tokens=order))
+        if result.agents and order else None)
     return body
 
 
