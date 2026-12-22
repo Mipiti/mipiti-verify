@@ -18,6 +18,7 @@ import pytest
 
 from mipiti_verify import seen as S
 from mipiti_verify import seen_check as C
+from mipiti_verify import seen_locations as L
 
 SECRET = "k" * 40
 
@@ -387,19 +388,281 @@ def test_the_report_is_the_same_whatever_the_ref(repo):
     assert a == b
 
 
-def test_the_working_tree_is_compared_when_asked(repo):
+def test_only_the_commit_is_compared_never_the_working_tree(repo):
+    """CI names units at a commit; what is not committed is not reported."""
     base = git(repo, "rev-parse", "HEAD")
     write(repo, "src/w.py", ["uncommitted"])
     git(repo, "add", "src/w.py")
-    k = S.load_key(SECRET)
-    result = C.check(repo, state(base), k, working_tree=True, env={}, marks_for=lambda t: {})
-    assert {i.path for i in result.items} == {"src/w.py"}
-    # A file never added is in the working tree too; an ignored one is not.
     write(repo, "src/untracked.py", ["not added"])
-    (repo / ".gitignore").write_text("src/ignored.py\n")
-    write(repo, "src/ignored.py", ["ignored"])
-    result = C.check(repo, state(base), k, working_tree=True, env={}, marks_for=lambda t: {})
-    assert {i.path for i in result.items} == {"src/w.py", "src/untracked.py"}
+    assert run(repo, base).items == []
+    commit(repo)
+    assert {i.path for i in run(repo, base).items} == {"src/w.py", "src/untracked.py"}
+
+
+# --- the locations, sealed to the agents the repository lists ---------------------
+
+
+def _agent(name: str = "alice-laptop"):
+    from cryptography.hazmat.primitives.asymmetric import mlkem
+
+    private = mlkem.MLKEM1024PrivateKey.generate()
+    return private, L.roster_line(name, private.public_key().public_bytes_raw())
+
+
+def _aad(body: dict, model_id: str = "", order=None) -> bytes:
+    return L.associated_data(model_id=model_id, repo=body["repo"], ref=body["ref"],
+                             commit=body["commit"], chunker_version=body["chunker_version"],
+                             key_fingerprint=body["key_fingerprint"],
+                             unit_tokens=L.unit_order(body["unseen"]) if order is None else order)
+
+
+def _opened(body: dict, private, model_id: str = "m") -> dict:
+    order = L.unit_order(body["unseen"])
+    return dict(zip(order, L.open_sealed(body["locations"], private, _aad(body, model_id),
+                                         len(order))))
+
+
+def _listed_change(repo: Path, roster: list[str]) -> tuple[str, dict]:
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, L.AGENTS_FILE, roster)
+    write(repo, "src/secret_name_here.py", body_lines("s", 30))
+    commit(repo)
+    key = S.load_key(SECRET)
+    return base, C.report_body(run(repo, base), key, ref="refs/heads/main", model_id="m")
+
+
+def test_a_listed_agent_opens_each_units_file_and_lines(repo):
+    alice, line = _agent()
+    base, body = _listed_change(repo, [line])
+    where = _opened(body, alice)
+    key = S.load_key(SECRET)
+    expected = {key.unit_token(i.path, i.unit): (i.path, i.unit.lines)
+                for i in run(repo, base).items}
+    assert where == expected and where
+
+
+def test_the_report_carries_no_path_and_no_line_range_in_the_clear(repo):
+    _, line = _agent()
+    _, body = _listed_change(repo, [line])
+    assert "secret_name_here" not in json.dumps(body)
+    assert all(set(u) == {"path_token", "unit_token", "kind"}
+               for units in body["unseen"].values() for u in units)
+
+
+def test_an_agent_not_listed_cannot_open_the_locations(repo):
+    _, line = _agent()
+    mallory, _ = _agent("mallory")
+    _, body = _listed_change(repo, [line])
+    with pytest.raises(L.LocationsError, match="not among the report's recipients"):
+        _opened(body, mallory)
+
+
+def test_the_agents_are_read_from_the_commit_never_from_the_platform(repo):
+    alice, line = _agent()
+    platform, platform_line = _agent("platform")
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, L.AGENTS_FILE, [line])
+    write(repo, "src/n.py", ["n"])
+    commit(repo)
+    served = {**state(base), "agents": [platform_line], "seen_agents": [platform_line]}
+    result = C.check(repo, served, S.load_key(SECRET), env={}, marks_for=lambda t: {})
+    body = C.report_body(result, S.load_key(SECRET), ref="main", model_id="m")
+    ids = {r["key_id"] for r in body["locations"]["recipients"]}
+    assert ids == {L.parse_roster(line)[0].key_id}
+    # An uncommitted roster line is not read either.
+    write(repo, L.AGENTS_FILE, [line, platform_line])
+    result = C.check(repo, served, S.load_key(SECRET), env={}, marks_for=lambda t: {})
+    assert [a.key_id for a in result.agents] == [L.parse_roster(line)[0].key_id]
+
+
+def test_an_agent_removed_from_the_roster_cannot_open_the_next_report(repo):
+    alice, a_line = _agent()
+    bob, b_line = _agent("bob")
+    base, _ = _listed_change(repo, [a_line, b_line])
+    write(repo, L.AGENTS_FILE, [a_line])
+    write(repo, "src/later.py", ["later"])
+    commit(repo)
+    body = C.report_body(run(repo, base), S.load_key(SECRET), ref="main", model_id="m")
+    assert _opened(body, alice)
+    with pytest.raises(L.LocationsError):
+        _opened(body, bob)
+
+
+def test_locations_moved_to_another_report_or_reordered_do_not_open(repo):
+    alice, line = _agent()
+    _, body = _listed_change(repo, [line])
+    order = L.unit_order(body["unseen"])
+    assert len(order) > 1
+
+    def opens(aad):
+        return L.open_sealed(body["locations"], alice, aad, len(order))
+    for field, value in (("commit", "0" * 40), ("repo", "github.com/acme/other"),
+                         ("ref", "refs/heads/x"), ("key_fingerprint", "f" * 32),
+                         ("chunker_version", 99)):
+        with pytest.raises(L.LocationsError, match="do not open"):
+            opens(_aad({**body, field: value}, "m"))
+    with pytest.raises(L.LocationsError, match="do not open"):
+        opens(_aad(body, "another-model"))
+    # Units listed in another order would take each other's locations.
+    with pytest.raises(L.LocationsError, match="do not open"):
+        opens(_aad(body, "m", order=order[::-1]))
+
+
+def test_the_locations_open_whatever_order_a_store_returns_the_components_in(repo):
+    alice, line = _agent()
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, L.AGENTS_FILE, [line])
+    write(repo, "src/n.py", ["n"])
+    write(repo, "docs/new.md", ["d"])
+    commit(repo)
+    comps = [{"id": "Z", "repo_url": "github.com/acme/shop", "path": "docs"},
+             {"id": "A", "repo_url": "github.com/acme/shop", "path": "src"}]
+    result = C.check(repo, state(base, comps=comps), S.load_key(SECRET), env={},
+                     marks_for=lambda t: {})
+    body = C.report_body(result, S.load_key(SECRET), ref="main", model_id="m")
+    assert list(body["unseen"]) == ["Z", "A"]
+    for unseen in (dict(reversed(list(body["unseen"].items()))),
+                   json.loads(json.dumps(body["unseen"], sort_keys=True))):
+        where = _opened({**body, "unseen": unseen}, alice)
+        assert {p for p, _ in where.values()} == {"docs/new.md", "src/n.py"}
+
+
+def test_no_agent_listed_sends_no_locations(repo):
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, "src/n.py", ["n"])
+    commit(repo)
+    body = C.report_body(run(repo, base), S.load_key(SECRET), ref="main")
+    assert body["locations"] is None and body["unseen"]["C1"]
+
+
+def test_the_ciphertexts_size_depends_on_the_counts_not_the_names():
+    from cryptography.hazmat.primitives.asymmetric import mlkem
+
+    import base64
+
+    agent = L.Agent("a", mlkem.MLKEM1024PrivateKey.generate().public_key().public_bytes_raw())
+
+    def size(entries):
+        return len(base64.b64decode(L.seal(entries, [agent], b"x")["ciphertext"])) - 16
+    assert size([("a.py", "1-9")]) == size([("src/" + "n" * 150 + ".py", "1000-1255")]) \
+        == 256 + 16
+    assert size([("a.py", "1"), ("a.py", "2")]) == 256 + 2 * 16
+    assert size([("a.py", "1"), ("b.py", "2")]) == 2 * 256 + 2 * 16
+    # A path past its slot: the next power of two above what is needed.
+    assert size([("d/" * 200 + "f.py", "1")]) == 1024
+
+
+def test_a_path_longer_than_its_slot_still_opens():
+    from cryptography.hazmat.primitives.asymmetric import mlkem
+
+    private = mlkem.MLKEM1024PrivateKey.generate()
+    agent = L.Agent("a", private.public_key().public_bytes_raw())
+    long_path = "d/" * 400 + "f.py"
+    entries = [(long_path, "1-3"), ("b.py", "0"), (long_path, "7")]
+    sealed = L.seal(entries, [agent], b"x")
+    assert L.open_sealed(sealed, private, b"x", 3) == entries
+
+
+def test_units_past_what_one_reports_locations_hold_are_counted_not_listed():
+    long_paths = [f"{i:04d}/" + "p" * 600 for i in range(900)]
+    result = C.Result(commit="c" * 40, repo="github.com/acme/shop", baselines=[],
+                      whole_repo=False, agents=[L.parse_roster(_agent()[1])[0]])
+    result.items = [C.Item("C1", p, S.file_units(b"x\n")[0], "added") for p in long_paths]
+    body = C.report_body(result, S.load_key(SECRET), ref="main", model_id="m")
+    listed = len(body["unseen"]["C1"])
+    import base64
+    assert 0 < listed < 900 and body["unseen_over_caps"] == 900 - listed
+    assert len(base64.b64decode(body["locations"]["ciphertext"])) - 16 <= L.MAX_PLAINTEXT
+
+
+def test_a_roster_line_that_is_not_one_is_refused():
+    _, line = _agent()
+    assert len(L.parse_roster(f"# agents\n{line}  # alice\n\n{line}\n")) == 1
+    for bad in ("alice", "alice rsa:AAAA", "alice mlkem1024:not-base64!",
+                "alice mlkem1024:QUFBQQ==", f"{line} extra"):
+        with pytest.raises(L.LocationsError):
+            L.parse_roster(bad)
+
+
+def test_more_agents_than_the_platform_takes_are_refused():
+    lines = [_agent(f"a{i}")[1] for i in range(L.MAX_RECIPIENTS + 1)]
+    with pytest.raises(L.LocationsError, match="at most"):
+        L.parse_roster("\n".join(lines))
+
+
+# --- an agent's own key -----------------------------------------------------------
+
+
+@pytest.fixture
+def no_keychain(monkeypatch):
+    monkeypatch.setattr(L, "_keyring", lambda: None)
+
+
+def test_a_new_agent_key_is_kept_owner_only_outside_the_repository(tmp_path, no_keychain):
+    env = {"XDG_CONFIG_HOME": str(tmp_path / "cfg")}
+    line, where = L.new_agent_key("alice-laptop", env)
+    assert where == str(tmp_path / "cfg" / "mipiti" / "seen-agent.key")
+    assert os.stat(where).st_mode & 0o777 == 0o600
+    private = L.load_agent_key(env)
+    assert L.parse_roster(line)[0].public == private.public_key().public_bytes_raw()
+    assert "alice-laptop mlkem1024:" in line and open(where).read().strip() not in line
+    with pytest.raises(L.LocationsError, match="already holds"):
+        L.new_agent_key("alice-laptop", env)
+
+
+def test_a_key_file_others_can_read_is_refused(tmp_path, no_keychain):
+    env = {"XDG_CONFIG_HOME": str(tmp_path / "cfg")}
+    _, where = L.new_agent_key("a", env)
+    os.chmod(where, 0o644)
+    with pytest.raises(L.LocationsError, match="other users"):
+        L.load_agent_key(env)
+
+
+def test_a_key_file_inside_a_working_tree_is_refused(repo, no_keychain):
+    env = {"XDG_CONFIG_HOME": str(repo / "cfg")}
+    with pytest.raises(L.LocationsError, match="working tree"):
+        L.new_agent_key("a", env)
+    path = repo / "cfg" / "mipiti" / "seen-agent.key"
+    path.parent.mkdir(parents=True)
+    path.write_text("x")
+    path.chmod(0o600)
+    with pytest.raises(L.LocationsError, match="working tree"):
+        L.load_agent_key(env)
+
+
+def test_the_keychain_is_used_where_there_is_one(tmp_path, monkeypatch):
+    held: dict = {}
+
+    class Keychain:
+        def get_password(self, service, account):
+            return held.get((service, account))
+
+        def set_password(self, service, account, value):
+            held[(service, account)] = value
+
+    monkeypatch.setattr(L, "_keyring", lambda: Keychain())
+    env = {"XDG_CONFIG_HOME": str(tmp_path / "cfg")}
+    line, where = L.new_agent_key("a", env)
+    assert where == "the keychain" and not (tmp_path / "cfg").exists()
+    assert L.parse_roster(line)[0].public == \
+        L.load_agent_key(env).public_key().public_bytes_raw()
+    with pytest.raises(L.LocationsError, match="already holds"):
+        L.new_agent_key("a", env)
+
+
+def test_the_environment_key_is_read_first(tmp_path, no_keychain):
+    import base64
+
+    private, line = _agent()
+    env = {L.ENV_KEY: base64.b64encode(private.private_bytes_raw()).decode(),
+           "XDG_CONFIG_HOME": str(tmp_path / "none")}
+    assert L.load_agent_key(env).public_key().public_bytes_raw() == \
+        L.parse_roster(line)[0].public
+
+
+def test_no_agent_key_says_how_to_make_one(tmp_path, no_keychain):
+    with pytest.raises(L.LocationsError, match="--new-agent-key"):
+        L.load_agent_key({"XDG_CONFIG_HOME": str(tmp_path / "none")})
 
 
 class _Client:
@@ -489,16 +752,107 @@ def test_a_run_without_a_key_fails_on_changes_it_cannot_place(repo, monkeypatch)
     assert "No seen key" in out.output
 
 
-def test_json_names_the_model_and_carries_the_tokens(repo, monkeypatch):
+def test_json_names_the_model_and_shows_the_paths_in_ci_alone(repo, monkeypatch):
     base = git(repo, "rev-parse", "HEAD")
     write(repo, "src/n.py", body_lines("n", 5))
     commit(repo)
-    out = _cli(monkeypatch, repo, _Client({"m": state(base)}), "m", "--output", "json")
+    client = _Client({"m": state(base)})
+    out = _cli(monkeypatch, repo, client, "m", "--output", "json", "--report")
     shown = json.loads(out.output)
     key = S.load_key(SECRET)
     assert shown["model_id"] == "m"
     assert shown["items"][0]["path"] == "src/n.py"
-    assert shown["items"][0]["path_token"] == key.path_token("src/n.py")
+    assert shown["unseen"]["C1"][0]["path_token"] == key.path_token("src/n.py")
+    assert "src/n.py" not in json.dumps(client.reports[0][1])
+
+
+# --- --open: an agent reads what CI reported --------------------------------------
+
+
+class _ReportClient:
+    def __init__(self, stored):
+        self.stored, self.asked = stored, []
+
+    def get_seen_report(self, model_id, repo, ref):
+        self.asked.append((model_id, repo, ref))
+        return self.stored
+
+    def close(self):
+        pass
+
+
+def _open(monkeypatch, repo: Path, stored, *args, signed: str = "", agent=None):
+    import base64
+
+    from click.testing import CliRunner
+
+    from mipiti_verify import cli
+
+    client = _ReportClient(stored)
+    monkeypatch.setattr(cli, "MipitiClient", lambda **kw: client)
+    monkeypatch.setattr(L, "signature_problem", lambda bundle, body, verifier=None: signed)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "Acme/Shop")
+    env = {L.ENV_KEY: base64.b64encode(agent.private_bytes_raw()).decode()} if agent else {}
+    out = CliRunner().invoke(cli.main, ["seen", "m", "--open", "--project-root", str(repo),
+                                        *args], env=env)
+    return out, client
+
+
+def test_open_lists_the_units_not_yet_marked_with_their_tokens(repo, monkeypatch):
+    alice, line = _agent()
+    _, body = _listed_change(repo, [line])
+    units = [u for us in body["unseen"].values() for u in us]
+    stored = {"report": body, "sigstore_bundle": "{}", "marked": [units[0]["unit_token"]]}
+    out, client = _open(monkeypatch, repo, stored, "--output", "json", agent=alice)
+    assert out.exit_code == 0, out.output
+    shown = json.loads(out.output)
+    assert client.asked == [("m", "github.com/acme/shop", "refs/heads/main")]
+    assert shown["signed"] is True and shown["commit"] == body["commit"]
+    got = {u["unit_token"] for u in shown["units"]}
+    assert got == {u["unit_token"] for u in units[1:]}
+    assert all(u["path"] and u["lines"] and u["path_token"] for u in shown["units"])
+
+
+def test_open_refuses_a_report_ci_did_not_sign_unless_asked(repo, monkeypatch):
+    alice, line = _agent()
+    _, body = _listed_change(repo, [line])
+    stored = {"report": body, "sigstore_bundle": "", "marked": []}
+    out, _ = _open(monkeypatch, repo, stored, signed="the report is unsigned", agent=alice)
+    assert out.exit_code == 1 and "--allow-unsigned" in out.output
+    out, _ = _open(monkeypatch, repo, stored, "--allow-unsigned", "--output", "json",
+                   signed="the report is unsigned", agent=alice)
+    assert out.exit_code == 0 and json.loads(out.output)["signed"] is False
+
+
+def test_open_without_this_machines_key_listed_says_to_list_it(repo, monkeypatch):
+    _, line = _agent()
+    bob, _ = _agent("bob")
+    _, body = _listed_change(repo, [line])
+    out, _ = _open(monkeypatch, repo, {"report": body, "sigstore_bundle": "{}", "marked": []},
+                   agent=bob)
+    assert out.exit_code == 1 and "seen-agents" in out.output
+
+
+def test_open_with_no_report_standing_says_so(repo, monkeypatch):
+    alice, _ = _agent()
+    out, _ = _open(monkeypatch, repo, None, agent=alice)
+    assert out.exit_code == 1 and "No report stands" in out.output
+
+
+def test_signature_problem_refuses_what_is_not_cis_report():
+    assert L.signature_problem("", {}) == "the report is unsigned"
+    assert L.signature_problem("not a bundle", {}).startswith("the signature does not verify")
+
+
+def test_new_agent_key_prints_the_roster_line_only(tmp_path, monkeypatch, no_keychain):
+    from click.testing import CliRunner
+
+    from mipiti_verify import cli
+
+    out = CliRunner().invoke(cli.main, ["seen", "--new-agent-key", "alice-laptop"],
+                             env={"XDG_CONFIG_HOME": str(tmp_path / "cfg")})
+    assert out.exit_code == 0, out.output
+    assert L.parse_roster(out.stdout)[0].name == "alice-laptop"
 
 
 def test_a_model_or_all_is_named_not_both(repo, monkeypatch):

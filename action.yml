@@ -102,11 +102,11 @@ inputs:
     default: ""
 
   seen:
-    description: "Report the code each model has not seen: the changes since a baseline the model describes that no review has covered, as keyed tokens and counts (no path or code leaves the job). On by default; 'false' turns it off. Needs the whole history (actions/checkout with fetch-depth: 0)."
+    description: "Report the code each model has not seen: the changes since a baseline the model describes that no review has covered, as keyed tokens and counts, with where that code stands encrypted to the developer machines .mipiti/seen-agents lists (no code leaves the job, and no path in the clear). On by default; 'false' turns it off. Needs the whole history (actions/checkout with fetch-depth: 0)."
     required: false
     default: "true"
   seen-key:
-    description: "The seen key: a secret held in the CI's secret store (never committed), or a MAC key in a key service (awskms:<key ARN>, gcpkms:<key version name>, vault-transit:<mount>/<key>). Without it a run reports only counts, and cannot tell which changed code is unseen. Generate a secret with 'mipiti-verify seen --new-key'."
+    description: "The seen token key, held by CI alone: a secret in the CI's secret store (never committed), or a MAC key in a key service (awskms:<key ARN>, gcpkms:<key version name>, vault-transit:<mount>/<key>). Without it a run reports only counts, and cannot tell which changed code is unseen. Generate a secret with 'mipiti-verify seen --new-key'."
     required: false
     default: ""
   seen-fail:

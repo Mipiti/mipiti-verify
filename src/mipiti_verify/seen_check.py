@@ -1,17 +1,18 @@
-"""The check of what the model has not seen, on a git checkout.
+"""The check of what the model has not seen, on a git checkout, run in CI.
 
-The same check runs in CI (``mipiti-verify seen --report``) and in a coding
-agent's checkout (``mipiti-verify seen``), so both cut and hash identically.
 It reads from the platform the model's components, its baselines, the marks
 for the files it examines and the paths the model points at; it reads only
 the files that changed since every baseline it uses, each through the
 verifier's file-access rule; and it computes, per component, the units at
-HEAD no baseline holds and no reconcile marked.
+HEAD no baseline holds and no reconcile marked. Only CI computes tokens: an
+agent reads what a report lists (``mipiti-verify seen --open``).
 
-What it sends, with the customer's key: the commit, the baselines it used,
-the key's fingerprint, and per component each unseen unit as
-``{path_token, unit_token, lines, kind}``. Without a key: the commit, the
-baselines and how many files changed per component, nothing else.
+What it sends, with CI's token key: the commit, the baselines it used, the
+key's fingerprint, per component each unseen unit as ``{path_token,
+unit_token, kind}``, and the units' locations sealed to the agents the
+repository lists at this commit (:mod:`mipiti_verify.seen_locations`).
+Without a key: the commit, the baselines and how many files changed per
+component, nothing else.
 """
 
 from __future__ import annotations
@@ -25,6 +26,9 @@ from typing import Any, Iterable
 
 from . import file_access
 from .seen import CHUNKER_VERSION, END, START, SeenKey, Unit, file_units, marker_unit
+from .seen_locations import (AGENTS_FILE, FILE_SLOT, MAX_PLAINTEXT, Agent, LocationsError,
+                             associated_data, padded_size, parse_roster, path_slots, seal,
+                             unit_order)
 
 #: Where a repository declares its exclusions (gitignore syntax).
 EXCLUDE_FILE = ".mipiti/seen-exclude"
@@ -193,20 +197,11 @@ class Change:
     new_blob: str
 
 
-def changes(root: Path, base: str, working_tree: bool) -> dict[str, Change]:
-    """Every path whose entry differs from ``base`` at HEAD (or, with
-    ``working_tree``, in the working tree, untracked files included: a diff
-    leaves them out), renames read as a removal and an addition."""
-    args = ["diff", "--raw", "-z", "--no-renames", "--abbrev=40", base]
-    if not working_tree:
-        args.append("HEAD")
-    out = _git(root, *args).split(b"\0")
+def changes(root: Path, base: str) -> dict[str, Change]:
+    """Every path whose entry differs from ``base`` at HEAD, renames read as
+    a removal and an addition."""
+    out = _git(root, "diff", "--raw", "-z", "--no-renames", "--abbrev=40", base, "HEAD").split(b"\0")
     found: dict[str, Change] = {}
-    if working_tree:
-        for raw in _git(root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0"):
-            if raw:
-                path = raw.decode("utf-8", "surrogateescape")
-                found[path] = Change(path, "000000", "100644", "0" * 40, "0" * 40)
     i = 0
     while i + 1 < len(out):
         meta = out[i].decode("utf-8", "replace")
@@ -238,21 +233,18 @@ def entry_at(root: Path, rev: str, path: str) -> tuple[str, str] | None:
 # --- units of a path at a revision ------------------------------------------------
 
 
-def units_at(root: Path, rev: str | None, path: str, mode: str, oid: str) -> list[Unit]:
-    """The units of ``path`` as ``rev`` holds it (``None``: the working
-    tree). A deleted path has its one ``deleted`` unit; a submodule its
-    commit; a symlink its target; any other file its content's units and,
-    where executable, a ``mode`` unit."""
+def units_at(root: Path, rev: str, path: str, mode: str, oid: str) -> list[Unit]:
+    """The units of ``path`` as ``rev`` holds it. A deleted path has its one
+    ``deleted`` unit; a submodule its commit; a symlink its target; any other
+    file its content's units and, where executable, a ``mode`` unit."""
     if not mode or mode == "000000":
         return [marker_unit("deleted")]
     if mode == "160000":
         return [marker_unit("submodule", oid)]
     if mode == "120000":
-        target = (blob_at(root, rev, path) if rev else
-                  os.readlink(root / path).encode()) or b""
+        target = blob_at(root, rev, path) or b""
         return [marker_unit("symlink", target.decode("utf-8", "replace"))]
-    data = blob_at(root, rev, path) if rev else (root / path).read_bytes()
-    units = file_units(data or b"")
+    units = file_units(blob_at(root, rev, path) or b"")
     if mode == "100755":
         units.append(marker_unit("mode", mode))
     return units
@@ -261,13 +253,9 @@ def units_at(root: Path, rev: str | None, path: str, mode: str, oid: str) -> lis
 # --- exclusions --------------------------------------------------------------------
 
 
-def names_at(root: Path, rev: str | None) -> list[str]:
-    """Every path ``rev`` holds (the working tree's tracked and untracked
-    files, ignored ones left out, where ``None``)."""
-    if rev is None:
-        out = _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-    else:
-        out = _git(root, "ls-tree", "-r", "-z", "--name-only", rev)
+def names_at(root: Path, rev: str) -> list[str]:
+    """Every path ``rev`` holds."""
+    out = _git(root, "ls-tree", "-r", "-z", "--name-only", rev)
     return sorted({p.decode("utf-8", "surrogateescape") for p in out.split(b"\0") if p})
 
 
@@ -276,14 +264,12 @@ class AttributesUnreadable(SeenError):
     (``check-attr --source`` needs git 2.40)."""
 
 
-def attribute_excluded(root: Path, rev: str | None, paths: list[str]) -> set[str]:
-    """Paths git attributes at ``rev`` (the working tree where ``None``) mark
-    ``linguist-generated`` or ``linguist-vendored``."""
+def attribute_excluded(root: Path, rev: str, paths: list[str]) -> set[str]:
+    """Paths git attributes at ``rev`` mark ``linguist-generated`` or
+    ``linguist-vendored``."""
     if not paths:
         return set()
-    args = ["check-attr", "-z", "--stdin"]
-    if rev is not None:
-        args.insert(1, f"--source={rev}")
+    args = ["check-attr", f"--source={rev}", "-z", "--stdin"]
     try:
         out = _git(root, *args, "linguist-generated", "linguist-vendored",
                    data="\0".join(paths).encode() + b"\0").split(b"\0")
@@ -314,11 +300,10 @@ def pattern_matches(patterns: bytes, paths: list[str]) -> set[str]:
         return {p.decode("utf-8", "surrogateescape") for p in out.stdout.split(b"\0") if p}
 
 
-def declared_excluded(root: Path, rev: str | None, paths: list[str]) -> set[str]:
-    """Paths the repository's exclusion file at ``rev`` (the working tree
-    where ``None``) matches, in gitignore syntax."""
-    data = blob_at(root, rev, EXCLUDE_FILE) if rev else (
-        (root / EXCLUDE_FILE).read_bytes() if (root / EXCLUDE_FILE).is_file() else None)
+def declared_excluded(root: Path, rev: str, paths: list[str]) -> set[str]:
+    """Paths the repository's exclusion file at ``rev`` matches, in gitignore
+    syntax."""
+    data = blob_at(root, rev, EXCLUDE_FILE)
     return pattern_matches(data or b"", [p for p in paths if p != EXCLUDE_FILE])
 
 
@@ -371,6 +356,9 @@ class Result:
     in_no_model: int = 0
     refused: list[tuple[str, str]] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)
+    # The agents the repository lists at this commit: the report's locations
+    # are sealed to them alone.
+    agents: list[Agent] = field(default_factory=list)
 
 
 def _kind(unit: Unit, seen_units: set[tuple[bytes, bytes, int]], seen_chunks: set[bytes],
@@ -392,16 +380,21 @@ def _kind(unit: Unit, seen_units: set[tuple[bytes, bytes, int]], seen_chunks: se
 
 
 def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
-          working_tree: bool = False, marks_for: Any = None,
-          env: dict[str, str] | None = None) -> Result:
-    """What the model has not seen at this checkout. ``seen_state`` is the
-    platform's read (components, baselines, protected paths); ``marks_for``
-    answers ``{path_token: [unit_token, ...]}`` for a list of path tokens."""
+          marks_for: Any = None, env: dict[str, str] | None = None) -> Result:
+    """What the model has not seen at this checkout's HEAD. ``seen_state`` is
+    the platform's read (components, baselines, protected paths);
+    ``marks_for`` answers ``{path_token: [unit_token, ...]}`` for a list of
+    path tokens. The agents are read from HEAD's own roster, whatever the
+    platform serves."""
     root = Path(root)
     repo = repo_identity(root, env)
     head = head_commit(root)
     comps, whole = components_of(seen_state, repo)
     ensure_history(root)
+    try:
+        agents = parse_roster(blob_at(root, head, AGENTS_FILE))
+    except LocationsError as e:
+        raise SeenError(str(e)) from e
     offered = {}
     for b in seen_state.get("baselines") or []:
         if normalise_repo(str(b.get("repo") or repo)) == repo and b.get("commit"):
@@ -409,11 +402,11 @@ def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
                 str(c) for c in b.get("components") or [])
     commits = maximal_ancestors(root, list(offered), head)
     result = Result(commit=head, repo=repo, baselines=commits, whole_repo=whole,
-                    scope=[WHOLE] if whole else sorted(c.id for c in comps))
+                    scope=[WHOLE] if whole else sorted(c.id for c in comps), agents=agents)
     if not commits:
         result.no_baseline = True
         return result
-    rev = None if working_tree else "HEAD"
+    rev = "HEAD"
     here = names_at(root, rev)
     # Attributes are read as each commit held them where this git can; where
     # it cannot, no attribute excludes anything, here or at a baseline, so
@@ -441,7 +434,7 @@ def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
     # as it is here; every other file is examined.
     candidates: set[str] | None = None
     for b in bases:
-        changed = set(changes(root, b.commit, working_tree))
+        changed = set(changes(root, b.commit))
         uncovered = {p for p in here
                      if (c := comp_of(p)) is not None and not b.covers(c, p)}
         open_here = changed | uncovered | {p for p in b.excluded if comp_of(p) is not None}
@@ -476,8 +469,8 @@ def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
     # The exclusion file counts only once its own change is seen, and git's
     # attributes only once every attributes file changed since the baselines
     # is: otherwise a change could exclude its own code.
-    exclusion_seen = _path_seen(root, key, bases, EXCLUDE_FILE, working_tree, marks)
-    attributes_seen = all(_path_seen(root, key, bases, rel, working_tree, marks)
+    exclusion_seen = _path_seen(root, key, bases, EXCLUDE_FILE, marks)
+    attributes_seen = all(_path_seen(root, key, bases, rel, marks)
                           for rel in paths
                           if is_exclusion_source(rel) and rel != EXCLUDE_FILE)
     scoped_paths = [rel for _, rel in scoped]
@@ -498,8 +491,7 @@ def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
             if key.unit_token(rel, unit) not in marks.get(key.path_token(rel), set()):
                 result.items.append(Item(comp, rel, unit, "refused"))
             continue
-        _compare(root, key, [b for b in bases if b.covers(comp, rel)], rel, comp,
-                 working_tree, marks, result)
+        _compare(root, key, [b for b in bases if b.covers(comp, rel)], rel, comp, marks, result)
     return result
 
 
@@ -515,26 +507,16 @@ def _read_marks(key: SeenKey, paths: list[str], marks_for: Any) -> dict[str, set
     return found
 
 
-def _head_units(root: Path, rel: str, working_tree: bool) -> list[Unit]:
-    if working_tree:
-        full = root / rel
-        if not full.exists() and not full.is_symlink():
-            return [marker_unit("deleted")]
-        if full.is_symlink():
-            return [marker_unit("symlink", os.readlink(full))]
-        units = file_units(full.read_bytes())
-        if os.access(full, os.X_OK):
-            units.append(marker_unit("mode", "100755"))
-        return units
+def _head_units(root: Path, rel: str) -> list[Unit]:
     entry = entry_at(root, "HEAD", rel)
     if entry is None:
         return [marker_unit("deleted")]
     return units_at(root, "HEAD", rel, entry[0], entry[1])
 
 
-def _path_seen(root: Path, key: SeenKey, bases: list[Base], rel: str, working_tree: bool,
+def _path_seen(root: Path, key: SeenKey, bases: list[Base], rel: str,
                marks: dict[str, set[str]]) -> bool:
-    head_units = _head_units(root, rel, working_tree)
+    head_units = _head_units(root, rel)
     seen = set(marks.get(key.path_token(rel), set()))
     for b in bases:
         if not b.covers("", rel):
@@ -548,10 +530,10 @@ def _path_seen(root: Path, key: SeenKey, bases: list[Base], rel: str, working_tr
 
 
 def _compare(root: Path, key: SeenKey, bases: list[Base], rel: str, comp: str,
-             working_tree: bool, marks: dict[str, set[str]], result: Result) -> None:
+             marks: dict[str, set[str]], result: Result) -> None:
     """The units of ``rel`` here that no baseline answering for it holds and
     no reconcile marked."""
-    head_units = _head_units(root, rel, working_tree)
+    head_units = _head_units(root, rel)
     seen_tokens = set(marks.get(key.path_token(rel), set()))
     seen_units: set[tuple[bytes, bytes, int]] = set()
     seen_chunks: set[bytes] = set()
@@ -572,9 +554,12 @@ def _compare(root: Path, key: SeenKey, bases: list[Base], rel: str, comp: str,
 
 def report_body(result: Result, key: SeenKey | None, *, ref: str,
                 model_id: str = "") -> dict[str, Any]:
-    """The report sent to the platform. Without a key it carries
-    no path and no token. The model id is part of what a run signs, so a
-    report signed for one model is not taken for another."""
+    """The report sent to the platform. Without a key it carries no path and
+    no token; with one, no path or line range in the clear: the locations
+    are sealed to the agents the repository lists (none listed, none sent).
+    The model id and the locations are part of what a run signs, so a report
+    signed for one model is not taken for another, nor its locations
+    changed."""
     body: dict[str, Any] = {
         "model_id": model_id, "commit": result.commit, "ref": ref, "repo": result.repo,
         "chunker_version": CHUNKER_VERSION, "baselines": result.baselines,
@@ -589,20 +574,36 @@ def report_body(result: Result, key: SeenKey | None, *, ref: str,
     body["keyed"] = True
     body["key_fingerprint"] = key.fingerprint
     listed: dict[str, list[dict[str, str]]] = {}
+    where: dict[str, tuple[str, str]] = {}
     files: set[str] = set()
+    slots = 0
     over = 0
-    for n, item in enumerate(result.items):
-        if n >= MAX_UNITS or (item.path not in files and len(files) >= MAX_FILES):
+    for item in result.items:
+        new_file = item.path not in files
+        grown = slots + (path_slots(item.path) if new_file else 0)
+        units = sum(map(len, listed.values())) + 1
+        # The units past the caps, or past what one report's locations hold
+        # (long paths take more than their slot), are counted, not listed.
+        if (units > MAX_UNITS or (new_file and len(files) >= MAX_FILES)
+                or padded_size(len(files) + new_file, units, FILE_SLOT * grown + 16 * units)
+                > MAX_PLAINTEXT):
             over += 1
             continue
         files.add(item.path)
+        slots = grown
+        unit_token = key.unit_token(item.path, item.unit)
         listed.setdefault(item.component, []).append({
-            "path_token": key.path_token(item.path),
-            "unit_token": key.unit_token(item.path, item.unit),
-            "lines": item.unit.lines, "kind": item.kind})
+            "path_token": key.path_token(item.path), "unit_token": unit_token,
+            "kind": item.kind})
+        where[unit_token] = (item.path, item.unit.lines)
     body["unseen"] = listed
     body["unseen_over_caps"] = over
     body["conflicts"] = [key.path_token(p) for p in result.conflicts]
+    order = unit_order(listed)
+    body["locations"] = (seal([where[t] for t in order], result.agents, associated_data(
+        model_id=model_id, repo=result.repo, ref=ref, commit=result.commit,
+        chunker_version=CHUNKER_VERSION, key_fingerprint=key.fingerprint, unit_tokens=order))
+        if result.agents and order else None)
     return body
 
 

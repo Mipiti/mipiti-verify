@@ -165,18 +165,25 @@ Neither statement changes a verdict. Each replaces "taken on the author's word" 
 ### `seen`: the code a model has not seen
 
 ```bash
-mipiti-verify seen --new-key                 # a fresh secret, held as a CI secret, never committed
-mipiti-verify seen MODEL_ID                  # what is unseen at HEAD, with files and lines
-mipiti-verify seen MODEL_ID --working-tree   # including changes not yet committed
-mipiti-verify seen MODEL_ID --output json    # the same, with the tokens a reconcile sends
-mipiti-verify seen --all --report --fail     # in CI: every model with a component in this repository
+# In CI
+mipiti-verify seen --new-key                 # a fresh token key, held as a CI secret, never committed
+mipiti-verify seen --all --report --fail     # every model with a component in this repository
+mipiti-verify seen MODEL_ID --report         # one model
+
+# On a developer's machine, for its coding agent
+mipiti-verify seen --new-agent-key alice-laptop   # once: prints the line for .mipiti/seen-agents
+mipiti-verify seen MODEL_ID --open --output json  # what CI's latest report on this branch left unseen
 ```
 
-Lists, per component of the model, the code that changed since a baseline the model describes and that no review has covered. A baseline is a commit a person declared the model describes, or one a clean, signed run advanced to. The check runs the same way on any ref and in any checkout: a coding agent runs it in its own checkout, reviews each listed range against the model (changing the model where the code shows it wrong), and records the review through its reconcile (`code_seen`); CI runs it on every run and reports what it found. A report never marks code seen.
+Lists, per component of the model, the code that changed since a baseline the model describes and that no review has covered. A baseline is a commit a person declared the model describes, or one a clean, signed run advanced to. CI runs the check on every run and reports what it found; a report never marks code seen. A coding agent, once its pushed commit has been reported, opens that report with `--open`, reviews each listed range at the report's commit against the model (changing the model where the code shows it wrong), and records the review through its reconcile (`code_seen`), naming the tokens `--open` gave it. A unit no standing report lists cannot be marked.
 
-Files are cut into line chunks by their content (any language, any text), and each unit is sent only as an HMAC token under your key: no path, line or code leaves the machine. The key is `MIPITI_SEEN_KEY` (or `--key`): a secret held in your CI's secret store and by the agent's environment, or a MAC key in a key service (`awskms:<key ARN>`, `gcpkms:<key version name>`, `vault-transit:<mount>/<key>`) so neither holds key material. It is never committed and never passes through the platform. Without a key only the commit and per-component counts are sent, and the run cannot say which changed code is unseen.
+Files are cut into line chunks by their content (any language, any text), and each unit is sent as an HMAC token under CI's token key. The key is `MIPITI_SEEN_KEY` (or `--key`): a secret held in your CI's secret store alone, or a MAC key in a key service (`awskms:<key ARN>`, `gcpkms:<key version name>`, `vault-transit:<mount>/<key>`). It is never committed, never shared with a developer's machine and never passes through the platform. Without a key only the commit and per-component counts are sent, and the run cannot say which changed code is unseen.
 
-The check needs the commit history: a shallow checkout is deepened (commits and trees only), and one that cannot be is refused. In GitHub Actions, check out with `fetch-depth: 0`. A file listed in `.mipiti/seen-exclude`, or marked `linguist-generated` or `linguist-vendored` in `.gitattributes`, is left out once the change to those files is itself seen; an excluded file the model points at (a cited span, an assertion's path, a one-file component) is reported. With `--working-tree` the check reads the working tree, files not yet added included. With `--report` a run in CI with an identity signs its report with Sigstore; a signed run whose scope and baselines match and that finds nothing unseen advances the model's baseline to its commit.
+Where each unit stands (its file and line range, never its code) is sent only encrypted to the developer machines `.mipiti/seen-agents` lists at the run's commit: one line per machine, a name and an ML-KEM-1024 public key. The list is read from the checkout, never from the platform, so the platform cannot add a key of its own. The ciphertext (AES-256-GCM, its key wrapped to each machine through ML-KEM-1024 and HKDF-SHA256) is bound to its report's model, repository, ref, commit and units, padded to a size the report's counts give, and signed with the report. `--new-agent-key` keeps the machine's private key in the operating system's keychain, or, where there is none, in an owner-only file under the user's configuration directory (`~/.config/mipiti/seen-agent.key`); `--open` refuses a key file inside a git working tree or readable by another user. A container is given it in `MIPITI_SEEN_AGENT_KEY`. Removing a machine's line stops the reports after it from being readable by that key; a key that leaked exposes paths and line ranges of the reports it could open, never code. With no machine listed a report carries its tokens and no locations.
+
+`--open` verifies that the report was signed by your CI, for this repository at its commit, before it reads it; it refuses one that was not unless given `--allow-unsigned`, in which case you answer for what it lists. It sends nothing.
+
+The check needs the commit history: a shallow checkout is deepened (commits and trees only), and one that cannot be is refused. In GitHub Actions, check out with `fetch-depth: 0`. It compares the commit, never uncommitted changes. A file listed in `.mipiti/seen-exclude`, or marked `linguist-generated` or `linguist-vendored` in `.gitattributes`, is left out once the change to those files is itself seen; an excluded file the model points at (a cited span, an assertion's path, a one-file component) is reported. With `--report` a run in CI with an identity signs its report with Sigstore; a signed run whose scope and baselines match and that finds nothing unseen advances the model's baseline to its commit.
 
 Exits 0, or with `--fail` 1 where anything is left for a review: unseen code, no baseline, an excluded file the answers cite, or (without a key) any change. `--fail-tier high` fails only where unseen code is in a component whose objectives reach that tier; what no component holds (no baseline, a conflict, changes a run without a key cannot place) is at the model's highest tier.
 
@@ -552,7 +559,9 @@ jobs:
 
           # The key the code a model has not seen is reported under, so the
           # run can say which changed code no review covers. Held as a CI
-          # secret (mipiti-verify seen --new-key) or a key service's MAC key.
+          # secret (mipiti-verify seen --new-key) or a key service's MAC key,
+          # by CI alone. Where the code stands is sent encrypted to the
+          # machines .mipiti/seen-agents lists.
           seen-key: ${{ secrets.MIPITI_SEEN_KEY }}
 
           # Needed for test_attested assertions. Points at the report the step
@@ -933,7 +942,7 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 | `attestation-env` | No | `""` | Environment variable names the attestation records |
 | `attestation-signing-key` | No | `""` | ECDSA P-256 key (PEM: its text or a file's path) to sign attestations on CI without a workload identity |
 | `coverage-report` | No | `""` | coverage.py JSON export with contexts, relative to `project-root`; passed to `attest-tests --coverage` so each test records what it reached |
-| `seen` | No | `true` | Report the code each model has not seen (see [`seen`](#seen-the-code-a-model-has-not-seen)): keyed tokens and counts only. Needs `fetch-depth: 0` on the checkout. `false` turns it off |
+| `seen` | No | `true` | Report the code each model has not seen (see [`seen`](#seen-the-code-a-model-has-not-seen)): keyed tokens, counts, and locations encrypted to the machines `.mipiti/seen-agents` lists. Needs `fetch-depth: 0` on the checkout. `false` turns it off |
 | `seen-key` | No | `""` | The seen key: a secret from your CI's secret store, or `awskms:` / `gcpkms:` / `vault-transit:` naming a MAC key. Without it a run reports counts only |
 | `seen-fail` | No | `false` | Fail the step where the seen check leaves something for a review or cannot run (`true`), or only where that code is in a component whose objectives reach a tier (`low`, `medium`, `high`, `critical`); otherwise a warning |
 | `dependence-pairs`, `reach-pairs` | No | `""` | Not run by the action: setting either fails the step. The commands run tests, and this step holds the Mipiti and provider keys; run them with the CLI where no key is (see [Dependence and reach in a job of their own](#dependence-and-reach-in-a-job-of-their-own)) |
