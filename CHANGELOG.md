@@ -9,6 +9,18 @@ Every merged change is released: a version's section is written by its
 release, from the changelog entry in the description of each pull request it
 ships.
 
+## [0.66.0] - 2026-12-22
+
+### Added
+
+- New `mipiti-verify seen` command: lists the code a model has not seen since a baseline it describes, per component, as files and line ranges, and with `--report` sends it to the platform as keyed tokens and counts only (no path or code). Options `--key`, `--working-tree`, `--all`, `--fail`, `--fail-tier`, `--new-key`, `--output json`. (#524)
+- The GitHub Action reports the code each model has not seen on every run. New inputs `seen` (default `true`), `seen-key` and `seen-fail` (default a warning only). The checkout needs `fetch-depth: 0`. (#524)
+- docutils 0.23.2 in the build lockfile (CVE-2026-144963, CVE-2026-144966). (#524)
+- **Changed:** `seen` computes tokens in CI only. Each report's file paths and line ranges are encrypted to the developer machines listed in `.mipiti/seen-agents`, and are never sent in the clear. (#525)
+- **Added:** `seen MODEL_ID --open` checks CI's signature on a ref's latest report and lists, on a listed machine, each unit still to review with its file, lines and tokens. `--allow-unsigned` opens an unsigned report. (#525)
+- **Added:** `seen --new-agent-key NAME` creates this machine's key, kept in the keychain or an owner-only file, and prints the line to commit to `.mipiti/seen-agents`. (#525)
+- **Removed:** `seen --working-tree`. Work not yet pushed is reviewed as it is written, and recorded once CI has reported on it. (#525)
+
 ## [0.65.0] - 2026-12-20
 
 ### Fixed
