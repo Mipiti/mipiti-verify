@@ -101,6 +101,19 @@ inputs:
     required: false
     default: ""
 
+  seen:
+    description: "Report the code each model has not seen: the changes since a baseline the model describes that no review has covered, as keyed tokens and counts (no path or code leaves the job). On by default; 'false' turns it off. Needs the whole history (actions/checkout with fetch-depth: 0)."
+    required: false
+    default: "true"
+  seen-key:
+    description: "The seen key: a secret held in the CI's secret store (never committed), or a MAC key in a key service (awskms:<key ARN>, gcpkms:<key version name>, vault-transit:<mount>/<key>). Without it a run reports only counts, and cannot tell which changed code is unseen. Generate a secret with 'mipiti-verify seen --new-key'."
+    required: false
+    default: ""
+  seen-fail:
+    description: "Fail the step where the seen check finds code no review covers, a model with no baseline, an excluded file the model's answers cite, or cannot run. Default: a warning only."
+    required: false
+    default: "false"
+
 outputs:
   content-hash:
     description: "SHA-256 content hash of verified assertions (sha256:<hex>). Use with actions/attest-build-provenance for Sigstore attestation."
@@ -133,3 +146,6 @@ runs:
     INPUT_COVERAGE_REPORT: ${{ inputs.coverage-report }}
     INPUT_DEPENDENCE_PAIRS: ${{ inputs.dependence-pairs }}
     INPUT_REACH_PAIRS: ${{ inputs.reach-pairs }}
+    INPUT_SEEN: ${{ inputs.seen }}
+    INPUT_SEEN_KEY: ${{ inputs.seen-key }}
+    INPUT_SEEN_FAIL: ${{ inputs.seen-fail }}

@@ -59,10 +59,12 @@ def repo(tmp_path: Path) -> Path:
     return root
 
 
-def state(base: str, comps=None, protected=()) -> dict:
+def state(base: str, comps=None, protected=(), base_scope=("*",), others=()) -> dict:
     return {"components": comps or [{"id": "C1", "repo_url": "github.com/acme/shop",
                                      "path": "src"}],
-            "baselines": [{"commit": base, "repo": "github.com/acme/shop"}],
+            "other_components": list(others),
+            "baselines": [{"commit": base, "repo": "github.com/acme/shop",
+                           "components": list(base_scope)}],
             "protected_paths": list(protected)}
 
 
@@ -204,7 +206,22 @@ def test_outside_every_component_is_counted_not_listed(repo):
     write(repo, "docs/x.md", ["changed"])
     commit(repo)
     result = run(repo, base)
-    assert result.items == [] and result.outside == 1
+    assert result.items == [] and result.outside == 1 and result.in_no_model == 1
+    body = C.report_body(result, S.load_key(SECRET), ref="main")
+    assert body["outside_files"] == 1 and body["in_no_model"] == 1
+    assert "docs" not in json.dumps(body)
+
+
+def test_a_file_another_model_holds_is_outside_this_one_and_in_a_model(repo):
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, "docs/x.md", ["changed"])
+    write(repo, "ops/y.sh", ["new"])
+    commit(repo)
+    result = run(repo, base, others=[{"id": "D", "repo_url": "https://github.com/Acme/Shop",
+                                      "path": "docs"},
+                                     {"id": "E", "repo_url": "github.com/acme/other",
+                                      "path": ""}])
+    assert result.outside == 2 and result.in_no_model == 1
 
 
 def test_no_component_names_the_repo_so_the_whole_repo_is_in_scope(repo):
@@ -228,6 +245,33 @@ def test_the_exclusion_file_counts_only_once_its_own_change_is_seen(repo):
     marks = {key.path_token(i.path): [key.unit_token(i.path, i.unit) for i in exc] for i in exc}
     second = run(repo, base, marks=marks, comps=comps)
     assert second.items == []
+
+
+def test_code_excluded_at_the_baseline_is_not_seen_through_it(repo):
+    write(repo, ".mipiti/seen-exclude", ["src/b.py"])
+    base = commit(repo)
+    # Un-excluding src/b.py, unchanged since the baseline: the baseline
+    # never answered for it.
+    (repo / ".mipiti/seen-exclude").unlink()
+    commit(repo)
+    paths = {i.path for i in run(repo, base).items}
+    assert "src/b.py" in paths
+
+
+def test_a_component_outside_the_baselines_scope_is_examined_whole(repo):
+    base = git(repo, "rev-parse", "HEAD")
+    comps = [{"id": "C1", "repo_url": "github.com/acme/shop", "path": "src"},
+             {"id": "C2", "repo_url": "github.com/acme/shop", "path": "docs"}]
+    # Nothing changed, but the baseline was taken with only C1 in scope.
+    result = run(repo, base, comps=comps, base_scope=("C1",))
+    assert {i.path for i in result.items} == {"docs/x.md"}
+    assert run(repo, base, comps=comps, base_scope=("C1", "C2")).items == []
+
+
+def test_a_baseline_naming_no_scope_answers_for_nothing(repo):
+    base = git(repo, "rev-parse", "HEAD")
+    result = run(repo, base, base_scope=())
+    assert {i.path for i in result.items} == {"src/a.py", "src/b.py"}
 
 
 def test_an_excluded_path_a_model_points_at_is_a_conflict(repo):
@@ -319,6 +363,122 @@ def test_the_working_tree_is_compared_when_asked(repo):
     k = S.load_key(SECRET)
     result = C.check(repo, state(base), k, working_tree=True, env={}, marks_for=lambda t: {})
     assert {i.path for i in result.items} == {"src/w.py"}
+
+
+class _Client:
+    """The platform as the seen command reads it: models, each one's read,
+    and the reports it is sent."""
+
+    def __init__(self, states: dict[str, dict]):
+        self.states, self.reports = states, []
+
+    def list_models(self):
+        return [{"id": m} for m in self.states]
+
+    def get_seen(self, model_id, repo, tokens=None, fp="", chunker=0):
+        return {**self.states[model_id], "marks": {}} if tokens else self.states[model_id]
+
+    def report_seen(self, model_id, body):
+        self.reports.append((model_id, body))
+        return {}
+
+    def close(self):
+        pass
+
+
+def _cli(monkeypatch, repo: Path, client: _Client, *args: str, key: str | None = SECRET):
+    from click.testing import CliRunner
+
+    from mipiti_verify import cli
+
+    monkeypatch.setattr(cli, "MipitiClient", lambda **kw: client)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "Acme/Shop")
+    monkeypatch.delenv("ACTIONS_ID_TOKEN_REQUEST_URL", raising=False)
+    env = {"MIPITI_SEEN_KEY": key} if key else {}
+    if not key:
+        monkeypatch.delenv("MIPITI_SEEN_KEY", raising=False)
+    return CliRunner().invoke(cli.main, ["seen", "--project-root", str(repo), *args], env=env)
+
+
+def test_all_reports_for_every_model_with_a_component_in_the_repository(repo, monkeypatch):
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, "src/n.py", body_lines("n", 5))
+    commit(repo)
+    other = state(base, comps=[{"id": "X", "repo_url": "github.com/acme/else", "path": ""}])
+    client = _Client({"m-shop": state(base), "m-else": other})
+    out = _cli(monkeypatch, repo, client, "--all", "--report", "--fail")
+    assert out.exit_code == 1, out.output
+    assert [m for m, _ in client.reports] == ["m-shop"]
+    assert client.reports[0][1]["unseen"]["C1"]
+
+
+def test_fail_is_opt_in_and_clean_passes(repo, monkeypatch):
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, "src/n.py", body_lines("n", 5))
+    commit(repo)
+    client = _Client({"m": state(base)})
+    assert _cli(monkeypatch, repo, client, "m").exit_code == 0
+    assert _cli(monkeypatch, repo, client, "m", "--fail").exit_code == 1
+    clean = _Client({"m": state(git(repo, "rev-parse", "HEAD"))})
+    assert _cli(monkeypatch, repo, clean, "m", "--fail").exit_code == 0
+
+
+def test_a_run_without_a_key_fails_on_changes_it_cannot_place(repo, monkeypatch):
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, "src/n.py", body_lines("n", 5))
+    commit(repo)
+    out = _cli(monkeypatch, repo, _Client({"m": state(base)}), "m", "--fail", key=None)
+    assert out.exit_code == 1, out.output
+    assert "No seen key" in out.output
+
+
+def test_json_names_the_model_and_carries_the_tokens(repo, monkeypatch):
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, "src/n.py", body_lines("n", 5))
+    commit(repo)
+    out = _cli(monkeypatch, repo, _Client({"m": state(base)}), "m", "--output", "json")
+    shown = json.loads(out.output)
+    key = S.load_key(SECRET)
+    assert shown["model_id"] == "m"
+    assert shown["items"][0]["path"] == "src/n.py"
+    assert shown["items"][0]["path_token"] == key.path_token("src/n.py")
+
+
+def test_a_model_or_all_is_named_not_both(repo, monkeypatch):
+    client = _Client({})
+    assert _cli(monkeypatch, repo, client).exit_code == 2
+    assert _cli(monkeypatch, repo, client, "m", "--all").exit_code == 2
+
+
+def _shallow_clone(repo: Path, at: Path) -> Path:
+    subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{repo}", str(at)],
+                   check=True, capture_output=True)
+    return at
+
+
+def test_a_shallow_history_that_cannot_be_deepened_is_refused(repo, tmp_path):
+    """A baseline cut from the history would read as no baseline: a checkout
+    left shallow is refused, never reported as having none."""
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, "src/n.py", ["n"])
+    commit(repo)
+    clone = _shallow_clone(repo, tmp_path / "shallow")
+    git(clone, "remote", "set-url", "origin", str(tmp_path / "gone"))
+    with pytest.raises(C.SeenError, match="fetch-depth: 0"):
+        run(clone, base)
+
+
+def test_a_shallow_history_is_deepened_where_it_can_be(repo, tmp_path):
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, "src/n.py", ["n"])
+    commit(repo)
+    clone = _shallow_clone(repo, tmp_path / "shallow")
+    # Its origin is the local repository it deepens from; CI names the
+    # repository as Actions does.
+    result = C.check(clone, state(base), S.load_key(SECRET),
+                     env={"GITHUB_REPOSITORY": "Acme/Shop"}, marks_for=lambda t: {})
+    assert not result.no_baseline
+    assert {i.path for i in result.items} == {"src/n.py"}
 
 
 def test_repo_identity_forms_agree():

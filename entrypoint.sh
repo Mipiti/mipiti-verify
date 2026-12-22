@@ -182,4 +182,43 @@ if [ -n "${MODEL_ID:-}" ]; then
   ARGS+=("--" "$MODEL_ID")
 fi
 
-exec mipiti-verify "${ARGS[@]}"
+set +e
+mipiti-verify "${ARGS[@]}"
+run_status=$?
+set -e
+
+# The code each model has not seen, reported for every run whatever its ref
+# (on unless seen: false). The key travels in the environment the command
+# reads, never on the command line; only keyed tokens and counts leave the
+# job. It fails the step only where seen-fail asks it to.
+if [ "${INPUT_SEEN:-true}" != "false" ]; then
+  if [ -n "${INPUT_SEEN_KEY:-}" ]; then
+    export MIPITI_SEEN_KEY="$INPUT_SEEN_KEY"
+  fi
+  SEEN_ARGS=("seen" "--project-root" "$INPUT_PROJECT_ROOT")
+  if [ "$INPUT_DRY_RUN" != "true" ]; then
+    SEEN_ARGS+=("--report")
+  fi
+  if [ "${INPUT_SEEN_FAIL:-false}" = "true" ]; then
+    SEEN_ARGS+=("--fail")
+  fi
+  if [ -n "${MODEL_ID:-}" ]; then
+    SEEN_ARGS+=("--" "$MODEL_ID")
+  else
+    SEEN_ARGS+=("--all")
+  fi
+  set +e
+  mipiti-verify "${SEEN_ARGS[@]}"
+  seen_status=$?
+  set -e
+  if [ "$seen_status" -ne 0 ]; then
+    if [ "${INPUT_SEEN_FAIL:-false}" = "true" ]; then
+      echo "::error title=Code the model has not seen::The seen check found code no review covers, or could not run. Review it against the model and report it seen, or see the log."
+      [ "$run_status" -ne 0 ] || run_status=$seen_status
+    else
+      echo "::warning title=Code the model has not seen::The seen check found code no review covers, or could not run (see the log). Set seen-fail: true to fail the step on it."
+    fi
+  fi
+fi
+
+exit "$run_status"

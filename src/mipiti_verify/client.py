@@ -284,14 +284,17 @@ class MipitiClient:
         _raise_for_status_with_body(resp)
         return resp.json()
 
-    def get_seen(self, model_id: str, repo: str,
-                 path_tokens: list[str] | None = None) -> dict[str, Any] | None:
+    def get_seen(self, model_id: str, repo: str, path_tokens: list[str] | None = None,
+                 key_fingerprint: str = "", chunker_version: int = 0) -> dict[str, Any] | None:
         """GET /api/models/{id}/seen: the model's components, baselines and
         key fingerprints for ``repo``, and the marks held for the path
-        tokens named. ``None`` where the server offers no such read (404)."""
+        tokens named under the key and chunker version given. ``None`` where
+        the server offers no such read (404)."""
         params: dict[str, Any] = {"repo": repo}
         if path_tokens:
             params["paths"] = ",".join(path_tokens)
+            params["key"] = key_fingerprint
+            params["chunker"] = chunker_version
         resp = self._client.get(f"/api/models/{_seg(model_id)}/seen", params=params)
         if resp.status_code == 404:
             return None

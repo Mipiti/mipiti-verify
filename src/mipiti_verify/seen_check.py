@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -103,7 +104,7 @@ def components_of(seen_state: dict[str, Any], repo: str) -> tuple[list[Component
     named = [c for c in comps if c.repo and normalise_repo(c.repo) == repo]
     if named:
         return named, False
-    return [Component("", repo, "")], True
+    return [Component("*", repo, "")], True
 
 
 def component_of(comps: list[Component], repo: str, rel: str) -> str | None:
@@ -124,10 +125,20 @@ def head_commit(root: Path) -> str:
 
 def ensure_history(root: Path) -> None:
     """A shallow checkout is deepened, without blobs (commits and trees only),
-    so ancestry can be decided; a blob is fetched when a file is read."""
-    if _git(root, "rev-parse", "--is-shallow-repository").decode().strip() == "true":
+    so ancestry can be decided; a blob is fetched when a file is read. One
+    that stays shallow (no remote, no credentials, a history it cannot write)
+    is refused: a baseline missing from a cut history would read as no
+    baseline at all."""
+    def shallow() -> bool:
+        return _git(root, "rev-parse", "--is-shallow-repository").decode().strip() == "true"
+
+    if shallow():
         _git(root, "fetch", "--quiet", "--unshallow", "--filter=blob:none", "origin",
              check=False)
+        if shallow():
+            raise SeenError("the checkout's history is shallow and could not be deepened: "
+                            "check out the whole history (actions/checkout with "
+                            "fetch-depth: 0)")
 
 
 def _ok(root: Path, *args: str) -> bool:
@@ -234,19 +245,57 @@ def units_at(root: Path, rev: str | None, path: str, mode: str, oid: str) -> lis
 # --- exclusions --------------------------------------------------------------------
 
 
-def attribute_excluded(root: Path, paths: list[str]) -> set[str]:
-    """Paths git attributes mark ``linguist-generated`` or
-    ``linguist-vendored`` (spec E1)."""
+def names_at(root: Path, rev: str | None) -> list[str]:
+    """Every path ``rev`` holds (the working tree's tracked and untracked
+    files, ignored ones left out, where ``None``)."""
+    if rev is None:
+        out = _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    else:
+        out = _git(root, "ls-tree", "-r", "-z", "--name-only", rev)
+    return sorted({p.decode("utf-8", "surrogateescape") for p in out.split(b"\0") if p})
+
+
+class AttributesUnreadable(SeenError):
+    """This git cannot read attributes as a commit held them
+    (``check-attr --source`` needs git 2.40)."""
+
+
+def attribute_excluded(root: Path, rev: str | None, paths: list[str]) -> set[str]:
+    """Paths git attributes at ``rev`` (the working tree where ``None``) mark
+    ``linguist-generated`` or ``linguist-vendored`` (spec E1)."""
     if not paths:
         return set()
-    out = _git(root, "check-attr", "-z", "--stdin", "linguist-generated", "linguist-vendored",
-               data="\0".join(paths).encode() + b"\0", check=False).split(b"\0")
+    args = ["check-attr", "-z", "--stdin"]
+    if rev is not None:
+        args.insert(1, f"--source={rev}")
+    try:
+        out = _git(root, *args, "linguist-generated", "linguist-vendored",
+                   data="\0".join(paths).encode() + b"\0").split(b"\0")
+    except SeenError as e:
+        raise AttributesUnreadable(str(e)) from e
     hit: set[str] = set()
     for i in range(0, len(out) - 2, 3):
-        value = out[i + 2].decode()
-        if value in ("set", "true"):
+        if out[i + 2].decode() in ("set", "true"):
             hit.add(out[i].decode("utf-8", "surrogateescape"))
     return hit
+
+
+def pattern_matches(patterns: bytes, paths: list[str]) -> set[str]:
+    """The paths gitignore-syntax ``patterns`` match, read by git itself in a
+    scratch repository so nothing but the patterns applies."""
+    if not patterns or not paths:
+        return set()
+    with tempfile.TemporaryDirectory(prefix="mipiti-seen-") as tmp:
+        scratch = Path(tmp)
+        (scratch / "patterns").write_bytes(patterns)
+        _git(scratch, "init", "-q")
+        out = subprocess.run(
+            ["git", "-C", str(scratch), "-c", f"core.excludesFile={scratch / 'patterns'}",
+             "check-ignore", "--no-index", "-z", "--stdin"],
+            input="\0".join(paths).encode() + b"\0", capture_output=True, timeout=600)
+        if out.returncode not in (0, 1):
+            raise SeenError(f"git check-ignore: {out.stderr.decode('utf-8', 'replace')[:300]}")
+        return {p.decode("utf-8", "surrogateescape") for p in out.stdout.split(b"\0") if p}
 
 
 def declared_excluded(root: Path, rev: str | None, paths: list[str]) -> set[str]:
@@ -254,22 +303,7 @@ def declared_excluded(root: Path, rev: str | None, paths: list[str]) -> set[str]
     where ``None``) matches, in gitignore syntax (spec E2)."""
     data = blob_at(root, rev, EXCLUDE_FILE) if rev else (
         (root / EXCLUDE_FILE).read_bytes() if (root / EXCLUDE_FILE).is_file() else None)
-    if not data or not paths:
-        return set()
-    patterns = root / ".git" / "mipiti-seen-exclude"
-    try:
-        patterns = Path(_git(root, "rev-parse", "--git-path", "mipiti-seen-exclude")
-                        .decode().strip())
-        if not patterns.is_absolute():
-            patterns = root / patterns
-    except SeenError:
-        pass
-    patterns.write_bytes(data)
-    # ls-files with --exclude-from reads the declared patterns alone, not the
-    # repository's own .gitignore files.
-    listed =_git(root, "ls-files", "-z", "--cached", "--ignored",
-                  f"--exclude-from={patterns}", "--", *paths, check=False).split(b"\0")
-    return {p.decode("utf-8", "surrogateescape") for p in listed if p}
+    return pattern_matches(data or b"", [p for p in paths if p != EXCLUDE_FILE])
 
 
 # --- the check ---------------------------------------------------------------------
@@ -283,16 +317,41 @@ class Item:
     kind: str
 
 
+#: A baseline taken with no component naming the repository covers all of it.
+WHOLE = "*"
+
+
+@dataclass(frozen=True)
+class Base:
+    """A baseline: its commit, the components it was taken in scope of
+    (``{"*"}``: the whole repository), and the paths excluded there."""
+
+    commit: str
+    components: frozenset[str]
+    excluded: frozenset[str] = frozenset()
+
+    def covers(self, comp: str, rel: str) -> bool:
+        """Whether this baseline answers for ``rel`` in ``comp``: in its scope
+        (the exclusion file always is) and not excluded there."""
+        if rel in self.excluded:
+            return False
+        return rel == EXCLUDE_FILE or WHOLE in self.components or comp in self.components
+
+
 @dataclass
 class Result:
     commit: str
     repo: str
     baselines: list[str]
     whole_repo: bool
+    scope: list[str] = field(default_factory=list)
     no_baseline: bool = False
     items: list[Item] = field(default_factory=list)
     changed_files: dict[str, int] = field(default_factory=dict)
     outside: int = 0
+    # Of the files outside the model, those no other model of the workspace
+    # holds either (spec SC2).
+    in_no_model: int = 0
     refused: list[tuple[str, str]] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)
 
@@ -326,26 +385,63 @@ def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
     head = head_commit(root)
     comps, whole = components_of(seen_state, repo)
     ensure_history(root)
-    declared = [str(b.get("commit")) for b in seen_state.get("baselines") or []
-                if normalise_repo(str(b.get("repo") or repo)) == repo]
-    bases = maximal_ancestors(root, declared, head)
-    result = Result(commit=head, repo=repo, baselines=bases, whole_repo=whole)
-    if not bases:
+    offered = {}
+    for b in seen_state.get("baselines") or []:
+        if normalise_repo(str(b.get("repo") or repo)) == repo and b.get("commit"):
+            offered.setdefault(str(b["commit"]), set()).update(
+                str(c) for c in b.get("components") or [])
+    commits = maximal_ancestors(root, list(offered), head)
+    result = Result(commit=head, repo=repo, baselines=commits, whole_repo=whole,
+                    scope=[WHOLE] if whole else sorted(c.id for c in comps))
+    if not commits:
         result.no_baseline = True
         return result
-    per_base = [changes(root, b, working_tree) for b in bases]
-    # A file equal to its state at any maximal baseline is entirely seen.
-    changed = set(per_base[0])
-    for c in per_base[1:]:
-        changed &= set(c)
-    paths = sorted(changed)
+    rev = None if working_tree else "HEAD"
+    here = names_at(root, rev)
+    # Attributes are read as each commit held them where this git can; where
+    # it cannot, no attribute excludes anything, here or at a baseline, so
+    # nothing is hidden that should not be.
+    use_attributes = True
+    bases: list[Base] = []
+    for c in commits:
+        excluded: set[str] = set()
+        there = names_at(root, c)
+        excluded |= declared_excluded(root, c, there)
+        if use_attributes:
+            try:
+                excluded |= attribute_excluded(root, c, there)
+            except AttributesUnreadable:
+                use_attributes = False
+        bases.append(Base(c, frozenset(offered[c]), frozenset(excluded)))
+    if not use_attributes:
+        bases = [Base(b.commit, b.components, frozenset(declared_excluded(
+            root, b.commit, names_at(root, b.commit)))) for b in bases]
+
+    def comp_of(rel: str) -> str | None:
+        return "" if rel == EXCLUDE_FILE else component_of(comps, repo, rel)
+
+    # A file is wholly seen where some baseline answers for it and holds it
+    # as it is here; every other file is examined.
+    candidates: set[str] | None = None
+    for b in bases:
+        changed = set(changes(root, b.commit, working_tree))
+        uncovered = {p for p in here
+                     if (c := comp_of(p)) is not None and not b.covers(c, p)}
+        open_here = changed | uncovered | {p for p in b.excluded if comp_of(p) is not None}
+        candidates = open_here if candidates is None else candidates & open_here
+    paths = sorted(candidates or ())
     protected = {str(p).strip("/") for p in seen_state.get("protected_paths") or []}
-    excluded = attribute_excluded(root, paths)
+    # The components of the workspace's other models naming this repository:
+    # a file outside this model and all of them is code no model covers.
+    others = [Component(str(c.get("id")), str(c.get("repo_url") or ""), str(c.get("path") or ""))
+              for c in seen_state.get("other_components") or []]
     scoped: list[tuple[str, str]] = []
     for rel in paths:
-        comp = component_of(comps, repo, rel)
+        comp = comp_of(rel)
         if comp is None:
             result.outside += 1
+            if component_of(others, repo, rel) is None:
+                result.in_no_model += 1
             continue
         result.changed_files[comp] = result.changed_files.get(comp, 0) + 1
         scoped.append((comp, rel))
@@ -354,21 +450,25 @@ def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
     marks = _read_marks(key, [rel for _, rel in scoped] + [EXCLUDE_FILE], marks_for)
     # The exclusion file counts only once its own change is seen (spec E2).
     exclusion_seen = _path_seen(root, key, bases, EXCLUDE_FILE, working_tree, marks)
-    declared_ex = declared_excluded(root, None if working_tree else head, paths) \
-        if exclusion_seen else set()
+    scoped_paths = [rel for _, rel in scoped]
+    excluded_here = (attribute_excluded(root, rev, scoped_paths) if use_attributes else set())
+    if exclusion_seen:
+        excluded_here |= declared_excluded(root, rev, scoped_paths)
     for comp, rel in scoped:
-        if rel in protected and (rel in excluded or rel in declared_ex):
-            result.conflicts.append(rel)
-        elif rel in excluded or rel in declared_ex:
-            continue
-        refusal = file_access.refusal(root, rel) if working_tree or (root / rel).exists() else None
-        if refusal and (root / rel).exists():
+        if rel in excluded_here:
+            if rel in protected:
+                result.conflicts.append(rel)
+            else:
+                continue
+        refusal = file_access.refusal(root, rel) if (root / rel).exists() else None
+        if refusal:
             result.refused.append((rel, refusal))
             unit = marker_unit("refused")
             if key.unit_token(rel, unit) not in marks.get(key.path_token(rel), set()):
                 result.items.append(Item(comp, rel, unit, "refused"))
             continue
-        _compare(root, key, bases, per_base, rel, comp, working_tree, marks, result)
+        _compare(root, key, [b for b in bases if b.covers(comp, rel)], rel, comp,
+                 working_tree, marks, result)
     return result
 
 
@@ -401,30 +501,33 @@ def _head_units(root: Path, rel: str, working_tree: bool) -> list[Unit]:
     return units_at(root, "HEAD", rel, entry[0], entry[1])
 
 
-def _path_seen(root: Path, key: SeenKey, bases: list[str], rel: str, working_tree: bool,
+def _path_seen(root: Path, key: SeenKey, bases: list[Base], rel: str, working_tree: bool,
                marks: dict[str, set[str]]) -> bool:
     head_units = _head_units(root, rel, working_tree)
     seen = set(marks.get(key.path_token(rel), set()))
     for b in bases:
-        entry = entry_at(root, b, rel)
+        if not b.covers("", rel):
+            continue
+        entry = entry_at(root, b.commit, rel)
         if entry:
-            seen |= {key.unit_token(rel, u) for u in units_at(root, b, rel, *entry)}
+            seen |= {key.unit_token(rel, u) for u in units_at(root, b.commit, rel, *entry)}
         else:
             seen.add(key.unit_token(rel, marker_unit("deleted")))
     return all(key.unit_token(rel, u) in seen for u in head_units)
 
 
-def _compare(root: Path, key: SeenKey, bases: list[str], per_base: list[dict[str, Change]],
-             rel: str, comp: str, working_tree: bool, marks: dict[str, set[str]],
-             result: Result) -> None:
+def _compare(root: Path, key: SeenKey, bases: list[Base], rel: str, comp: str,
+             working_tree: bool, marks: dict[str, set[str]], result: Result) -> None:
+    """The units of ``rel`` here that no baseline answering for it holds and
+    no reconcile marked."""
     head_units = _head_units(root, rel, working_tree)
     seen_tokens = set(marks.get(key.path_token(rel), set()))
     seen_units: set[tuple[bytes, bytes, int]] = set()
     seen_chunks: set[bytes] = set()
     seen_order: dict[bytes, int] = {}
     for b in bases:
-        entry = entry_at(root, b, rel)
-        base_units = units_at(root, b, rel, *entry) if entry else [marker_unit("deleted")]
+        entry = entry_at(root, b.commit, rel)
+        base_units = units_at(root, b.commit, rel, *entry) if entry else [marker_unit("deleted")]
         for i, u in enumerate(base_units):
             seen_tokens.add(key.unit_token(rel, u))
             seen_units.add((u.prev, u.cur, u.k))
@@ -443,7 +546,9 @@ def report_body(result: Result, key: SeenKey | None, *, ref: str) -> dict[str, A
         "commit": result.commit, "ref": ref, "repo": result.repo,
         "chunker_version": CHUNKER_VERSION, "baselines": result.baselines,
         "no_baseline": result.no_baseline, "whole_repo": result.whole_repo,
+        "scope": result.scope,
         "changed_files": result.changed_files, "outside_files": result.outside,
+        "in_no_model": result.in_no_model,
     }
     if key is None:
         body["keyed"] = False

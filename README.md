@@ -162,6 +162,24 @@ Two facts a sound witness cannot establish by reading the repository, signed wit
 
 Neither statement changes a verdict. Each replaces "taken on the author's word" with "recorded in a signed statement" in the facts a reader sees.
 
+### `seen` — The code a model has not seen
+
+```bash
+mipiti-verify seen --new-key                 # a fresh secret, held as a CI secret, never committed
+mipiti-verify seen MODEL_ID                  # what is unseen at HEAD, with files and lines
+mipiti-verify seen MODEL_ID --working-tree   # including changes not yet committed
+mipiti-verify seen MODEL_ID --output json    # the same, with the tokens a reconcile sends
+mipiti-verify seen --all --report --fail     # in CI: every model with a component in this repository
+```
+
+Lists, per component of the model, the code that changed since a baseline the model describes and that no review has covered. A baseline is a commit a person declared the model describes, or one a clean, signed run advanced to. The check runs the same way on any ref and in any checkout: a coding agent runs it in its own checkout, reviews each listed range against the model (changing the model where the code shows it wrong), and records the review through its reconcile (`code_seen`); CI runs it on every run and reports what it found. A report never marks code seen.
+
+Files are cut into line chunks by their content (any language, any text), and each unit is sent only as an HMAC token under your key: no path, line or code leaves the machine. The key is `MIPITI_SEEN_KEY` (or `--key`): a secret held in your CI's secret store and by the agent's environment, or a MAC key in a key service (`awskms:<key ARN>`, `gcpkms:<key version name>`, `vault-transit:<mount>/<key>`) so neither holds key material. It is never committed and never passes through the platform. Without a key only the commit and per-component counts are sent, and the run cannot say which changed code is unseen.
+
+The check needs the commit history: a shallow checkout is deepened (commits and trees only), and one that cannot be is refused. In GitHub Actions, check out with `fetch-depth: 0`. A file listed in `.mipiti/seen-exclude` is left out once that change is itself seen; an excluded file the model's answers cite is reported. With `--report` a run in CI with an identity signs its report with Sigstore; a signed run whose scope and baselines match and that finds nothing unseen advances the model's baseline to its commit.
+
+Exits 0, or with `--fail` 1 where anything is left for a review: unseen code, no baseline, an excluded file the answers cite, or (without a key) any change.
+
 ## Audit Envelope Contract
 
 What an auditor running `mipiti-verify audit <report>` actually verifies, and what each check does (or doesn't) defend against. The contract is what makes the verifier defensible without trusting the platform: every claim the audit reports is anchored in either a public-anchor cryptographic chain or an auditor-supplied pin.
@@ -520,6 +538,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0   # the seen check compares with the model's baselines
 
       # Your tests, run by you. Write a JUnit report so the result can be
       # recorded as evidence; verification reads it and runs nothing itself.
@@ -529,6 +549,11 @@ jobs:
         with:
           # Required
           api-key: ${{ secrets.MIPITI_API_KEY }}
+
+          # The key the code a model has not seen is reported under, so the
+          # run can say which changed code no review covers. Held as a CI
+          # secret (mipiti-verify seen --new-key) or a key service's MAC key.
+          seen-key: ${{ secrets.MIPITI_SEEN_KEY }}
 
           # Needed for test_attested assertions. Points at the report the step
           # above wrote; the action records a signed attestation from it before
@@ -908,6 +933,9 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 | `attestation-env` | No | `""` | Environment variable names the attestation records |
 | `attestation-signing-key` | No | `""` | ECDSA P-256 key (PEM: its text or a file's path) to sign attestations on CI without a workload identity |
 | `coverage-report` | No | `""` | coverage.py JSON export with contexts, relative to `project-root`; passed to `attest-tests --coverage` so each test records what it reached |
+| `seen` | No | `true` | Report the code each model has not seen (see [`seen`](#seen--the-code-a-model-has-not-seen)): keyed tokens and counts only. Needs `fetch-depth: 0` on the checkout. `false` turns it off |
+| `seen-key` | No | `""` | The seen key: a secret from your CI's secret store, or `awskms:` / `gcpkms:` / `vault-transit:` naming a MAC key. Without it a run reports counts only |
+| `seen-fail` | No | `false` | Fail the step where the seen check leaves something for a review or cannot run; otherwise a warning |
 | `dependence-pairs`, `reach-pairs` | No | `""` | Not run by the action: setting either fails the step. The commands run tests, and this step holds the Mipiti and provider keys; run them with the CLI where no key is (see [Dependence and reach in a job of their own](#dependence-and-reach-in-a-job-of-their-own)) |
 
 ### Action Output
