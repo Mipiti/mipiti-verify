@@ -284,6 +284,27 @@ class MipitiClient:
         _raise_for_status_with_body(resp)
         return resp.json()
 
+    def get_seen(self, model_id: str, repo: str,
+                 path_tokens: list[str] | None = None) -> dict[str, Any] | None:
+        """GET /api/models/{id}/seen: the model's components, baselines and
+        key fingerprints for ``repo``, and the marks held for the path
+        tokens named. ``None`` where the server offers no such read (404)."""
+        params: dict[str, Any] = {"repo": repo}
+        if path_tokens:
+            params["paths"] = ",".join(path_tokens)
+        resp = self._client.get(f"/api/models/{_seg(model_id)}/seen", params=params)
+        if resp.status_code == 404:
+            return None
+        _raise_for_status_with_body(resp)
+        return resp.json()
+
+    def report_seen(self, model_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/models/{id}/seen/report: a run's report of what the
+        model has not seen at its commit."""
+        resp = self._client.post(f"/api/models/{_seg(model_id)}/seen/report", json=body)
+        _raise_for_status_with_body(resp)
+        return resp.json()
+
     def report_cited_spans(self, model_id: str, spans: list[dict[str, Any]],
                            commit: str = "") -> dict[str, Any]:
         """POST /api/models/{id}/behavioural-model/cited-spans/report: what this
