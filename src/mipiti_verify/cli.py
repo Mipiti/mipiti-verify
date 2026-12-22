@@ -1972,7 +1972,7 @@ def _seen_one(client: MipitiClient, root, model_id: str, repo: str, state: dict,
         return got.get("marks") or {}
 
     result = check(root, state, key, working_tree=working_tree, marks_for=marks_for)
-    body = report_body(result, key, ref=resolve_provenance().branch)
+    body = report_body(result, key, ref=resolve_provenance().branch, model_id=model_id)
     if send:
         body["provenance"] = resolve_provenance().to_pipeline_dict()
         token = _auto_detect_oidc("sigstore")
@@ -1986,7 +1986,7 @@ def _seen_one(client: MipitiClient, root, model_id: str, repo: str, state: dict,
         client.report_seen(model_id, body)
     unseen = sum(len(v) for v in (body.get("unseen") or {}).values())
     if output_format == "json":
-        shown = {"model_id": model_id, **body}
+        shown = dict(body)
         # Paths are shown here, on this machine, for the reader; a reconcile
         # sends the tokens beside them.
         shown["items"] = [{"component": i.component, "path": i.path, "lines": i.unit.lines,

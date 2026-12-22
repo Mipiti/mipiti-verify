@@ -568,11 +568,13 @@ def _compare(root: Path, key: SeenKey, bases: list[Base], rel: str, comp: str,
         result.items.append(Item(comp, rel, u, _kind(u, seen_units, seen_chunks, seen_order)))
 
 
-def report_body(result: Result, key: SeenKey | None, *, ref: str) -> dict[str, Any]:
+def report_body(result: Result, key: SeenKey | None, *, ref: str,
+                model_id: str = "") -> dict[str, Any]:
     """The report sent to the platform (spec §12). Without a key it carries
-    no path and no token."""
+    no path and no token. The model id is part of what a run signs, so a
+    report signed for one model is not taken for another."""
     body: dict[str, Any] = {
-        "commit": result.commit, "ref": ref, "repo": result.repo,
+        "model_id": model_id, "commit": result.commit, "ref": ref, "repo": result.repo,
         "chunker_version": CHUNKER_VERSION, "baselines": result.baselines,
         "no_baseline": result.no_baseline, "whole_repo": result.whole_repo,
         "scope": result.scope,

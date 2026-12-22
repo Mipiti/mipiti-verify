@@ -447,6 +447,9 @@ def test_all_reports_for_every_model_with_a_component_in_the_repository(repo, mo
     assert out.exit_code == 1, out.output
     assert [m for m, _ in client.reports] == ["m-shop"]
     assert client.reports[0][1]["unseen"]["C1"]
+    # The model is named inside what a run signs, so a report signed for one
+    # model is not taken for another.
+    assert client.reports[0][1]["model_id"] == "m-shop"
 
 
 def test_fail_is_opt_in_and_clean_passes(repo, monkeypatch):
