@@ -301,6 +301,17 @@ class MipitiClient:
         _raise_for_status_with_body(resp)
         return resp.json()
 
+    def get_seen_report(self, model_id: str, repo: str, ref: str) -> dict[str, Any] | None:
+        """GET /api/models/{id}/seen/report: a ref's latest report as CI sent
+        it, its signature bundle, and the units marked since. ``None`` where
+        the ref has none standing."""
+        resp = self._client.get(f"/api/models/{_seg(model_id)}/seen/report",
+                                params={"repo": repo, "ref": ref})
+        if resp.status_code == 404:
+            return None
+        _raise_for_status_with_body(resp)
+        return resp.json()
+
     def report_seen(self, model_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """POST /api/models/{id}/seen/report: a run's report of what the
         model has not seen at its commit."""

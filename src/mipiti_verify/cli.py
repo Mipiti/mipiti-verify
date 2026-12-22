@@ -1863,10 +1863,19 @@ def _seen_label(component: str) -> str:
 @click.argument("model_id", required=False)
 @click.option("--project-root", type=click.Path(exists=True), default=".", help="Project root directory")
 @click.option("--key", "key_spec", envvar="MIPITI_SEEN_KEY", default=None,
-              help="The seen key: its secret, or awskms:/gcpkms:/vault-transit: naming a MAC "
+              help="CI's token key: its secret, or awskms:/gcpkms:/vault-transit: naming a MAC "
                    "key (default MIPITI_SEEN_KEY)")
-@click.option("--working-tree", is_flag=True, help="Compare the working tree, not HEAD")
 @click.option("--report", "send", is_flag=True, help="Submit the report to the platform")
+@click.option("--open", "open_report", is_flag=True,
+              help="For a coding agent: list what a ref's latest CI report left unseen, its "
+                   "locations opened with this machine's agent key")
+@click.option("--ref", default=None,
+              help="With --open: the ref whose report to open (default this checkout's branch)")
+@click.option("--allow-unsigned", is_flag=True,
+              help="With --open: open a report CI did not sign (you answer for what it lists)")
+@click.option("--new-agent-key", "agent_name", default=None, metavar="NAME",
+              help="Make this machine's agent key, keep it in the keychain (or an owner-only "
+                   "file), and print the line for .mipiti/seen-agents")
 @click.option("--all", "every_model", is_flag=True,
               help="Every model of the workspace with a component in this repository")
 @click.option("--fail", is_flag=True, help="Exit 1 where anything is left for a review")
@@ -1878,39 +1887,63 @@ def _seen_label(component: str) -> str:
 @click.option("--output", "output_format", type=click.Choice(["text", "json"]), default="text")
 @click.option("--api-key", envvar="MIPITI_API_KEY", help="Mipiti API key")
 @click.option("--base-url", envvar="MIPITI_BASE_URL", default=None, help="API base URL")
-def seen(model_id: str | None, project_root: str, key_spec: str | None, working_tree: bool,
-         send: bool, every_model: bool, fail: bool, fail_tier: str | None, new_key: bool,
+def seen(model_id: str | None, project_root: str, key_spec: str | None, send: bool,
+         open_report: bool, ref: str | None, allow_unsigned: bool, agent_name: str | None,
+         every_model: bool, fail: bool, fail_tier: str | None, new_key: bool,
          output_format: str, api_key: str | None, base_url: str | None) -> None:
     """List the code MODEL_ID's model has not seen.
 
-    Compares this checkout with every baseline of the model that is an
-    ancestor of HEAD, and lists per component the files and line ranges no
-    baseline holds and no reconcile marked. Run it the same way in CI and in
-    a coding agent's checkout. Nothing about the code leaves this machine but
-    keyed tokens under your own key (MIPITI_SEEN_KEY, held as a CI secret,
-    never committed); without a key only the commit and counts are sent.
-    With --all, every model of the workspace with a component naming this
-    repository is checked; a model naming none is checked only when named.
+    In CI: compares HEAD with every baseline of the model that is an
+    ancestor of it, and lists per component the files and line ranges no
+    baseline holds and no reconcile marked. Nothing about the code leaves
+    the checkout but tokens under CI's own key (MIPITI_SEEN_KEY, a CI
+    secret) and the locations sealed to the agents .mipiti/seen-agents
+    lists; without a key only the commit and counts are sent. With --all,
+    every model of the workspace with a component naming this repository is
+    checked; a model naming none is checked only when named.
+
+    For a coding agent, --open lists what the latest CI report on a ref left
+    unseen, as files and line ranges at the report's commit with the tokens
+    to reconcile them by, opened with this machine's agent key. It needs no
+    token key and sends nothing.
 
     \b
     Examples:
       mipiti-verify seen --new-key
-      mipiti-verify seen MODEL_ID
       mipiti-verify seen MODEL_ID --report
       mipiti-verify seen --all --report
+      mipiti-verify seen --new-agent-key alice-laptop
+      mipiti-verify seen MODEL_ID --open --output json
     """
     from pathlib import Path
 
     from .seen import load_key, new_secret
     from .seen_check import SeenError, components_of, repo_identity
+    from .seen_locations import LocationsError, new_agent_key
 
     if new_key:
         click.echo(new_secret())
         return
+    if agent_name is not None:
+        try:
+            line, where = new_agent_key(agent_name)
+        except LocationsError as e:
+            click.echo(f"Error: {e}", err=True)
+            sys.exit(1)
+        click.echo(f"Kept this machine's agent key in {where}. Add this line to "
+                   ".mipiti/seen-agents and commit it:", err=True)
+        click.echo(line)
+        return
+    root = Path(project_root).resolve()
+    if open_report:
+        if not model_id or every_model:
+            click.echo("Error: --open needs MODEL_ID", err=True)
+            sys.exit(2)
+        sys.exit(_seen_open(root, model_id, ref, allow_unsigned, output_format,
+                            api_key, base_url))
     if bool(model_id) == every_model:
         click.echo("Error: name MODEL_ID or pass --all", err=True)
         sys.exit(2)
-    root = Path(project_root).resolve()
     try:
         key = load_key(key_spec or "")
     except ValueError as e:
@@ -1941,8 +1974,8 @@ def seen(model_id: str | None, project_root: str, key_spec: str | None, working_
         for mid, state in targets:
             if every_model and output_format != "json":
                 console.print(f"[bold]{mid}[/bold]")
-            left = _seen_one(client, root, mid, repo, state, key, working_tree=working_tree,
-                             send=send, output_format=output_format)
+            left = _seen_one(client, root, mid, repo, state, key, send=send,
+                             output_format=output_format)
             failed |= _seen_fails(left, state.get("tiers") or {}, fail_tier)
     except SeenError as e:
         click.echo(f"Error: {e}", err=True)
@@ -1953,8 +1986,87 @@ def seen(model_id: str | None, project_root: str, key_spec: str | None, working_
         sys.exit(1)
 
 
+def _seen_open(root, model_id: str, ref: str | None, allow_unsigned: bool, output_format: str,
+               api_key: str | None, base_url: str | None) -> int:
+    """What the latest report on ``ref`` left unseen and nobody has marked
+    since, opened with this machine's agent key: the exit status."""
+    from .seen_check import SeenError, _git, repo_identity
+    from .seen_locations import LocationsError, associated_data, load_agent_key, open_sealed
+    from .seen_locations import signature_problem
+
+    try:
+        repo = repo_identity(root)
+        if not ref:
+            ref = _git(root, "symbolic-ref", "-q", "HEAD", check=False).decode().strip()
+            if not ref:
+                click.echo("Error: HEAD is on no branch: pass --ref", err=True)
+                return 2
+        private = load_agent_key()
+        client = MipitiClient(api_key=api_key, base_url=base_url)
+    except (SeenError, LocationsError, ValueError) as e:
+        click.echo(f"Error: {e}", err=True)
+        return 1
+    try:
+        got = client.get_seen_report(model_id, repo, ref)
+    finally:
+        client.close()
+    if not got:
+        click.echo(f"No report stands on {ref} for {repo}: CI has not reported on it, or "
+                   "this server does not track the code a model has seen.", err=True)
+        return 1
+    body = got.get("report") or {}
+    problem = signature_problem(got.get("sigstore_bundle") or "", body)
+    if problem and not allow_unsigned:
+        click.echo(f"Error: {problem}. The platform could have written this report; open it "
+                   "only with --allow-unsigned, answering yourself for what it lists.",
+                   err=True)
+        return 1
+    locations = body.get("locations")
+    if not locations:
+        click.echo("Error: the report's locations were sealed to no agent: add this "
+                   "machine's line to .mipiti/seen-agents and let CI report again.", err=True)
+        return 1
+    try:
+        where = open_sealed(locations, private, associated_data(
+            model_id=model_id, repo=str(body.get("repo", "")), ref=str(body.get("ref", "")),
+            commit=str(body.get("commit", "")),
+            chunker_version=int(body.get("chunker_version") or 0),
+            key_fingerprint=str(body.get("key_fingerprint", ""))))
+    except LocationsError as e:
+        click.echo(f"Error: {e}", err=True)
+        return 1
+    marked = set(got.get("marked") or [])
+    units = []
+    for comp, listed in sorted((body.get("unseen") or {}).items()):
+        for u in listed:
+            token = str(u.get("unit_token", ""))
+            if token in marked or token not in where:
+                continue
+            path, lines = where[token]
+            units.append({"component_id": comp, "path": path, "lines": lines,
+                          "kind": u.get("kind", ""), "path_token": u.get("path_token", ""),
+                          "unit_token": token})
+    if output_format == "json":
+        click.echo(json.dumps({"repo": body.get("repo"), "ref": ref,
+                               "commit": body.get("commit"), "signed": not problem,
+                               "key_fingerprint": body.get("key_fingerprint"),
+                               "chunker_version": body.get("chunker_version"),
+                               "units": units}))
+        return 0
+    if problem:
+        console.print(f"[red]Not CI's report ({problem}): opened as you asked.[/red]")
+    console.print(f"{ref} at {body.get('commit')}: read each range there "
+                  f"(git show {body.get('commit')}:<path>).")
+    if not units:
+        console.print("[green]Nothing left unmarked.[/green]")
+    for u in units:
+        console.print(f"  {_seen_label(u['component_id'])}: {u['path']}:{u['lines']} "
+                      f"({u['kind']})")
+    return 0
+
+
 def _seen_one(client: MipitiClient, root, model_id: str, repo: str, state: dict, key, *,
-              working_tree: bool, send: bool, output_format: str) -> set[str]:
+              send: bool, output_format: str) -> set[str]:
     """One model's seen check: computed, reported where ``send``, and shown.
     The components holding something left for a review: unseen code by its
     component, and ``""`` (the model as a whole) for no baseline, an excluded
@@ -1971,7 +2083,7 @@ def _seen_one(client: MipitiClient, root, model_id: str, repo: str, state: dict,
                               CHUNKER_VERSION) or {}
         return got.get("marks") or {}
 
-    result = check(root, state, key, working_tree=working_tree, marks_for=marks_for)
+    result = check(root, state, key, marks_for=marks_for)
     body = report_body(result, key, ref=resolve_provenance().branch, model_id=model_id)
     if send:
         body["provenance"] = resolve_provenance().to_pipeline_dict()
@@ -1987,13 +2099,9 @@ def _seen_one(client: MipitiClient, root, model_id: str, repo: str, state: dict,
     unseen = sum(len(v) for v in (body.get("unseen") or {}).values())
     if output_format == "json":
         shown = dict(body)
-        # Paths are shown here, on this machine, for the reader; a reconcile
-        # sends the tokens beside them.
+        # Paths are shown here, in CI's own log, for the reader.
         shown["items"] = [{"component": i.component, "path": i.path, "lines": i.unit.lines,
-                           "kind": i.kind,
-                           **({"path_token": key.path_token(i.path),
-                               "unit_token": key.unit_token(i.path, i.unit)} if key else {})}
-                          for i in result.items]
+                           "kind": i.kind} for i in result.items]
         click.echo(json.dumps(shown))
     else:
         if result.no_baseline:
@@ -2006,6 +2114,9 @@ def _seen_one(client: MipitiClient, root, model_id: str, repo: str, state: dict,
                 console.print(f"  {_seen_label(comp)}: {n} file(s) changed since the baseline")
         elif not result.items:
             console.print("[green]Nothing unseen.[/green]")
+        elif not result.agents:
+            console.print("[yellow]No agent is listed in .mipiti/seen-agents:[/yellow] the "
+                          "report carries no locations an agent can open.")
         else:
             by: dict[str, list] = {}
             for item in result.items:
