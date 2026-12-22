@@ -180,3 +180,47 @@ def sign_verification_statement(
         bundle = signer.sign_dsse(statement)
 
     return bundle.to_json()
+
+
+# In-toto predicate type for a report of the code a model has not seen.
+SEEN_PREDICATE_TYPE = "https://mipiti.io/attestations/v1/seen-report"
+
+
+def seen_content_hash(body: dict[str, Any]) -> str:
+    """``sha256:<hex>`` of a seen report's canonical JSON, its signature
+    fields left out."""
+    unsigned = {k: v for k, v in body.items() if k not in ("sigstore_bundle", "content_hash")}
+    raw = json.dumps(unsigned, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def sign_seen_report(
+    identity_token: str,
+    *,
+    model_id: str,
+    body: dict[str, Any],
+    tuf_url: str | None = None,
+    trust_config_path: str | None = None,
+) -> tuple[str, str]:
+    """Sign a seen report as an in-toto DSSE attestation: ``(bundle JSON,
+    content hash)``. The Fulcio certificate binds the signature to the
+    repository and commit the CI identity names, which is what lets the
+    platform take a clean report as a baseline. The report itself carries
+    keyed tokens and counts only."""
+    if not identity_token:
+        raise ValueError("identity_token is required")
+    content_hash = seen_content_hash(body)
+    statement = (
+        StatementBuilder()
+        .subjects([Subject(name=f"mipiti:seen:{model_id}",
+                           digest={"sha256": content_hash.split(":", 1)[1]})])
+        .predicate_type(SEEN_PREDICATE_TYPE)
+        .predicate({"model_id": model_id, "content_hash": content_hash,
+                    "commit": body.get("commit", ""), "repo": body.get("repo", "")})
+        .build()
+    )
+    trust_config = _load_trust_config(tuf_url, trust_config_path)
+    signing_context = SigningContext.from_trust_config(trust_config)
+    with signing_context.signer(IdentityToken(identity_token)) as signer:
+        bundle = signer.sign_dsse(statement)
+    return bundle.to_json(), content_hash

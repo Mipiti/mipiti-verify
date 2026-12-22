@@ -31,12 +31,18 @@ def _action_env() -> dict[str, str]:
                            env_block, flags=re.MULTILINE))
 
 
-def _run(tmp_path: Path, **inputs: str) -> tuple[subprocess.CompletedProcess, Path]:
+def _run(tmp_path: Path, seen_status: int = 0, run_status: int = 0,
+         **inputs: str) -> tuple[subprocess.CompletedProcess, Path]:
     stub_dir = tmp_path / "bin"
-    stub_dir.mkdir()
+    stub_dir.mkdir(parents=True)
     calls = tmp_path / "calls"
     stub = stub_dir / "mipiti-verify"
-    stub.write_text(f'#!/bin/sh\necho "$*" >> "{calls}"\n', encoding="utf-8")
+    # Records each call and the seen key it was handed, and answers the seen
+    # and run commands with the status the test names.
+    stub.write_text(
+        f'#!/bin/sh\necho "$* key=${{MIPITI_SEEN_KEY:-}}" >> "{calls}"\n'
+        f'case "$1" in seen) exit {seen_status} ;; run) exit {run_status} ;; esac\n',
+        encoding="utf-8")
     stub.chmod(0o755)
     project = tmp_path / "project"
     project.mkdir()
@@ -64,8 +70,46 @@ def test_a_test_running_input_fails_the_step_before_anything_runs(tmp_path, vari
 def test_without_them_the_step_verifies(tmp_path):
     result, calls = _run(tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
+    project = tmp_path / "project"
     assert calls.read_text().splitlines() == [
-        f"run --all --project-root {tmp_path / 'project'} --output github"]
+        f"run --all --project-root {project} --output github key=",
+        f"seen --project-root {project} --report --all key="]
+
+
+def test_the_seen_report_names_the_model_and_takes_the_key_from_the_environment(tmp_path):
+    result, calls = _run(tmp_path, INPUT_ALL="", INPUT_MODEL_ID="m-1", INPUT_SEEN_KEY="s3cret")
+    assert result.returncode == 0, result.stdout + result.stderr
+    seen = calls.read_text().splitlines()[1]
+    assert seen == f"seen --project-root {tmp_path / 'project'} --report -- m-1 key=s3cret"
+
+
+def test_seen_off_runs_no_seen_check(tmp_path):
+    result, calls = _run(tmp_path, INPUT_SEEN="false")
+    assert result.returncode == 0
+    assert [c.split()[0] for c in calls.read_text().splitlines()] == ["run"]
+
+
+def test_a_dry_run_reports_nothing(tmp_path):
+    _result, calls = _run(tmp_path, INPUT_DRY_RUN="true")
+    assert "--report" not in calls.read_text().splitlines()[1]
+
+
+def test_what_the_seen_check_finds_warns_unless_asked_to_fail(tmp_path):
+    warned, _ = _run(tmp_path / "a", seen_status=1)
+    assert warned.returncode == 0
+    assert "::warning title=Code the model has not seen::" in warned.stdout
+    failed, calls = _run(tmp_path / "b", seen_status=1, INPUT_SEEN_FAIL="true")
+    assert failed.returncode == 1
+    assert "--fail" in calls.read_text().splitlines()[1]
+    tiered, calls = _run(tmp_path / "c", seen_status=1, INPUT_SEEN_FAIL="high")
+    assert tiered.returncode == 1
+    assert "--fail-tier high" in calls.read_text().splitlines()[1]
+
+
+def test_the_runs_own_failure_is_kept(tmp_path):
+    result, calls = _run(tmp_path, run_status=3)
+    assert result.returncode == 3
+    assert len(calls.read_text().splitlines()) == 2
 
 
 def test_the_refusing_inputs_stay_declared_and_passed():

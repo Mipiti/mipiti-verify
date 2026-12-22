@@ -1852,6 +1852,200 @@ def cite(spans: tuple[str, ...], project_root: str) -> None:
     click.echo(json.dumps(out))
 
 
+def _seen_label(component: str) -> str:
+    """A component as the seen check prints it: ``*`` is the whole
+    repository (no component names it), ``""`` the files that exclude others
+    (the exclusion file and git's attributes files)."""
+    return {"*": "(repository)", "": "(exclusion files)"}.get(component, component)
+
+
+@main.command()
+@click.argument("model_id", required=False)
+@click.option("--project-root", type=click.Path(exists=True), default=".", help="Project root directory")
+@click.option("--key", "key_spec", envvar="MIPITI_SEEN_KEY", default=None,
+              help="The seen key: its secret, or awskms:/gcpkms:/vault-transit: naming a MAC "
+                   "key (default MIPITI_SEEN_KEY)")
+@click.option("--working-tree", is_flag=True, help="Compare the working tree, not HEAD")
+@click.option("--report", "send", is_flag=True, help="Submit the report to the platform")
+@click.option("--all", "every_model", is_flag=True,
+              help="Every model of the workspace with a component in this repository")
+@click.option("--fail", is_flag=True, help="Exit 1 where anything is left for a review")
+@click.option("--fail-tier", type=click.Choice(["low", "medium", "high", "critical"]),
+              default=None,
+              help="Exit 1 only where what is left is in a component whose objectives stand "
+                   "at this tier or above (implies --fail)")
+@click.option("--new-key", is_flag=True, help="Print a fresh secret for MIPITI_SEEN_KEY and exit")
+@click.option("--output", "output_format", type=click.Choice(["text", "json"]), default="text")
+@click.option("--api-key", envvar="MIPITI_API_KEY", help="Mipiti API key")
+@click.option("--base-url", envvar="MIPITI_BASE_URL", default=None, help="API base URL")
+def seen(model_id: str | None, project_root: str, key_spec: str | None, working_tree: bool,
+         send: bool, every_model: bool, fail: bool, fail_tier: str | None, new_key: bool,
+         output_format: str, api_key: str | None, base_url: str | None) -> None:
+    """List the code MODEL_ID's model has not seen.
+
+    Compares this checkout with every baseline of the model that is an
+    ancestor of HEAD, and lists per component the files and line ranges no
+    baseline holds and no reconcile marked. Run it the same way in CI and in
+    a coding agent's checkout. Nothing about the code leaves this machine but
+    keyed tokens under your own key (MIPITI_SEEN_KEY, held as a CI secret,
+    never committed); without a key only the commit and counts are sent.
+    With --all, every model of the workspace with a component naming this
+    repository is checked; a model naming none is checked only when named.
+
+    \b
+    Examples:
+      mipiti-verify seen --new-key
+      mipiti-verify seen MODEL_ID
+      mipiti-verify seen MODEL_ID --report
+      mipiti-verify seen --all --report
+    """
+    from pathlib import Path
+
+    from .seen import load_key, new_secret
+    from .seen_check import SeenError, components_of, repo_identity
+
+    if new_key:
+        click.echo(new_secret())
+        return
+    if bool(model_id) == every_model:
+        click.echo("Error: name MODEL_ID or pass --all", err=True)
+        sys.exit(2)
+    root = Path(project_root).resolve()
+    try:
+        key = load_key(key_spec or "")
+    except ValueError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    try:
+        client = MipitiClient(api_key=api_key, base_url=base_url)
+    except ValueError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    failed = False
+    try:
+        repo = repo_identity(root)
+        if every_model:
+            targets = []
+            for m in client.list_models():
+                state = client.get_seen(str(m["id"]), repo)
+                if state is not None and not components_of(state, repo)[1]:
+                    targets.append((str(m["id"]), state))
+            if not targets:
+                console.print(f"No model of the workspace has a component in {repo}.")
+        else:
+            state = client.get_seen(model_id, repo)
+            if state is None:
+                click.echo("This server does not track the code a model has seen.", err=True)
+                return
+            targets = [(model_id, state)]
+        for mid, state in targets:
+            if every_model and output_format != "json":
+                console.print(f"[bold]{mid}[/bold]")
+            left = _seen_one(client, root, mid, repo, state, key, working_tree=working_tree,
+                             send=send, output_format=output_format)
+            failed |= _seen_fails(left, state.get("tiers") or {}, fail_tier)
+    except SeenError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    finally:
+        client.close()
+    if (fail or fail_tier) and failed:
+        sys.exit(1)
+
+
+def _seen_one(client: MipitiClient, root, model_id: str, repo: str, state: dict, key, *,
+              working_tree: bool, send: bool, output_format: str) -> set[str]:
+    """One model's seen check: computed, reported where ``send``, and shown.
+    The components holding something left for a review: unseen code by its
+    component, and ``""`` (the model as a whole) for no baseline, an excluded
+    file the model points at, units past the caps, or changes a run without
+    a key cannot place."""
+    from .provenance import resolve_provenance
+    from .runner import _auto_detect_oidc
+    from .seen import CHUNKER_VERSION
+    from .seen_check import check, report_body
+    from .sigstore_signer import sign_seen_report
+
+    def marks_for(tokens: list[str]) -> dict[str, list[str]]:
+        got = client.get_seen(model_id, repo, tokens, key.fingerprint if key else "",
+                              CHUNKER_VERSION) or {}
+        return got.get("marks") or {}
+
+    result = check(root, state, key, working_tree=working_tree, marks_for=marks_for)
+    body = report_body(result, key, ref=resolve_provenance().branch, model_id=model_id)
+    if send:
+        body["provenance"] = resolve_provenance().to_pipeline_dict()
+        token = _auto_detect_oidc("sigstore")
+        if token:
+            try:
+                bundle, content_hash = sign_seen_report(token, model_id=model_id, body=body)
+                body["sigstore_bundle"], body["content_hash"] = bundle, content_hash
+            except Exception as e:
+                console.print(f"[yellow]Signing the report failed ({e}): sent unsigned, "
+                              "so it advances no baseline.[/yellow]")
+        client.report_seen(model_id, body)
+    unseen = sum(len(v) for v in (body.get("unseen") or {}).values())
+    if output_format == "json":
+        shown = dict(body)
+        # Paths are shown here, on this machine, for the reader; a reconcile
+        # sends the tokens beside them.
+        shown["items"] = [{"component": i.component, "path": i.path, "lines": i.unit.lines,
+                           "kind": i.kind,
+                           **({"path_token": key.path_token(i.path),
+                               "unit_token": key.unit_token(i.path, i.unit)} if key else {})}
+                          for i in result.items]
+        click.echo(json.dumps(shown))
+    else:
+        if result.no_baseline:
+            console.print("[yellow]No baseline of this model is an ancestor of HEAD:[/yellow] "
+                          "declare one, or reconcile the model to a commit.")
+        elif key is None:
+            console.print("[yellow]No seen key:[/yellow] only counts are reported. Set "
+                          "MIPITI_SEEN_KEY (generate one with --new-key).")
+            for comp, n in sorted(result.changed_files.items()):
+                console.print(f"  {_seen_label(comp)}: {n} file(s) changed since the baseline")
+        elif not result.items:
+            console.print("[green]Nothing unseen.[/green]")
+        else:
+            by: dict[str, list] = {}
+            for item in result.items:
+                by.setdefault(_seen_label(item.component), []).append(item)
+            for comp, items in sorted(by.items()):
+                console.print(f"[yellow]{comp}[/yellow]: {len(items)} unseen")
+                for item in items:
+                    console.print(f"  {item.path}:{item.unit.lines} ({item.kind})")
+        for rel, rule in result.refused:
+            console.print(f"[yellow]refused[/yellow] {rel}: {rule}")
+        for rel in result.conflicts:
+            console.print(f"[red]excluded but a model points at it:[/red] {rel}")
+    # Without a key the run cannot tell which changed code is unseen: a
+    # change is left for a review until a keyed run or a reconcile says not.
+    unkeyed_changes = key is None and any(result.changed_files.values())
+    open_components = {i.component for i in result.items}
+    if (body.get("unseen_over_caps") or result.no_baseline or result.conflicts
+            or unkeyed_changes):
+        # Not placed in one component: at the model's highest tier.
+        open_components.add("")
+    return open_components
+
+
+#: The tiers a model's objectives are rated at, lowest first.
+SEEN_TIERS = ("low", "medium", "high", "critical")
+
+
+def _seen_fails(open_components: set[str], tiers: dict, fail_tier: str | None) -> bool:
+    """Whether what a model's check left open fails the run: anything, or
+    with ``fail_tier`` code in a component at that tier or above. A tier the
+    platform did not serve is taken as the highest."""
+    if not open_components:
+        return False
+    if fail_tier is None:
+        return True
+    floor = SEEN_TIERS.index(fail_tier)
+    return any(SEEN_TIERS.index(t) >= floor if (t := str(tiers.get(c) or "")) in SEEN_TIERS
+               else True for c in open_components)
+
+
 @main.command(name="list")
 @click.argument("model_id")
 @click.option("--api-key", envvar="MIPITI_API_KEY", help="Mipiti API key")

@@ -185,9 +185,10 @@ def test_a_missing_key_file_is_still_refused_before_the_run(tmp_path: Path) -> N
 def test_the_action_passes_key_inputs_in_the_environment_never_as_arguments() -> None:
     script = (ROOT / "entrypoint.sh").read_text()
     for option in ("--workspace-signing-key", "--workspace-pq-signing-key",
-                   "--customer-key", "--signing-key"):
+                   "--customer-key", "--signing-key", "--key"):
         assert f'"{option}"' not in script, option
     for variable, source in (("MIPITI_WORKSPACE_SIGNING_KEY", "INPUT_WORKSPACE_SIGNING_KEY"),
                              ("MIPITI_WORKSPACE_PQ_SIGNING_KEY", "INPUT_WORKSPACE_PQ_SIGNING_KEY"),
-                             ("MIPITI_ATTESTATION_KEY", "INPUT_ATTESTATION_SIGNING_KEY")):
+                             ("MIPITI_ATTESTATION_KEY", "INPUT_ATTESTATION_SIGNING_KEY"),
+                             ("MIPITI_SEEN_KEY", "INPUT_SEEN_KEY")):
         assert f'export {variable}="${source}"' in script, variable
