@@ -430,7 +430,15 @@ def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
         open_here = changed | uncovered | {p for p in b.excluded if comp_of(p) is not None}
         candidates = open_here if candidates is None else candidates & open_here
     paths = sorted(candidates or ())
-    protected = {str(p).strip("/") for p in seen_state.get("protected_paths") or []}
+    # What an exclusion may not hide (spec E3): a path the model's answers
+    # cite or its assertions name, and everything under a directory one
+    # names; and a component's own path where it names one file.
+    named = {str(p).strip("/") for p in seen_state.get("protected_paths") or []} - {""}
+    component_paths = {c.path.strip("/") for c in comps}
+
+    def is_protected(rel: str) -> bool:
+        return rel in component_paths or any(rel == p or rel.startswith(p + "/")
+                                             for p in named)
     # The components of the workspace's other models naming this repository:
     # a file outside this model and all of them is code no model covers.
     others = [Component(str(c.get("id")), str(c.get("repo_url") or ""), str(c.get("path") or ""))
@@ -456,7 +464,7 @@ def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
         excluded_here |= declared_excluded(root, rev, scoped_paths)
     for comp, rel in scoped:
         if rel in excluded_here:
-            if rel in protected:
+            if is_protected(rel):
                 result.conflicts.append(rel)
             else:
                 continue

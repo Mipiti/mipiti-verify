@@ -281,6 +281,20 @@ def test_an_excluded_path_a_model_points_at_is_a_conflict(repo):
     commit(repo)
     result = run(repo, base, protected=["src/b.py"])
     assert result.conflicts == ["src/b.py"]
+    # A directory an assertion's scope names protects what is under it.
+    assert run(repo, base, protected=["src"]).conflicts == ["src/b.py"]
+    assert run(repo, base, protected=["sr"]).conflicts == []
+
+
+def test_a_component_that_is_one_file_cannot_be_excluded(repo):
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / ".gitattributes").write_text("src/b.py linguist-generated\n")
+    write(repo, "src/b.py", ["regenerated"])
+    commit(repo)
+    one_file = [{"id": "C1", "repo_url": "github.com/acme/shop", "path": "src/b.py"}]
+    assert run(repo, base, comps=one_file).conflicts == ["src/b.py"]
+    # A component's directory does not stop an exclusion inside it.
+    assert run(repo, base).conflicts == []
 
 
 def test_a_secret_bearing_file_is_never_read_and_reads_refused(repo):
