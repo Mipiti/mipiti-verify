@@ -255,6 +255,12 @@ jobs:
         if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
         run: python formal/check_repo_containment.py
 
+      - name: Formal verification (originals and approvals are OriginalsAndApprovals.tla)
+        # Every state of the module's four views through the shipped code,
+        # with real keys and signatures, and the regressions it must catch.
+        if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
+        run: python formal/check_originals_and_approvals.py
+
       - name: Formal proofs (TLAPS, in the pinned tools image)
         # Every *Proofs.tla, checked by the tlapm the design-check image
         # pins (design_check_image.json), network off.
@@ -335,6 +341,21 @@ jobs:
             sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' RepoContainment.cfg > rc_check.cfg
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> rc_check.cfg
             expect_violation rc_check.cfg RepoContainment.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: OriginalsAndApprovals (what a reader is shown, who is given access, what CI runs) ---"
+          for view in \
+            "originals_read signer_unchecked:OnlyAskedDecrypted run_unchecked:OnlyAskedDecrypted hash_unchecked:OnlyAskedDecrypted commitment_unchecked:OnlyRunKeyPassedOn no_signature_binds:ShownIsSigned none:WitSharedShown none:WitForgedOpens" \
+            "originals_prove inner_unchecked:ProvenAlone inner_signer_unchecked:ProvenAlone inner_run_unchecked:ProvenAlone inner_result_unchecked:ProvenAlone inner_text_unchecked:ProvenAlone" \
+            "originals_give seal_results_only:OnlyListedGiven add_results_only:OnlyListedGiven list_from_working_tree:OnlyListedGiven share_unlisted:OnlyListedGiven none:WitResultsOnly" \
+            "approvals_admit unapproved_runs:OnlyApprovedRuns approver_unlisted:OnlyApprovedRuns model_not_signed:OnlyApprovedRuns type_not_signed:OnlyApprovedRuns params_not_signed:OnlyApprovedRuns description_not_signed:OnlyApprovedRuns added_is_signed:AddedDecidesNothing none:WitRuns none:WitRemoved"; do
+            cfg=${view%% *}
+            tlc -config "$cfg.cfg" OriginalsAndApprovals.tla
+            for pair in ${view#* }; do
+              m=${pair%%:*}; p=${pair##*:}
+              sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' "$cfg.cfg" > oa_check.cfg
+              printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> oa_check.cfg
+              expect_violation oa_check.cfg OriginalsAndApprovals.tla "$p" "$m" || exit 1
+            done
           done
         working-directory: formal
 

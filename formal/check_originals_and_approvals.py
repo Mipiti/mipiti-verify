@@ -1,0 +1,529 @@
+"""What a reader is shown, who is given access and what CI runs are
+OriginalsAndApprovals.tla.
+
+The module states the four decisions over ground truth (who made what);
+``OriginalsAndApprovalsProofs.tla`` proves their properties. This checker ties
+the shipped code to it. Every state of each view is built with real keys,
+ciphertexts and signatures, and the code's answer must be the module's:
+
+- **read**: ``reading.open_sealed_run`` decrypts exactly where ``Decrypts``
+  holds and shows exactly where ``Shows`` does, and ``reading.run_key_of``
+  answers a key to pass on exactly where ``PassesOn`` holds; signed by a key
+  the reader pins, and by a CI identity (whose certificate and signature
+  check are stood in for: nothing here reaches Sigstore);
+- **prove**: ``reading.inner_statement`` and ``originals.check_text`` take a
+  text exactly where ``Proves`` holds;
+- **give**: ``Seal``, and the lock ``readers add`` and ``share`` make once the
+  reader's line is read from a real repository's default branch;
+- **admit**: ``Checkout.admit`` over every field of a check, what the server
+  adds, who approved what, and who is listed.
+
+Then regressions of the code, each of which must be caught.
+
+Run from the repository root: ``python formal/check_originals_and_approvals.py``.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import itertools
+import json
+import subprocess
+import sys
+import tempfile
+import types
+from functools import lru_cache
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from cryptography.hazmat.primitives import serialization  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import ec, mlkem  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
+
+from mipiti_verify import approvals as A  # noqa: E402
+from mipiti_verify import checkout as C  # noqa: E402
+from mipiti_verify import originals as O  # noqa: E402
+from mipiti_verify import privacy_cli as P  # noqa: E402
+from mipiti_verify import reading as R  # noqa: E402
+from mipiti_verify.customer_dsse_signer import _bundle, build_statement_bytes  # noqa: E402
+from mipiti_verify.customer_dsse_verifier import key_fingerprint  # noqa: E402
+from mipiti_verify.runner import compute_content_hash  # noqa: E402
+
+OWN, EVE, NO_ONE = "own", "eve", "no_one"
+MAKERS, RUNS = (OWN, EVE, NO_ONE), ("r1", "r2")
+ASKED, WANTED, TIER = "r1", "a", 2
+GENUINE = (OWN, ASKED, WANTED)
+RUN_KEYS = tuple(itertools.product(MAKERS, RUNS))
+REPO = {OWN: "https://github.com/acme/app", EVE: "https://github.com/eve/app"}
+#: TLC's distinct states at each view's constants.
+STATES = {"read": 273_312, "prove": 1200, "give": 27, "admit": 6144}
+
+
+# --- the module, transcribed -----------------------------------------------------------
+
+def texts(results):
+    return tuple(itertools.product(MAKERS, RUNS, results))
+
+
+def served_space(results):
+    """``(outBy, outRun, commit, named, via, key, cipher)``."""
+    for by, run in itertools.product(MAKERS, RUNS):
+        rows = [((OWN, run), (OWN, run, WANTED))] if by == OWN \
+            else itertools.product(RUN_KEYS, texts(results))
+        for (commit, named), via, key, cipher in itertools.product(
+                list(rows), ("run", "share"), RUN_KEYS, texts(results)):
+            yield by, run, commit, named, via, key, cipher
+
+
+def statement_space(results):
+    """``(by, run, result, text)``."""
+    for by, run, res in itertools.product(MAKERS, RUNS, results):
+        for text in ([(OWN, run, res)] if by == OWN else texts(results)):
+            yield by, run, res, text
+
+
+def trusted(s):
+    return s[0] == OWN and s[1] == ASKED
+
+
+def passes_on(s):
+    return trusted(s) and s[4] == "run" and s[5] == s[2]
+
+
+def decrypts(s):
+    _, _, commit, named, via, key, cipher = s
+    return trusted(s) and (via == "share" or key == commit) and cipher == named \
+        and cipher[:2] == key
+
+
+def proves(i, text):
+    return i == (OWN, ASKED, WANTED, text)
+
+
+def shows(s, i):
+    return decrypts(s) and proves(i, s[6])
+
+
+STANDINGS = ("whole", "results", "none")
+
+
+def gives(act, reviewed):
+    return reviewed != "none" if act == "share" else reviewed == "whole"
+
+
+def check_space():
+    works = tuple(itertools.product((0, 1), repeat=4))
+    listed = ((), ("k1",), ("k2",), ("k1", "k2"))
+    return itertools.product(works, (0, 1), ("k1", "k2", NO_ONE), works, listed)
+
+
+def runs(c):
+    work, _added, by, over, listed = c
+    return by in listed and over == work
+
+
+# --- the world the code is given -------------------------------------------------------
+
+READER = mlkem.MLKEM1024PrivateKey.generate()
+DANA = O.Reader("dana", READER.public_key().public_bytes_raw())
+OTHER = O.Reader("other", mlkem.MLKEM1024PrivateKey.generate().public_key().public_bytes_raw())
+SIGNING = {who: ec.generate_private_key(ec.SECP256R1()) for who in (OWN, EVE)}
+RUN_KEY = {k: hashlib.sha256(repr(k).encode()).digest() for k in RUN_KEYS}
+CTX = {run: O.context(model_id="m1", repo="acme/app", commit=c * 40, run=n, seal=n * 32)
+       for run, c, n in (("r1", "c", "1"), ("r2", "d", "2"))}
+
+
+def _pem(who):
+    return SIGNING[who].public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+
+
+PINNED = key_fingerprint(_pem(OWN))
+
+
+def context_of(key):
+    """The context a maker's key and ciphertexts are bound to. Whoever is not
+    the repository's CI writes the one the reader asks for."""
+    by, run = key[:2]
+    return CTX[run] if by == OWN else CTX[ASKED]
+
+
+@lru_cache(None)
+def text_of(text):
+    return O.Text(hashlib.sha256(b"salt" + repr(text).encode()).digest(),
+                  json.dumps({"reasoning": "/".join(text)}))
+
+
+@lru_cache(None)
+def ciphertext(text):
+    ctx, held = context_of(text), text_of(text)
+    data = json.dumps({"salt": base64.b64encode(held.salt).decode(), "text": held.text})
+    return O._encrypt(O.result_key(RUN_KEY[text[:2]], ctx, text[2], TIER), data.encode(),
+                      O._bytes(ctx, text[2], str(TIER)))
+
+
+@lru_cache(None)
+def locked(via, key):
+    ctx = context_of(key)
+    return O.lock(RUN_KEY[key], DANA, ctx) if via == "run" \
+        else O.share(RUN_KEY[key], ctx, [(WANTED, TIER)], DANA)
+
+
+def signed(who, payload, commit, route):
+    """``payload`` signed by ``who``; by nobody, a signature that names the
+    repository's own key or identity and does not verify."""
+    if route == "sigstore":
+        return json.dumps({"by": who, "commit": commit, "payload": payload.decode()})
+    if who != NO_ONE:
+        return _bundle(SIGNING[who], payload, None)
+    return json.dumps({**json.loads(_bundle(SIGNING[EVE], payload, None)),
+                       "public_key_pem": _pem(OWN)})
+
+
+@lru_cache(None)
+def inner_bundle(i, route):
+    by, run, res, text = i
+    ctx = CTX[run]
+    predicate = O.statement_predicate(ctx, [[res, TIER, text_of(text).hash(ctx, res, TIER)]])
+    payload = json.dumps({
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [{"name": "originals",
+                     "digest": {"sha256": O.predicate_hash(predicate).split(":", 1)[1]}}],
+        "predicateType": O.PREDICATE_TYPE, "predicate": predicate}).encode()
+    return signed(by, payload, ctx["commit"], route)
+
+
+@lru_cache(None)
+def inner_ciphertext(i, commit, route):
+    ctx = context_of(commit)
+    return O._encrypt(O.signature_key(RUN_KEY[commit], ctx), inner_bundle(i, route).encode(),
+                      O._bytes(ctx, "signature"))
+
+
+@lru_cache(None)
+def outer(by, run, commit, named, i, route):
+    """The signed rows, as the server serves the run."""
+    ctx = CTX[run]
+    rows = [{"assertion_id": WANTED, "tier": TIER, "result": "pass", "original": {
+        "seal": ctx["seal"], "commitment": O.commitment(RUN_KEY[commit], context_of(commit)),
+        "sha256": hashlib.sha256(ciphertext(named)).hexdigest(),
+        "signature_sha256": hashlib.sha256(inner_ciphertext(i, commit, route)).hexdigest()}}]
+    content_hash = compute_content_hash([], rows)
+    bundle = signed(by, build_statement_bytes(
+        model_id=ctx["model_id"], tier=TIER, content_hash=content_hash,
+        pipeline={"commit_sha": ctx["commit"]}, assertions=[], results=rows),
+        ctx["commit"], route)
+    return {"sigstore_bundle": bundle} if route == "sigstore" \
+        else {"dsse_bundle": bundle, "content_hash": content_hash}
+
+
+def b64(data):
+    return base64.b64encode(data).decode()
+
+
+def sealed(s, i, route):
+    by, run, commit, named, via, key, cipher = s
+    return {"context": CTX[ASKED], "locks": [locked(via, key)],
+            "originals": [{"assertion_id": WANTED, "tier": TIER,
+                           "ciphertext": b64(ciphertext(cipher))}],
+            "signature": b64(inner_ciphertext(i, commit, route)),
+            "run": outer(by, run, commit, named, i, route)}
+
+
+class Verifier:
+    """Stands for Sigstore: a bundle verifies where somebody signed it."""
+
+    def verify_dsse(self, bundle, policy):
+        if bundle.signing_certificate["by"] == NO_ONE:
+            raise ValueError("no such signature")
+        return "application/vnd.in-toto+json", bundle.payload
+
+
+@contextlib.contextmanager
+def _certificates():
+    from sigstore.models import Bundle
+
+    from mipiti_verify import seen_locations as S
+
+    def load(text):
+        held = json.loads(text)
+        return types.SimpleNamespace(signing_certificate=held, payload=held["payload"].encode())
+
+    def extension(cert, oid):
+        return REPO[cert["by"]] if oid == S._OID_SOURCE_REPO_URI else cert["commit"]
+
+    with patch.object(Bundle, "from_json", load), patch.object(S, "_extension", extension):
+        yield
+
+
+def _asked(route):
+    return {"repo": REPO[OWN], "pinned": PINNED if route == "dsse" else "",
+            "verifier": Verifier() if route == "sigstore" else None}
+
+
+# --- the code's answers ----------------------------------------------------------------
+
+def _shown(s, i, route):
+    got = R.open_sealed_run(sealed(s, i, route), READER, **_asked(route))
+    if len(got) != 1:
+        return f"{len(got)} results"
+    if got[0].original is None:
+        return False
+    return got[0].original == text_of(s[6]).original or "another text"
+
+
+@contextlib.contextmanager
+def _inner_ignored():
+    """The outer half alone: what is decrypted."""
+    with patch.object(R, "open_signature", lambda *a: ""), \
+            patch.object(R, "inner_statement", lambda *a, **k: {}), \
+            patch.object(R, "check_text", lambda *a: None):
+        yield
+
+
+GENUINE_INNER = (OWN, ASKED, WANTED, GENUINE)
+
+
+def _passed_on(s, route):
+    body = sealed(s, GENUINE_INNER, route)
+    try:
+        rows = R.signed_rows(body["run"], body["context"], **_asked(route))
+        return R.run_key_of(body, rows, READER) == RUN_KEY[s[5]] or "another key"
+    except O.OriginalsError:
+        return False
+
+
+def check_read(route):
+    for s in served_space((WANTED,)):
+        with _inner_ignored():
+            got = _shown(s, GENUINE_INNER, route)
+        if got != decrypts(s):
+            yield f"read/{route} {s}: decrypted={got}, the module {decrypts(s)}"
+        if s[4] == "run" and s[6] == GENUINE and (got := _passed_on(s, route)) != passes_on(s):
+            yield f"read/{route} {s}: passed on={got}, the module {passes_on(s)}"
+        # Every inner signature where the rows are the CI's own, whose guards
+        # let it be reached; the genuine one everywhere.
+        for i in (statement_space((WANTED,)) if s[0] == OWN else (GENUINE_INNER,)):
+            if (got := _shown(s, i, route)) != shows(s, i):
+                yield f"read/{route} {s} {i}: shown={got}, the module {shows(s, i)}"
+
+
+def check_prove(route):
+    for i, text in itertools.product(statement_space(("a", "b")), texts(("a", "b"))):
+        try:
+            statement = R.inner_statement(inner_bundle(i, route), CTX[ASKED], **_asked(route))
+            R.check_text(statement, CTX[ASKED], WANTED, TIER, text_of(text))
+            got = True
+        except O.OriginalsError:
+            got = False
+        if got != proves(i, text):
+            yield f"prove/{route} {i} {text}: taken={got}, the module {proves(i, text)}"
+
+
+def _list(standing):
+    line = O.reader_line("dana", DANA.public)
+    return O.reader_line("other", OTHER.public) + "\n" + {
+        "whole": line, "results": f"{line} {O.RESULTS_ONLY}", "none": ""}[standing] + "\n"
+
+
+def _git(root, *args):
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                    "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+
+@lru_cache(None)
+def _repository(reviewed, working):
+    """A checkout whose origin's default branch lists ``reviewed``, and whose
+    own branch and working tree list ``working``."""
+    top = Path(tempfile.mkdtemp(prefix="originals-"))
+    root = top / "work"
+    (root / ".mipiti").mkdir(parents=True)
+    readers = root / O.READERS_FILE
+    _git(top, "init", "-q", "--bare", "-b", "main", str(top / "origin.git"))
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "remote", "add", "origin", str(top / "origin.git"))
+    for text, branch in ((_list(reviewed), "main"), (_list(working), "mine")):
+        readers.write_text(text)
+        _git(root, "checkout", "-q", "-B", branch)
+        _git(root, "add", "-A")
+        _git(root, "commit", "-q", "--allow-empty", "-m", "readers")
+        _git(root, "push", "-q", "origin", branch)
+    return root
+
+
+def _given(act, reviewed, working):
+    ctx, key = CTX[ASKED], RUN_KEY[(OWN, ASKED)]
+    try:
+        if act == "seal":
+            seal = O.Seal(ctx, O.parse_readers(_list(reviewed)))
+            seal.add(WANTED, TIER, {"reasoning": "x"})
+            _, body = seal.close(json.dumps)
+            return any(e["key_id"] == DANA.key_id for e in body["locks"])
+        opening = object.__new__(P._Opening)
+        opening.checkout = C.Checkout(_repository(reviewed, working))
+        opening.repo = "github.com/acme/app"
+        with patch.object(P, "repo_identity", lambda root: opening.repo):
+            reader = opening.reader("dana")
+        entry = O.lock(key, reader, ctx) if act == "add" \
+            else O.share(key, ctx, [(WANTED, TIER)], reader)
+        return entry["key_id"] == DANA.key_id
+    except (O.OriginalsError, P.Refused):
+        return False
+
+
+def check_give():
+    for act, reviewed, working in itertools.product(("seal", "add", "share"), STANDINGS,
+                                                    STANDINGS):
+        if (got := _given(act, reviewed, working)) != gives(act, reviewed):
+            yield (f"give {act} reviewed={reviewed} working={working}: given={got}, the module "
+                   f"{gives(act, reviewed)}")
+
+
+APPROVERS = {k: Ed25519PrivateKey.generate() for k in ("k1", "k2", NO_ONE)}
+LISTED = {k: A.Approver(k, APPROVERS[k].public_key().public_bytes_raw()) for k in ("k1", "k2")}
+_APPROVALS: dict = {}
+
+
+def _work(work, added=0):
+    model, type_, params, description = work
+    held = {"name": f"f{params}", **({"target_content": "served"} if added else {})}
+    return f"m{model}", ("function_exists", "class_exists")[type_], held, f"d{description}"
+
+
+def _approval(by, over):
+    if (by, over) not in _APPROVALS:
+        _APPROVALS[by, over] = A.approve(APPROVERS[by], *_work(over))
+    return _APPROVALS[by, over]
+
+
+def check_admit():
+    keys = types.SimpleNamespace(open_params=lambda type_, params: params)
+    for c in check_space():
+        work, added, by, over, listed = c
+        model, type_, params, description = _work(work, added)
+        # Approved by nobody: with no approval, or a signature under a listed
+        # key's name that it did not make.
+        offered = [_approval(by, over)] if by != NO_ONE else ["", ".".join(
+            ["v1", LISTED["k1"].key_id, _approval(by, over).split(".")[2]])]
+        for approval in offered:
+            here = object.__new__(C.Checkout)
+            here.__dict__.update(approvers=[LISTED[k] for k in listed], keys=keys)
+            got = here.admit(model, {"type": type_, "params": params, "approval": approval,
+                                     "description": description})[0] is not None
+            if got != runs(c):
+                yield f"admit {c}: run={got}, the module {runs(c)}"
+
+
+def problems():
+    for route in ("dsse", "sigstore"):
+        yield from check_read(route)
+        yield from check_prove(route)
+    yield from check_give()
+    yield from check_admit()
+
+
+# --- regressions -----------------------------------------------------------------------
+
+def _any_signer(real):
+    """Takes whatever key the bundle carries for the one the reader pins."""
+    def wrapped(first, ctx, *, repo, pinned="", verifier=None):
+        bundle = first.get("dsse_bundle") if isinstance(first, dict) else first
+        return real(first, ctx, repo=repo, verifier=verifier,
+                    pinned=key_fingerprint(json.loads(bundle)["public_key_pem"]))
+    return wrapped
+
+
+def _unhashed(key, aad, body, sha256, what, *, _real=O._decrypt):
+    return _real(key, aad, body, hashlib.sha256(base64.b64decode(body)).hexdigest(), what)
+
+
+def _uncommitted(locks, private, ctx, committed):
+    return O._unlock(O._mine(locks, private, "run")[0], private, ctx, "run")
+
+
+def _any_run(statement, ctx, aid, tier, text, *, _real=O.check_text):
+    own = {k: statement["predicate"][k] for k in O.CONTEXT_FIELDS}
+    return _real(statement, own, aid, tier, text)
+
+
+def _any_result(statement, ctx, aid, tier, text, *, _real=O.check_text):
+    named = statement["predicate"]["originals"][0][0]
+    return _real(statement, ctx, named, tier, text)
+
+
+def _whole(line, where, *, _real=O._parse_reader):
+    got = _real(line, where)
+    return O.Reader(got.name, got.public, False)
+
+
+def _without(position):
+    """An approval that leaves one part of a check unsigned."""
+    def signed_bytes(*work, _real=A.signed_bytes):
+        blank = ("", "", {}, "")[position]
+        return _real(*(blank if n == position else w for n, w in enumerate(work)))
+    return signed_bytes
+
+
+def _anyone(approval, approvers, *work, _real=A.problem):
+    return _real(approval, list(LISTED.values()), *work)
+
+
+#: What a regression replaces, and the check that must catch it.
+REGRESSIONS = {
+    "signer_unchecked": (R, "signed_rows", _any_signer(R.signed_rows),
+                         lambda: check_read("dsse")),
+    "hash_unchecked": (O, "_decrypt", _unhashed, lambda: check_read("dsse")),
+    "commitment_unchecked": (R, "open_run_key", _uncommitted, lambda: check_read("dsse")),
+    "inner_unchecked": (R, "check_text", lambda *a: None, lambda: check_prove("dsse")),
+    "inner_signer_unchecked": (R, "inner_statement", _any_signer(R.inner_statement),
+                               lambda: check_prove("dsse")),
+    "inner_run_unchecked": (R, "check_text", _any_run, lambda: check_prove("dsse")),
+    "inner_result_unchecked": (R, "check_text", _any_result, lambda: check_prove("dsse")),
+    "list_from_working_tree": (P, "committed_readers", lambda root: C.Checkout(root).readers,
+                               check_give),
+    "share_unlisted": (P, "committed_readers", lambda root: [DANA], check_give),
+    "results_only_ignored": (O, "_parse_reader", _whole, check_give),
+    "unapproved_runs": (C, "problem", lambda *a: "", check_admit),
+    "approver_unlisted": (C, "problem", _anyone, check_admit),
+    "model_not_signed": (A, "signed_bytes", _without(0), check_admit),
+    "type_not_signed": (A, "signed_bytes", _without(1), check_admit),
+    "params_not_signed": (A, "signed_bytes", _without(2), check_admit),
+    "description_not_signed": (A, "signed_bytes", _without(3), check_admit),
+    "added_is_signed": (A, "SERVER_PARAMS", frozenset(), check_admit),
+}
+
+
+def main() -> int:
+    counts = {
+        "read": sum(1 for _ in served_space((WANTED,)))
+        * sum(1 for _ in statement_space((WANTED,))),
+        "prove": sum(1 for _ in statement_space(("a", "b"))) * len(texts(("a", "b"))),
+        "give": 3 * len(STANDINGS) ** 2,
+        "admit": sum(1 for _ in check_space())}
+    found = [f"the {view} view has {n} states here, {STATES[view]} in the module"
+             for view, n in counts.items() if n != STATES[view]]
+    caught = 0
+    with _certificates():
+        found += itertools.islice(problems(), 40)
+        for name, (where, attribute, replacement, check) in REGRESSIONS.items():
+            _APPROVALS.clear()
+            with patch.object(where, attribute, replacement):
+                if next(iter(check()), None):
+                    caught += 1
+                else:
+                    found.append(f"regression {name} was not caught")
+    print(f"originals and approvals: {counts}, {caught}/{len(REGRESSIONS)} regressions caught, "
+          f"{len(found)} problems")
+    for p in found[:40]:
+        print("  " + p)
+    if not found:
+        print("READING, GIVING ACCESS AND APPROVALS ARE THE MODULE")
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
