@@ -3738,6 +3738,26 @@ def _commitments_summary_lines(report) -> list[str]:
     return lines
 
 
+def _ties_line(report) -> str:
+    """How many assertions are filed as the customer's side approved them."""
+    line = (f"  {len(report.confirmed)}/{report.total} assertion(s) are filed under what a "
+            "verified run shows they were approved for, its text unchanged")
+    if report.unseen:
+        line += f"; for {len(report.unseen)} no verified run here signs an approval"
+    return line
+
+
+def _render_ties(report) -> None:
+    """Render what each assertion was approved as evidence for
+    (``evidence_ties``), beside where the package files it."""
+    from rich.markup import escape
+
+    console.print("\n[bold]Evidence as approved (what each check was approved for)[/bold]")
+    console.print(_ties_line(report))
+    for f in report.differing:
+        console.print(f"  [yellow]{escape(f'{f.assertion_id}: {f.problem}')}[/yellow]")
+
+
 def _behavioural_summary_lines(report) -> list[str]:
     """The summary output's account of the group decisions: how many each
     source decided, and how their certificates and proofs fared."""
@@ -4288,8 +4308,10 @@ def _verify_run_sigstore_bundle(
     expected_issuer: str | None,
     sigstore_tuf_url: str | None,
     sigstore_trust_config_path: str | None,
+    signed: list | None = None,
 ) -> tuple[bool, str]:
-    """Verify one contributing run's Sigstore bundle.
+    """Verify one contributing run's Sigstore bundle. The predicate of one
+    that verifies is added to ``signed``.
 
     Same trust chain as the package-level bundle path: Fulcio cert
     chain, Rekor inclusion proof, DSSE signature, plus the auditor's
@@ -4365,6 +4387,8 @@ def _verify_run_sigstore_bundle(
                 "bundle_bind_hash — the bundle was signed over a different "
                 "value than the run entry claims",
             )
+        if signed is not None:
+            signed.append(statement.get("predicate"))
         return (True, "")
     except Exception as e:
         return (False, str(e))
@@ -4501,8 +4525,10 @@ def _workspace_pq_pin_failure(ci: dict, results_hash: str, pin: str) -> str:
 
 
 def _contributing_dsse_failure(rci: dict, bundle_raw: str, results_hash: str,
-                               expected_customer_key_path: str, workspace_pq_pin: str) -> str:
-    """Why a contributing customer DSSE run fails, or ``""``: its bundle
+                               expected_customer_key_path: str, workspace_pq_pin: str,
+                               signed: list | None = None) -> str:
+    """Why a contributing customer DSSE run fails, or ``""``, its predicate
+    then added to ``signed``: its bundle
     verified as the latest run's is (``verify_customer_dsse_bundle``)
     against the auditor-pinned customer key, the Statement bound to the
     run's ``bundle_bind_hash`` (else its results hash), its ML-DSA-87
@@ -4531,11 +4557,13 @@ def _contributing_dsse_failure(rci: dict, bundle_raw: str, results_hash: str,
     if not isinstance(bind_hash, str) or not bind_hash:
         bind_hash = results_hash
     try:
-        verify_customer_dsse_bundle(bundle_raw, content_hash=bind_hash,
-                                    expected_fingerprint=expected_fp,
-                                    expected_pq_fingerprint=workspace_pq_pin or "")
+        verified = verify_customer_dsse_bundle(
+            bundle_raw, content_hash=bind_hash, expected_fingerprint=expected_fp,
+            expected_pq_fingerprint=workspace_pq_pin or "")
     except CustomerDsseVerificationError as e:
         return f"customer DSSE bundle failed to verify ({e})."
+    if signed is not None:
+        signed.append(verified.predicate)
     return ""
 
 
@@ -4574,9 +4602,11 @@ def _verify_contributing_runs(
     pq_trust=None,
     workspace_pq_pin: str = "",
     expected_customer_key_path: str = "",
+    signed: list | None = None,
 ) -> dict:
     """Verify each ``contributing_runs`` entry independently and
     reconstruct the report's verification state from the verified runs.
+    What the customer's side signed in each is added to ``signed``.
 
     A customer DSSE run (``key_source`` ``customer_dsse``, or a
     ``dsse_bundle`` present) is verified as the latest run's is: its bundle
@@ -4812,7 +4842,8 @@ def _verify_contributing_runs(
             dsse_raw = ""
         if not tamper and (rci.get("key_source") == "customer_dsse" or dsse_raw):
             dsse_failure = _contributing_dsse_failure(
-                rci, dsse_raw, results_hash, expected_customer_key_path, workspace_pq_pin)
+                rci, dsse_raw, results_hash, expected_customer_key_path, workspace_pq_pin,
+                signed)
             if dsse_failure:
                 tamper = True
                 notes.append((dsse_failure, _HINT_RUN_TAMPER))
@@ -4848,6 +4879,7 @@ def _verify_contributing_runs(
                     expected_issuer,
                     sigstore_tuf_url,
                     sigstore_trust_config_path,
+                    signed,
                 )
                 if ok:
                     sigstore_ok = True
@@ -5979,7 +6011,9 @@ def _audit_impl(
     # but couldn't verify) — those are different states and conflating them
     # makes a clean Sigstore audit look broken.
     content_anchored_in_sigstore = False
-
+    # The predicates the customer's side signed, of every run whose signature
+    # verified here (``evidence_ties``).
+    signed_predicates: list = []
 
     # --- Provenance ---
     console.print("\n[bold]Provenance (Sigstore)[/bold]")
@@ -6298,6 +6332,7 @@ def _audit_impl(
                             if bb_pq_failure:
                                 raise ValueError(f"bundle binding's {bb_pq_failure}")
                         provenance_verified = True
+                        signed_predicates.append(statement.get("predicate"))
                         console.print("  Bundle signature: [green]VERIFIED[/green]")
                         console.print("  Rekor inclusion:  [green]VERIFIED[/green] (Merkle proof checked)")
                         if bundle_bind_signature:
@@ -6853,6 +6888,7 @@ def _audit_impl(
                     expected_pq_fingerprint=expected_workspace_pq_fingerprint or "",
                 )
                 content_verified = True
+                signed_predicates.append(result.predicate)
                 console.print(
                     f"  Pinned key fp:   {expected_fp}"
                 )
@@ -7477,6 +7513,7 @@ def _audit_impl(
             pq_trust=pq_trust,
             workspace_pq_pin=expected_workspace_pq_fingerprint or "",
             expected_customer_key_path=expected_customer_key_path or "",
+            signed=signed_predicates,
         )
         if run_prov["failed"]:
             has_failure = True
@@ -7488,6 +7525,18 @@ def _audit_impl(
             "  [yellow]The report discloses run-level provenance but "
             "embeds no contributing runs.[/yellow]"
         )
+
+    # --- What the evidence was approved for ---
+    # Each assertion as the package files it, against the approvals the
+    # verified runs signed. A difference is a caveat, not a failure: a control
+    # is merged or refined for good reasons, and the check still passed.
+    from rich.markup import escape
+
+    from .evidence_ties import check as _ties_check
+
+    ties_report = _ties_check(pkg, signed_predicates)
+    if ties_report is not None:
+        _render_ties(ties_report)
 
     # --- Composition (recursive-tree effective view) ---
     # Additive section emitted by post-#835 backends when
@@ -7881,6 +7930,17 @@ def _audit_impl(
                 if row["status"] == _RUN_STATUS_VERIFIED:
                     for message, hint, _style in row["notes"]:
                         render.caveat(message, hint)
+        if ties_report is not None and ties_report.differing:
+            render.caveat(
+                f"{len(ties_report.differing)} assertion(s) are filed as evidence for "
+                "something other than what the customer's side approved them for, or its "
+                "text changed since: "
+                + escape("; ".join(f"{f.assertion_id} {f.problem}"
+                                   for f in ties_report.differing[:10]))
+                + ("; …" if len(ties_report.differing) > 10 else ""),
+                "Read each beside its control. 'mipiti-verify approve' lists them for the "
+                "repository's approvers.",
+            )
         if behavioural_report is not None:
             for tool, why in sorted(behavioural_report.tools_missing.items()):
                 render.caveat(f"Certificates and proofs not re-checked here: {why}.")
@@ -8106,6 +8166,9 @@ def _audit_impl(
             console.print("\n[bold]Declared controls[/bold]")
             for line in _commitments_summary_lines(commitments_report):
                 console.print(line)
+        if ties_report is not None and ties_report.total:
+            console.print("\n[bold]Evidence as approved[/bold]")
+            console.print(_ties_line(ties_report))
         if isinstance(comp_raw, dict):
             _render_composition_summary(comp_raw)
         evidence_detail = render.take_saved()

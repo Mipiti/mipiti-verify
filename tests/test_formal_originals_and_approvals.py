@@ -17,5 +17,5 @@ def test_the_shipped_code_is_the_module():
         cwd=ROOT, capture_output=True, text=True, timeout=600,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "17/17 regressions caught, 0 problems" in result.stdout, result.stdout
-    assert "READING, GIVING ACCESS AND APPROVALS ARE THE MODULE" in result.stdout
+    assert "23/23 regressions caught, 0 problems" in result.stdout, result.stdout
+    assert "READING, GIVING ACCESS, APPROVALS AND FILING ARE THE MODULE" in result.stdout

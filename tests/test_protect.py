@@ -7,7 +7,7 @@ import json
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from mipiti_verify.approvals import Approver, problem
+from mipiti_verify.approvals import Approver, Tie, problem, text_hash, tie_of
 from mipiti_verify.code_refs import PathKey, PathKeys, RefError
 from mipiti_verify.file_access import digest_lines
 from mipiti_verify.protect import (
@@ -25,6 +25,8 @@ OTHER = PathKeys((PathKey(b"x" * 64),))
 PRIVATE = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
 APPROVERS = [Approver("a", PRIVATE.public_key().public_bytes_raw())]
 FILES = {"src/auth.py", "README.md", "Makefile"}
+FOR = {"id": "CTRL-01", "text": "Logins check the password."}
+TIE = Tie("CTRL-01", text_hash(FOR["text"]))
 
 
 @pytest.fixture
@@ -46,7 +48,7 @@ def _seal(value, root, **more):
 
 
 def test_assertions_are_encrypted_and_approved_for_their_model(root):
-    sent = {"model_id": "m1", "assertions": [
+    sent = {"model_id": "m1", "evidence_for": FOR, "assertions": [
         {"type": "function_exists", "params": {"file": "src/auth.py", "name": "login"},
          "description": "login checks the password", "covers": ["C1"]}]}
     got = _seal(sent, root)
@@ -54,11 +56,21 @@ def test_assertions_are_encrypted_and_approved_for_their_model(root):
     assert "src/auth.py" not in json.dumps(got) and a["covers"] == ["C1"]
     assert problem(a["approval"], APPROVERS, "m1", a["type"], a["params"],
                    a["description"]) == ""
-    assert _seal(got, root) == got
+    # What it is evidence for is signed, and not sent.
+    assert tie_of(a["approval"]) == TIE and "evidence_for" not in got
+    assert _seal({**got, "evidence_for": FOR}, root) == got
+    bare = {"evidence_for": FOR, "assertions": sent["assertions"]}
     with pytest.raises(RefError, match="approved for one model"):
-        _seal({"assertions": sent["assertions"]}, root)
-    assert _seal({"assertions": sent["assertions"]}, root, model_id="m1") == {
-        "assertions": got["assertions"]}
+        _seal(bare, root)
+    assert _seal(bare, root, model_id="m1") == {"assertions": got["assertions"]}
+
+
+@pytest.mark.parametrize("named", [None, {}, {"text": "x"}, "CTRL-01"])
+def test_an_assertion_that_names_nothing_it_is_evidence_for_is_refused(root, named):
+    sent = {"model_id": "m1", "evidence_for": named, "assertions": [
+        {"type": "file_exists", "params": {"file": "src/auth.py"}, "description": "there"}]}
+    with pytest.raises(RefError, match="evidence_for"):
+        _seal(sent, root)
 
 
 def test_a_key_is_asked_for_only_where_the_request_needs_it(root):
@@ -148,9 +160,11 @@ def test_a_word_is_a_file_only_where_the_repository_holds_it():
 def _served():
     return [
         {"ref": "assertion:a1", "etag": "1", "kind": "assertion", "type": "file_exists",
-         "params": {"file": "src/auth.py"}, "description": "there"},
+         "params": {"file": "src/auth.py"}, "description": "there",
+         "subject": "CTRL-01", "subject_text": FOR["text"]},
         {"ref": "assertion:a2", "etag": "2", "kind": "assertion", "type": "file_exists",
-         "params": {"file": KEYS.seal_path("README.md")}, "description": "there"},
+         "params": {"file": KEYS.seal_path("README.md")}, "description": "there",
+         "subject": "CTRL-02", "subject_text": ""},
         {"ref": "component:c1", "etag": "3", "kind": "path", "value": "src"},
         {"ref": "component:c2", "etag": "4", "kind": "path", "value": KEYS.seal_path("src")},
         {"ref": "span:s1", "etag": "5", "kind": "cite", "path": "src/auth.py", "lines": [1, 2],
@@ -161,8 +175,10 @@ def _served():
 def test_a_model_is_protected_whole_and_only_where_something_changes():
     items = read_items(_served(), KEYS, "m1", PRIVATE)
     assert [i.shown for i in items[:5]] == [
-        {"type": "file_exists", "params": {"file": "src/auth.py"}, "description": "there"},
-        {"type": "file_exists", "params": {"file": "README.md"}, "description": "there"},
+        {"type": "file_exists", "params": {"file": "src/auth.py"}, "description": "there",
+         "evidence for": "CTRL-01: Logins check the password."},
+        {"type": "file_exists", "params": {"file": "README.md"}, "description": "there",
+         "evidence for": "CTRL-02"},
         {"path": "src"}, {"path": "src"},
         {"path": "src/auth.py", "lines": "1-2", "digest": "0" * 64}]
     assert "does not open" in items[5].problem and not items[5].now
@@ -172,10 +188,17 @@ def test_a_model_is_protected_whole_and_only_where_something_changes():
     assert "src" not in json.dumps([{k: v for k, v in c.items() if k != "ref"} for c in sent])
     assert problem(sent[0]["approval"], APPROVERS, "m1", "file_exists", sent[0]["params"],
                    "there") == ""
+    assert tie_of(sent[0]["approval"]) == TIE
     assert sent[1]["value"] == KEYS.seal_path("src")
     # Approving takes the unapproved one too, though nothing of it is clear.
     more = changes(read_items(_served(), KEYS, "m1", PRIVATE, lambda s: True))
     assert "assertion:a2" in [c["ref"] for c in more]
+
+
+def test_an_assertion_the_server_files_under_nothing_is_not_approved():
+    held = {k: v for k, v in _served()[0].items() if not k.startswith("subject")}
+    (item,) = read_items([held], KEYS, "m1", PRIVATE)
+    assert "evidence for" in item.problem and not item.now
 
 
 @pytest.mark.parametrize("held,here", [
@@ -193,7 +216,7 @@ def test_a_model_is_protected_whole_and_only_where_something_changes():
     ({"kind": "assertion", "type": "file_exists",
       "params": {"file": KEYS.seal_path("gone.py")}}, True)])
 def test_what_names_no_repository_is_taken_only_where_it_names_a_file_here(held, here):
-    served = {"ref": "r", "etag": "1", **held}
+    served = {"ref": "r", "etag": "1", "subject": "CTRL-01", **held}
     (marked,) = read_items([{**served, "unplaced": True}], KEYS, "m1", PRIVATE, lambda s: True,
                            lambda: frozenset(FILES))
     assert bool(marked.now) is here and bool(marked.problem) is not here

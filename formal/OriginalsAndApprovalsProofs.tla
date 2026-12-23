@@ -48,18 +48,30 @@ LEMMA AddedLemma ==
     \A c \in Checks, v \in Values : Runs_(c) = Runs_([c EXCEPT !.added = v])
 BY DEF Checks, Runs_
 
-LEMMA DefaultLemma == DefaultGrant \in Grants /\ DefaultCheck \in Checks
-BY Domain DEF DefaultGrant, DefaultCheck, Grants, Standings, Checks, Work
+LEMMA FilingLemma ==
+    \A f \in FilingSpace : Confirms(f) => f.given = f.at /\ f.approved = f.held
+BY DEF FilingSpace, Ties, Confirms
+
+LEMMA DefaultLemma ==
+    DefaultGrant \in Grants /\ DefaultCheck \in Checks /\ DefaultFiling \in FilingSpace
+<1>1. DefaultGrant \in Grants /\ DefaultCheck \in Checks
+  BY Domain DEF DefaultGrant, DefaultCheck, Grants, Standings, Checks, Work
+<1>2. DefaultFiling \in FilingSpace
+  BY Domain DEF DefaultFiling, UnsetTie, FilingSpace, Ties, Makers
+<1> QED BY <1>1, <1>2
 
 Inv ==
     /\ TypeOK
     /\ OnlyAskedDecrypted /\ OnlyRunKeyPassedOn /\ ProvenAlone /\ ShownIsSigned
     /\ GenuineShown /\ OnlyListedGiven /\ OnlyApprovedRuns /\ AddedDecidesNothing
+    /\ ConfirmedAsApproved
 
 LEMMA TypeGives == TypeOK => Inv
-BY DecryptsLemma, PassesOnLemma, ProvesLemma, GenuineLemma, GivesLemma, AdmitLemma, AddedLemma
+BY DecryptsLemma, PassesOnLemma, ProvesLemma, GenuineLemma, GivesLemma, AdmitLemma, AddedLemma,
+   FilingLemma
    DEF Inv, TypeOK, OnlyAskedDecrypted, OnlyRunKeyPassedOn, ProvenAlone, ShownIsSigned,
-       Shows, GenuineShown, OnlyListedGiven, OnlyApprovedRuns, AddedDecidesNothing
+       Shows, GenuineShown, OnlyListedGiven, OnlyApprovedRuns, AddedDecidesNothing,
+       ConfirmedAsApproved
 
 LEMMA StepLemma == TypeOK /\ [Next]_vars => TypeOK'
 BY DEF TypeOK, Next, vars
@@ -72,6 +84,8 @@ LEMMA GiveInit == Init_give => TypeOK
 BY DefaultLemma, GenuineLemma DEF Init_give, TypeOK
 LEMMA AdmitInit == Init_admit => TypeOK
 BY DefaultLemma, GenuineLemma DEF Init_admit, TypeOK
+LEMMA FileInit == Init_file => TypeOK
+BY DefaultLemma, GenuineLemma DEF Init_file, TypeOK
 
 THEOREM ReadSafety == Spec_read => []Inv
 BY ReadInit, StepLemma, TypeGives, PTL DEF Spec_read
@@ -81,4 +95,6 @@ THEOREM GiveSafety == Spec_give => []Inv
 BY GiveInit, StepLemma, TypeGives, PTL DEF Spec_give
 THEOREM AdmitSafety == Spec_admit => []Inv
 BY AdmitInit, StepLemma, TypeGives, PTL DEF Spec_admit
+THEOREM FileSafety == Spec_file => []Inv
+BY FileInit, StepLemma, TypeGives, PTL DEF Spec_file
 =============================================================================

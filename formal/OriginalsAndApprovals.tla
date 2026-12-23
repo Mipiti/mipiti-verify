@@ -6,7 +6,7 @@
 (* reader's public key. It holds no signing key of the repository's CI, no *)
 (* reader's private key and no approver's key.                             *)
 (*                                                                         *)
-(* Four views, each its own specification over one variable:               *)
+(* Five views, each its own specification over one variable:               *)
 (*                                                                         *)
 (*  - read: one result's original as `reading.open_sealed_run` opens it:   *)
 (*    the outer signature over the run's rows, the run key it commits to   *)
@@ -16,7 +16,9 @@
 (*    (`reading.inner_statement`, `originals.check_text`);                 *)
 (*  - give: who a run key or a shared result is locked to (`Seal`,         *)
 (*    `readers add`, `share`);                                             *)
-(*  - admit: whether CI runs a check it is served (`Checkout.admit`).      *)
+(*  - admit: whether CI runs a check it is served (`Checkout.admit`);      *)
+(*  - file: whether an audit says evidence is filed as it was approved     *)
+(*    (`evidence_ties.check`, `approvals.tie_problem`).                    *)
 (*                                                                         *)
 (* Who made a thing is the ground truth (`by`); what it says it is of (a   *)
 (* run, a result) is written by its maker. A signature verifies under a    *)
@@ -122,15 +124,18 @@ Gives(g) ==
 
 (***************************************************************************)
 (* Admitting a check. Its work is the model, type, parameters and          *)
-(* description; `added` is what the server fills in by itself.             *)
+(* description, and what its approval says it is evidence for: a subject   *)
+(* and that subject's text. `added` is what the server says beside it: the *)
+(* parameters it fills in, and where it files the check now.               *)
 (***************************************************************************)
-Fields == {"model", "type", "params", "description"}
+Fields == {"model", "type", "params", "description", "subject", "text"}
 Work == [Fields -> Values]
 Checks == [work : Work, added : Values, by : Approvers \cup {NoOne}, over : Work,
            listed : SUBSET Approvers]
 
 NotSigned == [model |-> "model_not_signed", type |-> "type_not_signed",
-              params |-> "params_not_signed", description |-> "description_not_signed"]
+              params |-> "params_not_signed", description |-> "description_not_signed",
+              subject |-> "subject_not_signed", text |-> "text_not_signed"]
 Runs_(c) ==
     \/ M("unapproved_runs")
     \/ /\ c.by \in c.listed \/ (M("approver_unlisted") /\ c.by \in Approvers)
@@ -138,10 +143,31 @@ Runs_(c) ==
        /\ M("added_is_signed") => c.added = Unset
 
 (***************************************************************************)
+(* Filing evidence. A package files a check, whose own fields are `held`,  *)
+(* at a subject with its text now. A run signed a row for that check: its  *)
+(* fields, whether it ran, and what the approval beside it says it is for. *)
+(* `given` and `approved` are the ground truth: what a listed approver     *)
+(* approved and for what, which a run of the reader's own CI that ran it   *)
+(* had checked (OnlyApprovedRuns). Another's row says anything.            *)
+(***************************************************************************)
+Ties == [subject : Values, text : Values]
+FilingSpace ==
+    {f \in [at : Ties, held : Values, by : Makers, ran : BOOLEAN, row : Values,
+            said : Ties, given : Ties, approved : Values] :
+        f.by = Own /\ f.ran => f.said = f.given /\ f.row = f.approved}
+
+Confirms(f) ==
+    /\ f.by = Own \/ M("row_signer_unchecked")
+    /\ f.ran \/ M("not_run_counts")
+    /\ f.row = f.held \/ M("another_check_counts")
+    /\ f.said.subject = f.at.subject \/ M("subject_not_compared")
+    /\ f.said.text = f.at.text \/ M("text_not_compared")
+
+(***************************************************************************)
 (* The specifications: no step changes what was received.                  *)
 (***************************************************************************)
-VARIABLES served, inner, text, grant, check
-vars == <<served, inner, text, grant, check>>
+VARIABLES served, inner, text, grant, check, filing
+vars == <<served, inner, text, grant, check, filing>>
 
 GenuineServed == [outBy |-> Own, outRun |-> Asked, commit |-> [by |-> Own, run |-> Asked],
                   named |-> Genuine, via |-> "run", key |-> [by |-> Own, run |-> Asked],
@@ -150,29 +176,36 @@ GenuineInner == [by |-> Own, run |-> Asked, res |-> Wanted, text |-> Genuine]
 DefaultGrant == [act |-> "seal", reviewed |-> "whole", working |-> "whole"]
 DefaultCheck == [work |-> [f \in Fields |-> Unset], added |-> Unset, by |-> NoOne,
                  over |-> [f \in Fields |-> Unset], listed |-> {}]
+UnsetTie == [subject |-> Unset, text |-> Unset]
+DefaultFiling == [at |-> UnsetTie, held |-> Unset, by |-> Own, ran |-> TRUE, row |-> Unset,
+                  said |-> UnsetTie, given |-> UnsetTie, approved |-> Unset]
 
 Init_read ==
     /\ served \in ServedSpace /\ inner \in StatementSpace /\ text = served.cipher
-    /\ grant = DefaultGrant /\ check = DefaultCheck
+    /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing = DefaultFiling
 Init_prove ==
     /\ served = GenuineServed /\ inner \in StatementSpace /\ text \in Texts
-    /\ grant = DefaultGrant /\ check = DefaultCheck
+    /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing = DefaultFiling
 Init_give ==
     /\ served = GenuineServed /\ inner = GenuineInner /\ text = Genuine
-    /\ grant \in Grants /\ check = DefaultCheck
+    /\ grant \in Grants /\ check = DefaultCheck /\ filing = DefaultFiling
 Init_admit ==
     /\ served = GenuineServed /\ inner = GenuineInner /\ text = Genuine
-    /\ grant = DefaultGrant /\ check \in Checks
+    /\ grant = DefaultGrant /\ check \in Checks /\ filing = DefaultFiling
+Init_file ==
+    /\ served = GenuineServed /\ inner = GenuineInner /\ text = Genuine
+    /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing \in FilingSpace
 Next == UNCHANGED vars
 
 Spec_read  == Init_read  /\ [][Next]_vars
 Spec_prove == Init_prove /\ [][Next]_vars
 Spec_give  == Init_give  /\ [][Next]_vars
 Spec_admit == Init_admit /\ [][Next]_vars
+Spec_file  == Init_file  /\ [][Next]_vars
 
 TypeOK ==
     /\ served \in ServedSpace /\ inner \in StatementSpace /\ text \in Texts
-    /\ grant \in Grants /\ check \in Checks
+    /\ grant \in Grants /\ check \in Checks /\ filing \in FilingSpace
 
 (***************************************************************************)
 (* Properties.                                                             *)
@@ -203,6 +236,11 @@ OnlyApprovedRuns ==
 AddedDecidesNothing ==
     \A v \in Values : Runs_(check) = Runs_([check EXCEPT !.added = v])
 
+\* Evidence said to be filed as it was approved is that check, approved for
+\* that subject with the text the subject has now.
+ConfirmedAsApproved ==
+    Confirms(filing) => filing.given = filing.at /\ filing.approved = filing.held
+
 (***************************************************************************)
 (* Witnesses: each must be reachable (TLC finds it violated).              *)
 (***************************************************************************)
@@ -217,4 +255,9 @@ WitResultsOnly == ~(Gives(grant) /\ grant.reviewed = "results")
 WitRuns == ~Runs_(check)
 \* A check approved by a key since removed does not run.
 WitRemoved == ~(check.by \in Approvers /\ check.over = check.work /\ ~Runs_(check))
+\* Evidence is confirmed; and evidence that ran as approved, moved to another
+\* subject since, is not.
+WitConfirmed == ~Confirms(filing)
+WitMoved == ~(filing.by = Own /\ filing.ran /\ filing.row = filing.held
+              /\ filing.given.subject # filing.at.subject)
 =============================================================================

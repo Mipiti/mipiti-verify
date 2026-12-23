@@ -15,8 +15,12 @@ ciphertexts and signatures, and the code's answer must be the module's:
   text exactly where ``Proves`` holds;
 - **give**: ``Seal``, and the lock ``readers add`` and ``share`` make once the
   reader's line is read from a real repository's default branch;
-- **admit**: ``Checkout.admit`` over every field of a check, what the server
-  adds, who approved what, and who is listed.
+- **admit**: ``Checkout.admit`` over every field of a check, what its approval
+  says it is evidence for, what the server adds and where it files it, who
+  approved what, and who is listed;
+- **file**: ``evidence_ties.check`` over what a run signed, whether the check
+  ran, and where the package files it. A signature that is not the reader's
+  own CI's gives it no statement to read, as in ``mipiti-verify audit``.
 
 Then regressions of the code, each of which must be caught.
 
@@ -46,6 +50,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey 
 
 from mipiti_verify import approvals as A  # noqa: E402
 from mipiti_verify import checkout as C  # noqa: E402
+from mipiti_verify import evidence_ties as E  # noqa: E402
 from mipiti_verify import originals as O  # noqa: E402
 from mipiti_verify import privacy_cli as P  # noqa: E402
 from mipiti_verify import reading as R  # noqa: E402
@@ -60,7 +65,7 @@ GENUINE = (OWN, ASKED, WANTED)
 RUN_KEYS = tuple(itertools.product(MAKERS, RUNS))
 REPO = {OWN: "https://github.com/acme/app", EVE: "https://github.com/eve/app"}
 #: TLC's distinct states at each view's constants.
-STATES = {"read": 273_312, "prove": 1200, "give": 27, "admit": 6144}
+STATES = {"read": 273_312, "prove": 1200, "give": 27, "admit": 98_304, "file": 2624}
 
 
 # --- the module, transcribed -----------------------------------------------------------
@@ -116,7 +121,7 @@ def gives(act, reviewed):
 
 
 def check_space():
-    works = tuple(itertools.product((0, 1), repeat=4))
+    works = tuple(itertools.product((0, 1), repeat=6))
     listed = ((), ("k1",), ("k2",), ("k1", "k2"))
     return itertools.product(works, (0, 1), ("k1", "k2", NO_ONE), works, listed)
 
@@ -124,6 +129,20 @@ def check_space():
 def runs(c):
     work, _added, by, over, listed = c
     return by in listed and over == work
+
+
+def filing_space():
+    """``(at, held, by, ran, row, said, given, approved)``."""
+    ties = tuple(itertools.product((0, 1), repeat=2))
+    for at, held, by, ran, row, said, given, approved in itertools.product(
+            ties, (0, 1), MAKERS, (True, False), (0, 1), ties, ties, (0, 1)):
+        if not (by == OWN and ran) or (said == given and row == approved):
+            yield at, held, by, ran, row, said, given, approved
+
+
+def confirms(f):
+    at, held, by, ran, row, said, _given, _approved = f
+    return by == OWN and ran and row == held and said == at
 
 
 # --- the world the code is given -------------------------------------------------------
@@ -394,28 +413,62 @@ def _work(work, added=0):
     return f"m{model}", ("function_exists", "class_exists")[type_], held, f"d{description}"
 
 
+TEXTS = ("Sessions expire.", "Admins use MFA.")
+
+
+def _tie(tie):
+    return A.Tie(f"CTRL-{tie[0]}", A.text_hash(TEXTS[tie[1]]))
+
+
 def _approval(by, over):
     if (by, over) not in _APPROVALS:
-        _APPROVALS[by, over] = A.approve(APPROVERS[by], *_work(over))
+        _APPROVALS[by, over] = A.approve(APPROVERS[by], *_work(over[:4]), _tie(over[4:]))
     return _APPROVALS[by, over]
+
+
+def _served_approval(by, over, said, key_id):
+    """The approval ``by`` made over ``over``, saying it is for ``said``."""
+    named = _approval(by, (*over[:4], *said)).split(".")[2:4]
+    return ".".join(["v1", key_id, *named, _approval(by, over).split(".")[4]])
 
 
 def check_admit():
     keys = types.SimpleNamespace(open_params=lambda type_, params: params)
     for c in check_space():
         work, added, by, over, listed = c
-        model, type_, params, description = _work(work, added)
+        model, type_, params, description = _work(work[:4], added)
         # Approved by nobody: with no approval, or a signature under a listed
         # key's name that it did not make.
-        offered = [_approval(by, over)] if by != NO_ONE else ["", ".".join(
-            ["v1", LISTED["k1"].key_id, _approval(by, over).split(".")[2]])]
+        offered = [_served_approval(by, over, work[4:], LISTED[by].key_id)] if by != NO_ONE \
+            else ["", _served_approval(by, over, work[4:], LISTED["k1"].key_id)]
         for approval in offered:
             here = object.__new__(C.Checkout)
             here.__dict__.update(approvers=[LISTED[k] for k in listed], keys=keys)
             got = here.admit(model, {"type": type_, "params": params, "approval": approval,
-                                     "description": description})[0] is not None
+                                     "description": description,
+                                     "control_id": f"CTRL-{added}"})[0] is not None
             if got != runs(c):
                 yield f"admit {c}: run={got}, the module {runs(c)}"
+
+
+def _row(fields, **more):
+    _, type_, params, description = _work((0, 0, fields, 0))
+    return {"id": "a1", "type": type_, "params": params, "description": description, **more}
+
+
+def check_file():
+    for f in filing_space():
+        at, held, by, ran, row, said, _given, _approved = f
+        predicate = {
+            "model_id": "m0",
+            "assertions": [_row(row, approval=_approval("k1", (0, 0, row, 0, *said)))],
+            "results": [{"assertion_id": "a1", "result": "pass" if ran else "skipped"}]}
+        report = E.check({"model": {"id": "m0"}, "controls": [
+            {"id": _tie(at).subject, "description": TEXTS[at[1]], "assertions": [_row(held)]}]},
+            [predicate] if by == OWN else [])
+        got = report is not None and [c.assertion_id for c in report.confirmed] == ["a1"]
+        if got != confirms(f):
+            yield f"file {f}: confirmed={got}, the module {confirms(f)}"
 
 
 def problems():
@@ -424,6 +477,7 @@ def problems():
         yield from check_prove(route)
     yield from check_give()
     yield from check_admit()
+    yield from check_file()
 
 
 # --- regressions -----------------------------------------------------------------------
@@ -463,9 +517,19 @@ def _whole(line, where, *, _real=O._parse_reader):
 def _without(position):
     """An approval that leaves one part of a check unsigned."""
     def signed_bytes(*work, _real=A.signed_bytes):
-        blank = ("", "", {}, "")[position]
-        return _real(*(blank if n == position else w for n, w in enumerate(work)))
+        *held, tie = work
+        parts = [*held, tie.subject, tie.text]
+        parts[position] = ("", "", {}, "", "", "")[position]
+        return _real(*parts[:4], A.Tie(*parts[4:]))
     return signed_bytes
+
+
+def _uncompared(part):
+    """Tells no difference in one part of what an approval was given for."""
+    def tie_problem(approval, subject, text, _real=A.tie_problem):
+        got = _real(approval, subject, text)
+        return "" if part in got else got
+    return tie_problem
 
 
 def _anyone(approval, approvers, *work, _real=A.problem):
@@ -493,7 +557,14 @@ REGRESSIONS = {
     "type_not_signed": (A, "signed_bytes", _without(1), check_admit),
     "params_not_signed": (A, "signed_bytes", _without(2), check_admit),
     "description_not_signed": (A, "signed_bytes", _without(3), check_admit),
+    "subject_not_signed": (A, "signed_bytes", _without(4), check_admit),
+    "text_not_signed": (A, "signed_bytes", _without(5), check_admit),
     "added_is_signed": (A, "SERVER_PARAMS", frozenset(), check_admit),
+    "not_run_counts": (E, "_RAN", frozenset({"pass", "fail", "skipped"}), check_file),
+    "another_check_counts": (E, "_content", lambda a: (), check_file),
+    "subject_not_compared": (E, "tie_problem", _uncompared("approved as evidence for"),
+                             check_file),
+    "text_not_compared": (E, "tie_problem", _uncompared("changed since"), check_file),
 }
 
 
@@ -503,7 +574,8 @@ def main() -> int:
         * sum(1 for _ in statement_space((WANTED,))),
         "prove": sum(1 for _ in statement_space(("a", "b"))) * len(texts(("a", "b"))),
         "give": 3 * len(STANDINGS) ** 2,
-        "admit": sum(1 for _ in check_space())}
+        "admit": sum(1 for _ in check_space()),
+        "file": sum(1 for _ in filing_space())}
     found = [f"the {view} view has {n} states here, {STATES[view]} in the module"
              for view, n in counts.items() if n != STATES[view]]
     caught = 0
@@ -521,7 +593,7 @@ def main() -> int:
     for p in found[:40]:
         print("  " + p)
     if not found:
-        print("READING, GIVING ACCESS AND APPROVALS ARE THE MODULE")
+        print("READING, GIVING ACCESS, APPROVALS AND FILING ARE THE MODULE")
     return 1 if found else 0
 
 

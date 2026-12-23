@@ -7,11 +7,15 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from mipiti_verify.approvals import (
     ApprovalError,
-    approve,
+    Tie,
     approver_line,
     parse_approvers,
     problem,
+    text_hash,
+    tie_of,
+    tie_problem,
 )
+from mipiti_verify.approvals import approve as _approve
 
 ALICE, BOB = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
 
@@ -22,6 +26,12 @@ def _listed(**keys):
 
 
 ONE = ("m1", "function_exists", {"file": "mp1.x", "name": "check"}, "The check exists.")
+TEXT = "Sessions expire after an hour."
+TIE = Tie("CTRL-05", text_hash(TEXT))
+
+
+def approve(key, *work, tie=TIE):
+    return _approve(key, *work, tie)
 
 
 def test_what_a_listed_key_approved_runs():
@@ -45,7 +55,8 @@ def test_what_the_server_fills_in_is_not_part_of_it():
     assert problem(approve(ALICE, *ONE), _listed(alice=ALICE), *served) == ""
 
 
-@pytest.mark.parametrize("approval", [None, "", "v1", "v2.a.b", 7, "v1..", "v1.a.b"])
+@pytest.mark.parametrize("approval", [None, "", "v1", "v2.a.b.c.d", 7, "v1....", "v1.a.b.c.d",
+                                      "v1.a.Q1RSTC0wNQ.short.d"])
 def test_no_approval_or_one_that_is_not_one_is_refused(approval):
     assert problem(approval, _listed(alice=ALICE), *ONE)
 
@@ -56,9 +67,37 @@ def test_an_unlisted_or_removed_key_approves_nothing():
 
 
 def test_a_signature_under_another_keys_name_is_refused():
-    _, _, body = approve(BOB, *ONE).split(".")
-    alice_id = _listed(alice=ALICE)[0].key_id
-    assert problem(f"v1.{alice_id}.{body}", _listed(alice=ALICE, bob=BOB), *ONE)
+    parts = approve(BOB, *ONE).split(".")
+    parts[1] = _listed(alice=ALICE)[0].key_id
+    assert problem(".".join(parts), _listed(alice=ALICE, bob=BOB), *ONE)
+
+
+def test_what_it_was_approved_for_is_signed():
+    """The control and its text are in the approval, and changing either in
+    it leaves an approval of nothing."""
+    listed, given = _listed(alice=ALICE), approve(ALICE, *ONE)
+    assert tie_of(given) == TIE
+    for other in (Tie("CTRL-09", TIE.text), Tie("CTRL-05", text_hash("Another text.")),
+                  Tie("CTRL-05")):
+        parts, theirs = given.split("."), approve(BOB, *ONE, tie=other).split(".")
+        parts[2:4] = theirs[2:4]
+        assert "changed" in problem(".".join(parts), listed, *ONE)
+
+
+def test_evidence_filed_elsewhere_or_under_a_reworded_control_still_runs_and_is_told_apart():
+    given = approve(ALICE, *ONE)
+    assert problem(given, _listed(alice=ALICE), *ONE) == ""
+    assert tie_problem(given, "CTRL-05", TEXT) == ""
+    assert tie_problem(given, "CTRL-05", "Sessions  expire\nafter an hour. ") == ""
+    assert "approved as evidence for CTRL-05, not CTRL-09" == tie_problem(given, "CTRL-09", TEXT)
+    assert "changed since" in tie_problem(given, "CTRL-05", "Admins use MFA.")
+    assert "without the text" in tie_problem(approve(ALICE, *ONE, tie=Tie("CTRL-05")),
+                                             "CTRL-05", TEXT)
+    # A subject that has no text is approved without one, once.
+    assert tie_problem(approve(ALICE, *ONE, tie=Tie("CTRL-05")), "CTRL-05", " ") == ""
+    assert "no approval" in tie_problem("", "CTRL-05", TEXT)
+    with pytest.raises(ApprovalError):
+        approve(ALICE, *ONE, tie=Tie(""))
 
 
 def test_a_bad_line_refuses_the_whole_file():

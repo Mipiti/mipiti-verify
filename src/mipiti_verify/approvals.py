@@ -7,11 +7,18 @@ do. CI checks it against the keys the repository lists in
 assertion without one.
 
 What is signed is the model, the type, the parameters (references encrypted,
-as they are sent) and the description. The parameters the server fills in by
-itself are left out (:data:`SERVER_PARAMS`): they select no file and run
-nothing. The control the assertion is evidence for is left out too: moving it
-asks CI nothing new. The repository is not named, since a reference opens
-only with the key of the repository it was made for.
+as they are sent), the description, and what the assertion was submitted as
+evidence for: the id of the control, assumption or functional test, and a hash
+of its text then. The parameters the server fills in by itself are left out
+(:data:`SERVER_PARAMS`): they select no file and run nothing. The repository is
+not named, since a reference opens only with the key of the repository it was
+made for.
+
+The approval carries what it was given for (:func:`tie_of`), so evidence filed
+elsewhere since, or under a control reworded since, is told apart
+(:func:`tie_problem`). That does not stop the check: it asks CI nothing new,
+and controls are merged and refined for good reasons. It is reported until the
+assertion is approved again.
 
 mipiti-mcp carries this file verbatim; it imports the standard library and
 ``cryptography`` only.
@@ -22,6 +29,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -52,6 +60,33 @@ class Approver:
     @property
     def key_id(self) -> str:
         return hashlib.sha256(self.public).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class Tie:
+    """What an assertion was approved as evidence for."""
+
+    subject: str
+    #: :func:`text_hash` of the subject's text then; empty where the approver
+    #: was not shown it.
+    text: str = ""
+
+
+def text_hash(text: str) -> str:
+    """The hash of a subject's text, whatever its spacing."""
+    words = " ".join(unicodedata.normalize("NFC", text).split())
+    return _b64(hashlib.sha256(words.encode("utf-8")).digest()) if words else ""
+
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _unb64(text: str) -> bytes:
+    raw = base64.b64decode(text + "=" * (-len(text) % 4), altchars=b"-_", validate=True)
+    if _b64(raw) != text:
+        raise ValueError("not in its one form")
+    return raw
 
 
 def approver_line(name: str, public: bytes) -> str:
@@ -91,23 +126,40 @@ def parse_approvers(text: str | bytes | None) -> list[Approver]:
 
 
 def signed_bytes(model_id: str, type_: str, params: dict[str, Any] | None,
-                 description: str) -> bytes:
+                 description: str, tie: Tie) -> bytes:
     """The bytes an approval covers."""
     held = {k: v for k, v in (params or {}).items() if k not in SERVER_PARAMS}
     return _DOMAIN + json.dumps(
         {"v": VERSION, "model_id": model_id, "type": type_, "params": held,
-         "description": description or ""},
+         "description": description or "", "for": {"id": tie.subject, "text": tie.text}},
         sort_keys=True, separators=(",", ":"), ensure_ascii=False,
         allow_nan=False).encode("utf-8")
 
 
 def approve(private: Ed25519PrivateKey, model_id: str, type_: str,
-            params: dict[str, Any] | None, description: str) -> str:
-    """The approval an assertion carries: ``v1.<key id>.<base64url>``."""
+            params: dict[str, Any] | None, description: str, tie: Tie) -> str:
+    """The approval an assertion carries:
+    ``v1.<key id>.<subject, base64url>.<text hash>.<signature, base64url>``."""
+    if not tie.subject:
+        raise ApprovalError("an approval names what the assertion is evidence for")
     public = private.public_key().public_bytes_raw()
-    signature = private.sign(signed_bytes(model_id, type_, params, description))
-    body = base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
-    return f"v1.{Approver('', public).key_id}.{body}"
+    signature = private.sign(signed_bytes(model_id, type_, params, description, tie))
+    return ".".join(("v1", Approver("", public).key_id, _b64(tie.subject.encode("utf-8")),
+                     tie.text, _b64(signature)))
+
+
+def tie_of(approval: Any) -> Tie | None:
+    """What ``approval`` says it was given for, or None for one not in a form
+    this version reads. True only of an approval :func:`problem` accepts."""
+    parts = approval.split(".") if isinstance(approval, str) else []
+    if len(parts) != 5 or parts[0] != "v1":
+        return None
+    try:
+        subject = _unb64(parts[2]).decode("utf-8")
+        whole = bool(subject) and (not parts[3] or len(_unb64(parts[3])) == 32)
+    except ValueError:
+        return None
+    return Tie(subject, parts[3]) if whole else None
 
 
 def problem(approval: Any, approvers: list[Approver], model_id: str, type_: str,
@@ -118,21 +170,36 @@ def problem(approval: Any, approvers: list[Approver], model_id: str, type_: str,
         return f"{APPROVERS_FILE} lists no approver"
     if not approval:
         return "not approved: run 'mipiti-verify approve'"
-    parts = approval.split(".") if isinstance(approval, str) else []
-    if len(parts) != 3 or parts[0] != "v1":
+    tie = tie_of(approval)
+    if tie is None:
         return "its approval is not in a form this version reads"
+    parts = approval.split(".")
     signer = next((a for a in approvers if a.key_id == parts[1]), None)
     if signer is None:
         return f"approved by a key {APPROVERS_FILE} does not list"
     try:
-        signature = base64.b64decode(parts[2] + "=" * (-len(parts[2]) % 4), altchars=b"-_",
-                                     validate=True)
         Ed25519PublicKey.from_public_bytes(signer.public).verify(
-            signature, signed_bytes(model_id, type_, params, description))
+            _unb64(parts[4]), signed_bytes(model_id, type_, params, description, tie))
     except (InvalidSignature, ValueError, TypeError):
         return "changed since it was approved"
     return ""
 
 
-__all__ = ["APPROVERS_FILE", "ApprovalError", "Approver", "SERVER_PARAMS", "approve",
-           "approver_line", "parse_approvers", "problem", "signed_bytes"]
+def tie_problem(approval: Any, subject: str, text: str) -> str:
+    """How what an accepted approval was given for differs from the subject
+    the assertion is filed under now, whose text is ``text``; ``""`` where it
+    does not."""
+    tie = tie_of(approval)
+    if tie is None:
+        return "no approval says what it is evidence for"
+    if tie.subject != subject:
+        return f"approved as evidence for {tie.subject}, not {subject}"
+    if tie.text == text_hash(text):
+        return ""
+    return (f"the text of {subject} changed since it was approved" if tie.text
+            else f"approved without the text of {subject}")
+
+
+__all__ = ["APPROVERS_FILE", "ApprovalError", "Approver", "SERVER_PARAMS", "Tie", "approve",
+           "approver_line", "parse_approvers", "problem", "signed_bytes", "text_hash",
+           "tie_of", "tie_problem"]

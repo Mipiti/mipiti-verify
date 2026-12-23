@@ -25,7 +25,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from .approvals import approve
+from .approvals import Tie, approve, text_hash
 from .code_refs import (
     KINDS, PATH_PARAMS, PREFIX, TOKEN, PathKeys, RefError, is_token, load_keys,
 )
@@ -37,6 +37,9 @@ _PATH_FIELDS = frozenset({"file_path", "path"})
 _WITHIN = {"evidence": ("paths",)}
 #: Fields whose text is not prose: a check's own names and patterns.
 _NOT_PROSE = frozenset({"model_id", "repo", "repo_url", "commit", "commit_sha", "quote", "id"})
+#: Says what a request's assertions are evidence for, ``{id, text}``: signed
+#: with each and never sent, since the address of the request says it too.
+EVIDENCE_FOR = "evidence_for"
 
 
 def named_files(text: str, files: Iterable[str], repo: str = "") -> list[str]:
@@ -81,8 +84,9 @@ def repository_at(project_root: Path,
 
 
 class _Sealer:
-    def __init__(self, repository: Repository, model_id: str) -> None:
+    def __init__(self, repository: Repository, model_id: str, tie: Tie | None) -> None:
         self.repository, self.root, self.model_id = repository, repository.root, model_id
+        self.tie = tie
 
     @property
     def keys(self) -> PathKeys:
@@ -105,8 +109,11 @@ class _Sealer:
         out = {**value, "params": params}
         if not self.model_id:
             raise RefError(f"{where}: an assertion is approved for one model: name it")
+        if self.tie is None:
+            raise RefError(f"{where}: an assertion is approved as evidence for one control, "
+                           f"assumption or test: name it in {EVIDENCE_FOR}, as id and text")
         out["approval"] = approve(self.repository.approval_key(), self.model_id, type_, params,
-                                  description)
+                                  description, self.tie)
         return out
 
     def _prose(self, text: str, where: str) -> None:
@@ -163,9 +170,14 @@ def seal_request(value: Any, repository: Repository, model_id: str = "") -> Any:
     """``value`` as it may be sent. Raises :class:`RefError` for a path that
     cannot be encrypted, a citation that cannot be made, or a free text that
     names a file."""
-    if not model_id and isinstance(value, dict):
-        model_id = str(value.get("model_id") or "")
-    return _Sealer(repository, model_id).walk(value)
+    tie = None
+    if isinstance(value, dict):
+        model_id = model_id or str(value.get("model_id") or "")
+        named = value.get(EVIDENCE_FOR)
+        if isinstance(named, dict) and named.get("id"):
+            tie = Tie(str(named["id"]), text_hash(str(named.get("text") or "")))
+        value = {k: v for k, v in value.items() if k != EVIDENCE_FOR}
+    return _Sealer(repository, model_id, tie).walk(value)
 
 
 def open_references(value: Any, keys: Callable[[], PathKeys]) -> Any:
@@ -251,11 +263,16 @@ def read_items(served: Iterable[dict[str, Any]], keys: PathKeys, model_id: str,
                 type_, params = str(s.get("type")), s.get("params") or {}
                 description = str(s.get("description") or "")
                 sealed = keys.seal_params(type_, params)
+                subject, text = str(s.get("subject") or ""), str(s.get("subject_text") or "")
                 item.shown = {"type": type_, "params": _plain(keys, type_, params),
-                              "description": description}
+                              "description": description,
+                              "evidence for": f"{subject}: {text}" if text else subject}
                 if sealed != params or (unapproved is not None and unapproved(s)):
+                    if not subject:
+                        raise RefError("the server does not say what it is evidence for")
                     item.now = {"params": sealed, "approval": approve(
-                        private, model_id, type_, sealed, description)}
+                        private, model_id, type_, sealed, description,
+                        Tie(subject, text_hash(text)))}
             elif item.kind == "cite":
                 token = s.get("cite") or keys.seal_cite(_span(s))
                 item.shown = dict(keys.open_cite(token))
@@ -312,5 +329,5 @@ def digest(items: Iterable[Item]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
-__all__ = ["Item", "Repository", "changes", "digest", "named_files", "open_references",
-           "read_items", "repository_at", "seal_request"]
+__all__ = ["EVIDENCE_FOR", "Item", "Repository", "changes", "digest", "named_files",
+           "open_references", "read_items", "repository_at", "seal_request"]

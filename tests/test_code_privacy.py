@@ -73,11 +73,13 @@ class Server:
             "a2": {"id": "a2", "type": "file_exists", "repo": "acme/app",
                    "params": {"file": "tests/test_auth.py"}, "description": "the test is there"}}
         self.component = "src"
+        self.subject, self.subject_text = "CTRL-1", "Tokens are compared in constant time."
         self.runs, self.sent, self.pages = [], [], 1
 
     def references(self):
         items = [{"ref": f"assertion:{a['id']}", "etag": _etag(a),
                   "kind": "assertion", "label": f"CTRL-1 {a['id']}",
+                  "subject": self.subject, "subject_text": self.subject_text,
                   **{k: a.get(k) for k in ("type", "params", "description", "approval")}}
                  for a in self.assertions.values()]
         return items + [{"ref": "component:c1", "etag": _etag(self.component), "kind": "path",
@@ -254,7 +256,8 @@ def test_a_machine_nobody_listed_approves_nothing(repo, server, monkeypatch):
 
 def test_protect_json_prints_what_may_be_sent_and_contacts_nothing(repo):
     _cli(repo, "init", "--name", "laptop")
-    sent = json.dumps({"assertions": [{"type": "file_exists", "params": {"file": "src/auth.py"},
+    sent = json.dumps({"evidence_for": {"id": "CTRL-1", "text": "The file is there."},
+                       "assertions": [{"type": "file_exists", "params": {"file": "src/auth.py"},
                                        "description": "there"}]})
     out = json.loads(_cli(repo, "protect-json", "--model", "m1", input=sent))
     assert is_token(out["assertions"][0]["params"]["file"]) and out["assertions"][0]["approval"]
@@ -318,6 +321,22 @@ def test_an_approval_does_not_move_to_another_assertion_or_model(repo, server):
     _ci(repo)
     assert _rows(server, 1)["a1"]["not_run"] == "not_approved"
     assert "not_run" not in _rows(server, 1)["a2"]
+
+
+@pytest.mark.parametrize("moved", [
+    {"subject": "CTRL-9"}, {"subject_text": "Tokens expire after an hour."}])
+def test_evidence_filed_elsewhere_still_runs_and_is_listed_for_approval(repo, server, moved):
+    """Where the server files a check decides nothing about running it; the
+    approver is shown it again, beside what it is now evidence for."""
+    _protected(repo)
+    assert "Nothing" in _cli(repo, "approve", "m1")
+    for name, value in moved.items():
+        setattr(server, name, value)
+    _ci(repo)
+    assert "not_run" not in _rows(server, 1)["a1"]
+    out = _cli(repo, "approve", "m1", input="y\n")
+    assert server.subject in out and server.subject_text in out
+    assert "Nothing" in _cli(repo, "approve", "m1")
 
 
 def test_a_removed_approvers_checks_stop(repo, server):

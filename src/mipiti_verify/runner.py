@@ -452,6 +452,9 @@ ATTESTED_ASSERTION_FIELDS: tuple[str, ...] = (
     "functional_test_id",
     "node_id",
     "repo",
+    # the customer's side's word for the content and what it evidences,
+    # checked by this run for every assertion it ran
+    "approval",
     # provenance
     "origin",
     "inherited_from_model_id",

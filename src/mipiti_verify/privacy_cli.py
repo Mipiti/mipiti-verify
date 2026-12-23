@@ -24,7 +24,7 @@ import click
 import httpx
 
 from . import protect as P
-from .approvals import APPROVERS_FILE, ApprovalError, approver_line, problem
+from .approvals import APPROVERS_FILE, ApprovalError, approver_line, problem, tie_problem
 from .checkout import Checkout, committed_readers
 from .client import MipitiClient, UnsafePath
 from .code_refs import PATH_KEY_FILE, RefError, new_key_line
@@ -203,7 +203,9 @@ def _apply(model_id: str, project_root: str, repo_name: str, yes: bool, expect: 
 
     def unapproved(s: dict[str, Any]) -> bool:
         return bool(problem(s.get("approval"), approvers, model_id, str(s.get("type")),
-                            s.get("params") or {}, str(s.get("description") or "")))
+                            s.get("params") or {}, str(s.get("description") or ""))
+                    or tie_problem(s.get("approval"), str(s.get("subject") or ""),
+                                   str(s.get("subject_text") or "")))
 
     if yes and not expect:
         raise Refused("--yes needs --expect with the digest printed beside the list you read")
@@ -253,8 +255,10 @@ def _confirming(command: Any) -> Any:
 def approve(model_id: str, **options: Any) -> None:
     """Approve what CI runs for MODEL_ID.
 
-    Lists every assertion no listed key approved as it stands, in full, and
-    signs them after one confirmation.
+    Lists every assertion no listed key approved as it stands, in full, with
+    what it is evidence for, and signs them after one confirmation. One filed
+    under another control since, or under a control reworded since, is listed
+    again.
     """
     with _told():
         _apply(model_id, only_approve=True, **options)
@@ -279,7 +283,9 @@ def protect_json(file: Any, model_id: str, project_root: str) -> None:
     """Encrypt the paths in a JSON request and approve its assertions.
 
     Reads FILE, or standard input, and prints the JSON to send. Contacts
-    nothing.
+    nothing. Assertions need what they are evidence for beside them:
+    "evidence_for": {"id": "CTRL-01", "text": "the control's text"}. It is
+    signed with each, and left out of what is printed.
     """
     with _told():
         click.echo(json.dumps(P.seal_request(
