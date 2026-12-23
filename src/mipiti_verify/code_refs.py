@@ -151,6 +151,12 @@ class PathKeys:
         return self._seal("cite", json.dumps([path, lines, digest], separators=(",", ":"),
                                              ensure_ascii=False))
 
+    def seal_lines(self, lines: str) -> str:
+        """The token of a line number or a range, ``N`` or ``N-M``."""
+        if not is_token(lines) and not re.fullmatch(r"[1-9]\d*(-[1-9]\d*)?", lines):
+            raise RefError("lines are N or N-M")
+        return self._seal_plain("line", lines)
+
     # -- opening them
 
     def _open(self, kind: str, token: str) -> str:

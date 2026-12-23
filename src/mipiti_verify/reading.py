@@ -1,0 +1,297 @@
+"""Reading the originals a run encrypted, checked before anything is shown.
+
+The server serves a sealed run: its ciphertexts, its locked keys and the run's
+signature. Nothing of it is taken on the server's word. The rows are read out
+of the signed statement itself; the statement has to be signed by the CI of
+the repository and commit the seal names, or by a key the reader pins; each
+row names its ciphertext and commits to the run's key. What does not match is
+reported as altered, never as text.
+"""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import html
+import io
+import json
+import secrets
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from .originals import OriginalsError, open_original, open_run_key, open_shared
+from .seen_locations import _repo_of
+from .sigstore_signer import PREDICATE_TYPE
+
+#: The most a signed statement's rows may unpack to.
+MAX_ROWS_BYTES = 64 * 1024 * 1024
+
+
+def _rows(statement: dict[str, Any], ctx: dict[str, Any]) -> list[dict[str, Any]]:
+    """The result rows a verification statement signs, for the seal's own
+    model."""
+    predicate = statement.get("predicate") or {}
+    if statement.get("predicateType") != PREDICATE_TYPE:
+        raise OriginalsError("altered: the signature is not over a verification run")
+    if predicate.get("model_id") != ctx.get("model_id"):
+        raise OriginalsError("altered: the signature is over another model's run")
+    commit = str((predicate.get("pipeline") or {}).get("commit_sha") or "")
+    if commit != str(ctx.get("commit") or ""):
+        raise OriginalsError("altered: the signature is over a run of another commit")
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(
+                base64.b64decode(predicate["compressed_payload"]))) as fh:
+            raw = fh.read(MAX_ROWS_BYTES + 1)
+        if len(raw) > MAX_ROWS_BYTES:
+            raise OriginalsError("the signed run is too large to read")
+        return [r for r in json.loads(raw)["results"] if isinstance(r, dict)]
+    except OriginalsError:
+        raise
+    except Exception as e:
+        raise OriginalsError("altered: the signed run cannot be read") from e
+
+
+def _sigstore_statement(bundle_json: str, ctx: dict[str, Any], repo: str,
+                        verifier: Any) -> dict[str, Any]:
+    from sigstore.models import Bundle  # noqa: PLC0415
+    from sigstore.verify import policy  # noqa: PLC0415
+
+    from .seen_locations import (  # noqa: PLC0415
+        _OID_SOURCE_REPO_DIGEST,
+        _OID_SOURCE_REPO_URI,
+        _extension,
+    )
+
+    try:
+        bundle = Bundle.from_json(bundle_json)
+        if verifier is None:
+            from sigstore.verify import Verifier  # noqa: PLC0415
+
+            verifier = Verifier.production()
+        _, payload = verifier.verify_dsse(bundle, policy.UnsafeNoOp())
+        statement = json.loads(payload)
+    except Exception as e:
+        raise OriginalsError(f"altered: the run's signature does not verify: {e}") from e
+    cert = bundle.signing_certificate
+    signer = _repo_of(_extension(cert, _OID_SOURCE_REPO_URI))
+    if signer != _repo_of(repo):
+        raise OriginalsError(f"altered: the run was signed by {signer or 'no repository'}, "
+                             f"not by {_repo_of(repo)}")
+    if _extension(cert, _OID_SOURCE_REPO_DIGEST).lower() != str(ctx.get("commit")).lower():
+        raise OriginalsError("altered: the run was signed at another commit")
+    return statement
+
+
+def signed_rows(run: dict[str, Any], ctx: dict[str, Any], *, repo: str, pinned: str = "",
+                verifier: Any = None) -> list[dict[str, Any]]:
+    """The rows of the run a seal belongs to, out of what was signed.
+    ``repo`` is the repository as the reader knows it, host and all
+    (``github.com/acme/app``): the seal's own word for it comes from the
+    server, which could sign as a repository of the same name elsewhere.
+    ``pinned`` is the fingerprint of the key a run without a CI identity is
+    signed with, which the reader has from somewhere other than the server."""
+    if _repo_of(repo).partition("/")[2] != str(ctx.get("repo") or "").lower():
+        raise OriginalsError(f"the run is of {ctx.get('repo') or 'no repository'}, not of "
+                             f"{_repo_of(repo)}")
+    if run.get("sigstore_bundle"):
+        return _rows(_sigstore_statement(str(run["sigstore_bundle"]), ctx, repo, verifier), ctx)
+    if not (run.get("dsse_bundle") or run.get("signature")):
+        raise OriginalsError("the run is unsigned: the server could have written it")
+    if not pinned:
+        raise OriginalsError("the run is signed with a key of your own: name its public key "
+                             "with --trusted-key")
+    if run.get("dsse_bundle"):
+        from .customer_dsse_verifier import (  # noqa: PLC0415
+            CustomerDsseVerificationError,
+            verify_customer_dsse_bundle,
+        )
+
+        try:
+            got = verify_customer_dsse_bundle(
+                str(run["dsse_bundle"]), content_hash=str(run.get("content_hash") or ""),
+                expected_fingerprint=pinned)
+        except CustomerDsseVerificationError as e:
+            raise OriginalsError(f"altered: {e}") from e
+        return _rows(got.statement, ctx)
+    return _workspace_rows(run, pinned)
+
+
+def _workspace_rows(run: dict[str, Any], pinned: str) -> list[dict[str, Any]]:
+    """A workspace key signs the hash of the rows' canonical text."""
+    import hashlib  # noqa: PLC0415
+
+    from cryptography.hazmat.primitives import serialization  # noqa: PLC0415
+
+    from .customer_dsse_verifier import key_fingerprint  # noqa: PLC0415
+    from .ecdsa_curves import ecdsa_for  # noqa: PLC0415
+
+    text, pem = str(run.get("results_canonical") or ""), str(run.get("public_key_pem") or "")
+    signed = "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+    try:
+        if key_fingerprint(pem) != pinned:
+            raise OriginalsError("altered: the run was signed with a key other than the one "
+                                 "you named")
+        key = serialization.load_pem_public_key(pem.encode("utf-8"))
+        key.verify(base64.b64decode(str(run["signature"])), signed.encode("utf-8"),
+                   ecdsa_for(key))
+        return [r for r in json.loads(text) if isinstance(r, dict)]
+    except OriginalsError:
+        raise
+    except Exception as e:
+        raise OriginalsError("altered: the run's signature does not verify") from e
+
+
+@dataclass
+class Opened:
+    """One result as a reader is shown it."""
+
+    assertion_id: str
+    tier: int
+    commit: str
+    sent: dict[str, Any] = field(default_factory=dict)
+    original: dict[str, Any] | None = None
+    problem: str = ""
+
+
+def run_key_of(sealed: dict[str, Any], rows: list[dict[str, Any]], private: Any) -> bytes:
+    """The seal's run key, checked against the commitment its signed rows
+    name: what a reader may lock to someone else."""
+    ctx = sealed["context"]
+    named = next((r["original"] for r in rows if isinstance(r.get("original"), dict)
+                  and r["original"].get("seal") == ctx.get("seal")), None)
+    if named is None:
+        raise OriginalsError("altered: no signed result names this seal")
+    return open_run_key(sealed.get("locks") or [], private, ctx, str(named.get("commitment")))
+
+
+def open_sealed_run(sealed: dict[str, Any], private: Any, *, repo: str, pinned: str = "",
+                    verifier: Any = None) -> list[Opened]:
+    """Every result of one sealed run, opened with ``private``; a failure is
+    told beside the result it concerns."""
+    ctx = sealed.get("context") or {}
+    held = {(str(o.get("assertion_id")), int(o.get("tier") or 0)): o.get("ciphertext")
+            for o in sealed.get("originals") or []}
+    commit = str(ctx.get("commit") or "")
+    try:
+        rows = signed_rows(sealed.get("run") or {}, ctx, repo=repo, pinned=pinned,
+                           verifier=verifier)
+    except OriginalsError as e:
+        return [Opened(aid, tier, commit, problem=str(e)) for aid, tier in sorted(held)]
+    try:
+        run_key: bytes | None = run_key_of(sealed, rows, private)
+        why = ""
+    except OriginalsError as e:
+        run_key, why = None, str(e)
+    out = []
+    for row in rows:
+        named = row.get("original")
+        if not isinstance(named, dict) or named.get("seal") != ctx.get("seal"):
+            continue
+        aid, tier = str(row.get("assertion_id")), int(row.get("tier") or 0)
+        got = Opened(aid, tier, commit, sent=row)
+        out.append(got)
+        ciphertext = held.pop((aid, tier), None)
+        try:
+            if ciphertext is None:
+                raise OriginalsError("the server did not serve this original")
+            if run_key is not None:
+                got.original = open_original(run_key, ctx, row, ciphertext)
+            else:
+                try:
+                    got.original = open_shared(sealed.get("locks") or [], private, ctx, row,
+                                               ciphertext)
+                except OriginalsError as e:
+                    raise OriginalsError(why if "nothing of this run" in str(e)
+                                         else str(e)) from e
+        except OriginalsError as e:
+            got.problem = str(e)
+    out += [Opened(aid, tier, commit, problem="altered: no signed result names this original")
+            for aid, tier in sorted(held)]
+    return out
+
+
+# --- the page on the reader's own machine ----------------------------------------
+
+_STYLE = """body{font:15px/1.5 system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;
+color:#1a1a1a;background:#fff}pre{white-space:pre-wrap;background:#f5f5f5;padding:.8rem;
+border-radius:6px}h2{font-size:1rem;margin-top:2rem}.bad{color:#a40000}
+@media(prefers-color-scheme:dark){body{color:#e8e8e8;background:#161616}pre{background:#242424}
+.bad{color:#ff8a80}}"""
+
+
+def page(model_id: str, results: list[Opened]) -> str:
+    """The whole page: no script, nothing loaded from anywhere."""
+    e = html.escape
+    parts = [f"<!doctype html><html lang=en><meta charset=utf-8><title>{e(model_id)}</title>"
+             f"<style>{_STYLE}</style><h1>Original explanations of {e(model_id)}</h1>"
+             "<p>Opened on this machine. An explanation is shown only where it matches its "
+             "run's signature.</p>"]
+    if not results:
+        parts.append("<p>No original is held for this model.</p>")
+    for r in results:
+        verdict = f": {e(str(r.sent.get('result')))}" if r.sent.get("result") else ""
+        parts.append(f"<h2>{e(r.assertion_id)}{verdict} "
+                     f"<small>at {e(r.commit[:12])}</small></h2>")
+        if r.original is None:
+            parts.append(f"<p class=bad>{e(r.problem)}</p>")
+            continue
+        params = r.original.get("params")
+        if params:
+            parts.append(f"<pre>{e(json.dumps(params, indent=1, ensure_ascii=False))}</pre>")
+        for name in ("reasoning", "details"):
+            if r.original.get(name):
+                parts.append(f"<pre>{e(str(r.original[name]))}</pre>")
+    return "".join(parts)
+
+
+def serve(body: str, announce: Callable[[str], None]) -> None:
+    """Serve ``body`` once a reader's browser asks for it with the address's
+    own token, on the loopback interface alone, and stop after it was read.
+    Another page open in the browser cannot name the token, and a name that
+    resolves here is refused by its Host."""
+    token = secrets.token_urlsafe(32)
+    done = {"read": False}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            port = self.server.server_address[1]
+            asked = parse_qs(urlparse(self.path).query).get("t", [""])[0]
+            ok = self.headers.get("Host") == f"127.0.0.1:{port}" \
+                and secrets.compare_digest(asked.encode(), token.encode()) and not done["read"]
+            data = (body if ok else "Not found").encode("utf-8")
+            self.send_response(200 if ok else 404)
+            for name, value in (
+                    ("Content-Type", "text/html; charset=utf-8"),
+                    ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
+                    ("Referrer-Policy", "no-referrer"), ("X-Content-Type-Options", "nosniff"),
+                    ("Content-Security-Policy",
+                     "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")):
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(data)
+            done["read"] = done["read"] or ok
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        # Waits in short turns: the page is read on another thread.
+        server.timeout = 0.5
+        announce(f"http://127.0.0.1:{server.server_address[1]}/?t={token}")
+        while not done["read"]:
+            server.handle_request()
+
+
+def pinned_fingerprint(path: str) -> str:
+    """The fingerprint of a public key file the reader names."""
+    from .customer_dsse_verifier import key_fingerprint  # noqa: PLC0415
+
+    return key_fingerprint(Path(path).read_text(encoding="utf-8")) if path else ""
+
+
+__all__ = ["Opened", "open_sealed_run", "page", "pinned_fingerprint", "run_key_of", "serve",
+           "signed_rows"]

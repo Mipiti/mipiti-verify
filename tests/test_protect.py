@@ -1,0 +1,129 @@
+"""A request, and what a model already holds, encrypted and approved."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from mipiti_verify.approvals import Approver, problem
+from mipiti_verify.code_refs import PathKey, PathKeys, RefError
+from mipiti_verify.file_access import digest_lines
+from mipiti_verify.protect import changes, digest, named_files, read_items, seal_request
+
+KEYS = PathKeys((PathKey(bytes(range(64))),))
+OTHER = PathKeys((PathKey(b"x" * 64),))
+PRIVATE = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+APPROVERS = [Approver("a", PRIVATE.public_key().public_bytes_raw())]
+FILES = {"src/auth.py", "README.md", "Makefile"}
+
+
+@pytest.fixture
+def root(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "auth.py").write_text("a = 1\nb = 2\n")
+    return tmp_path
+
+
+def _seal(value, root, **more):
+    return seal_request(value, **{"keys": KEYS, "root": root, "files": FILES,
+                                  "private": PRIVATE, **more})
+
+
+def test_assertions_are_encrypted_and_approved_for_their_model(root):
+    sent = {"model_id": "m1", "assertions": [
+        {"type": "function_exists", "params": {"file": "src/auth.py", "name": "login"},
+         "description": "login checks the password", "covers": ["C1"]}]}
+    got = _seal(sent, root)
+    a = got["assertions"][0]
+    assert "src/auth.py" not in json.dumps(got) and a["covers"] == ["C1"]
+    assert problem(a["approval"], APPROVERS, "m1", a["type"], a["params"],
+                   a["description"]) == ""
+    assert _seal(got, root) == got
+    for more in ({"model_id": ""}, {"private": None}):
+        with pytest.raises(RefError, match="approved for one model"):
+            _seal({"assertions": sent["assertions"]}, root, **more)
+
+
+def test_every_field_that_names_a_place_is_encrypted(root):
+    code = {"path": "src/auth.py", "lines": "1-2", "digest": digest_lines(["a = 1", "b = 2"])}
+    cited = KEYS.seal_cite(code)
+    path = KEYS.seal_path("src/auth.py")
+    assert _seal({"cites": [code]}, root) == {"cites": [cited]}
+    # No digest: made here, from the checkout.
+    assert _seal([{"kind": "code", "path": "src/auth.py", "lines": "1-2", "commit": "c"}],
+                 root) == [{"kind": "code", "commit": "c", "cite": cited}]
+    assert _seal({"claim": {"path": "src/auth.py", "line": 1, "quote": "x"}}, root)["claim"] == {
+        "quote": "x", "cite": KEYS.seal_cite({**code, "lines": "1",
+                                              "digest": digest_lines(["a = 1"])})}
+    assert _seal({"kind": "code", "path": "src/auth.py"}, root) == {"kind": "code", "path": path}
+    assert _seal({"evidence": {"paths": ["src/auth.py"], "note": "ok"}}, root) == {
+        "evidence": {"paths": [path], "note": "ok"}}
+    assert _seal({"tests": [{"test_name": "t", "file_path": "src/auth.py"}]}, root) == {
+        "tests": [{"test_name": "t", "file_path": path}]}
+    got = _seal({"checked_locations": [{"file": "src/auth.py", "start_line": 3, "end_line": 9},
+                                       {"file": "src/auth.py"}]}, root)
+    assert got == {"checked_locations": [{"file": path, "lines": KEYS.seal_lines("3-9")},
+                                         {"file": path}]}
+
+
+@pytest.mark.parametrize("value,why", [
+    ({"description": "see src/auth.py:12"}, "names a file"),
+    ({"assertions": [{"type": "t", "params": {}, "description": "in `README.md`."}]},
+     "names a file"),
+    ({"path": "../x"}, "climbs"), ({"path": ".env"}, "secret"),
+    ({"path": OTHER.seal_path("a")}, "does not open"),
+    ({"cites": [{"path": "src/auth.py", "lines": "9"}]}, "line"),
+    ({"checked_locations": [{"file": "a", "snippet": "x = 1"}]}, "no code"),
+])
+def test_what_cannot_be_sent_is_refused_with_the_reason(root, value, why):
+    with pytest.raises(RefError, match=why):
+        _seal(value, root)
+
+
+def test_a_word_is_a_file_only_where_the_repository_holds_it():
+    assert named_files("Edit ./src/auth.py:3-9, then (README.md).", FILES) == \
+        ["./src/auth.py", "README.md"]
+    assert named_files("Makefile and e.g. src/other.py or auth", FILES) == []
+
+
+def _served():
+    return [
+        {"ref": "assertion:a1", "etag": "1", "kind": "assertion", "type": "file_exists",
+         "params": {"file": "src/auth.py"}, "description": "there"},
+        {"ref": "assertion:a2", "etag": "2", "kind": "assertion", "type": "file_exists",
+         "params": {"file": KEYS.seal_path("README.md")}, "description": "there"},
+        {"ref": "component:c1", "etag": "3", "kind": "path", "value": "src"},
+        {"ref": "component:c2", "etag": "4", "kind": "path", "value": KEYS.seal_path("src")},
+        {"ref": "span:s1", "etag": "5", "kind": "cite", "path": "src/auth.py", "lines": [1, 2],
+         "digest": "0" * 64},
+        {"ref": "component:c3", "etag": "6", "kind": "path", "value": OTHER.seal_path("src")}]
+
+
+def test_a_model_is_protected_whole_and_only_where_something_changes():
+    items = read_items(_served(), KEYS, "m1", PRIVATE)
+    assert [i.shown for i in items[:5]] == [
+        {"type": "file_exists", "params": {"file": "src/auth.py"}, "description": "there"},
+        {"type": "file_exists", "params": {"file": "README.md"}, "description": "there"},
+        {"path": "src"}, {"path": "src"},
+        {"path": "src/auth.py", "lines": "1-2", "digest": "0" * 64}]
+    assert "does not open" in items[5].problem and not items[5].now
+    sent = changes(items)
+    assert [(c["ref"], c["etag"]) for c in sent] == [
+        ("assertion:a1", "1"), ("component:c1", "3"), ("span:s1", "5")]
+    assert "src" not in json.dumps([{k: v for k, v in c.items() if k != "ref"} for c in sent])
+    assert problem(sent[0]["approval"], APPROVERS, "m1", "file_exists", sent[0]["params"],
+                   "there") == ""
+    assert sent[1]["value"] == KEYS.seal_path("src")
+    # Approving takes the unapproved one too, though nothing of it is clear.
+    more = changes(read_items(_served(), KEYS, "m1", PRIVATE, lambda s: True))
+    assert "assertion:a2" in [c["ref"] for c in more]
+
+
+def test_the_digest_names_the_list_that_was_read():
+    items = read_items(_served(), KEYS, "m1", PRIVATE)
+    assert digest(items) == digest(read_items(_served(), KEYS, "m1", PRIVATE))
+    changed = _served()
+    changed[0]["description"] = "elsewhere"
+    assert digest(items) != digest(read_items(changed, KEYS, "m1", PRIVATE))
