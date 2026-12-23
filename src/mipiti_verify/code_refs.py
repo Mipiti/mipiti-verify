@@ -48,7 +48,7 @@ FINGERPRINT_PREFIX = "hk1:"
 #: The assertion parameters that are one path, whatever the type.
 PATH_PARAMS = ("file", "scope_file", "manifest")
 
-_TOKEN = re.compile(r"mp1\.[0-9a-f]{8}\.[A-Za-z0-9_-]{16,}")
+TOKEN = re.compile(r"mp1\.[0-9a-f]{8}\.[A-Za-z0-9_-]{16,}")
 
 
 class RefError(ValueError):
@@ -66,7 +66,7 @@ class PathKey:
 
 
 def is_token(value: Any) -> bool:
-    return isinstance(value, str) and _TOKEN.fullmatch(value) is not None
+    return isinstance(value, str) and TOKEN.fullmatch(value) is not None
 
 
 def normalise(path: str) -> str:
@@ -187,6 +187,10 @@ class PathKeys:
 
     def open_hash(self, token: str) -> str:
         return self._open("hash", token)
+
+    def open_text(self, token: str, kind: str) -> str:
+        """The value of a ``hash``, ``name`` or ``line`` token."""
+        return self._open(kind, token)
 
     def open_cite(self, token: str) -> dict[str, str]:
         try:
@@ -346,6 +350,6 @@ def new_key_line() -> str:
     return "v1:" + base64.b64encode(os.urandom(KEY_BYTES)).decode("ascii")
 
 
-__all__ = ["BLOCK", "FINGERPRINT_PREFIX", "KINDS", "PATH_KEY_FILE", "PATH_PARAMS", "PathKey",
-           "PathKeys",
-           "RefError", "is_token", "load_keys", "new_key_line", "normalise", "parse_keys"]
+__all__ = ["BLOCK", "FINGERPRINT_PREFIX", "KINDS", "PATH_KEY_FILE", "PATH_PARAMS", "PREFIX",
+           "TOKEN", "PathKey", "PathKeys", "RefError", "is_token", "load_keys", "new_key_line",
+           "normalise", "parse_keys"]

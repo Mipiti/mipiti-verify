@@ -131,6 +131,29 @@ def _working_copy(top: Path) -> tuple[str, Path] | None:
     return None
 
 
+def repository_root(project_root: Path) -> Path:
+    """The working copy holding ``project_root``, else ``project_root``."""
+    top = Path(project_root).resolve()
+    found = _working_copy(top)
+    return found[1] if found else top
+
+
+def repository_files(root: Path) -> list[str] | None:
+    """The files git tracks at ``root``, or ``None`` where it cannot say."""
+    out = _run(["git", "-c", f"safe.directory={root}", "-C", str(root), "ls-files", "-z"])
+    if out is None:
+        return None
+    return [p for p in out.decode("utf-8", "replace").split("\0") if p]
+
+
+def repository_name(root: Path) -> str:
+    """``owner/name`` of the ``origin`` remote, lowercased, or ``""``."""
+    out = _run(["git", "-c", f"safe.directory={root}", "-C", str(root), "remote", "get-url",
+                "origin"])
+    url = (out or b"").decode("utf-8", "replace").strip().lower().removesuffix(".git")
+    return "/".join(url.replace(":", "/").split("/")[-2:]) if url else ""
+
+
 def _view(kind: str, wc: Path, top: Path) -> VcsView | None:
     """Ask the working copy's own tool, with paths made relative to ``top``."""
     files: set[str] = set()
@@ -288,4 +311,5 @@ def cite(project_root: Path, spec: str) -> dict[str, str]:
 
 
 __all__ = ["CITE_MAX_BYTES", "CiteRefused", "OUTSIDE", "REFUSED", "SIZE", "VcsView",
-           "clear_cache", "cite", "digest_lines", "listed", "refusal", "vcs_view"]
+           "clear_cache", "cite", "digest_lines", "listed", "refusal", "repository_files",
+           "repository_name", "repository_root", "vcs_view"]

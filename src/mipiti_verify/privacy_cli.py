@@ -282,18 +282,32 @@ def protect_json(file: Any, model_id: str, project_root: str) -> None:
     nothing.
     """
     with _told():
-        try:
-            value = json.load(file)
-        except ValueError as e:
-            raise Refused(f"not JSON: {e}") from e
-        checkout = Checkout(Path(project_root))
-        try:
-            private = load_approval_key()
-        except NoMachineKey:
-            private = None  # Refused only where there is an assertion to approve.
         click.echo(json.dumps(P.seal_request(
-            value, keys=checkout.keys, root=checkout.root, files=checkout.files,
-            private=private, model_id=model_id)))
+            _json(file), P.repository_at(Path(project_root), load_approval_key), model_id)))
+
+
+@click.command(name="open-json")
+@click.argument("file", type=click.File("r", encoding="utf-8"), default="-")
+@_project
+def open_json(file: Any, project_root: str) -> None:
+    """Write out the encrypted paths in JSON the server sent.
+
+    Reads FILE, or standard input, and prints it with every reference of this
+    repository readable; another repository's stay as they are. Contacts
+    nothing.
+    """
+    with _told():
+        value = _json(file)
+        repository = P.repository_at(Path(project_root), load_approval_key)
+        repository.keys()  # A repository with no key is told, not passed over.
+        click.echo(json.dumps(P.open_references(value, repository.keys), ensure_ascii=False))
+
+
+def _json(file: Any) -> Any:
+    try:
+        return json.load(file)
+    except ValueError as e:
+        raise Refused(f"not JSON: {e}") from e
 
 
 # --- what changed ----------------------------------------------------------------
@@ -626,6 +640,7 @@ def open_originals(model_id: str, results: tuple[str, ...], output_format: str,
             sys.exit(1)
 
 
-COMMANDS = (init, approve, protect, protect_json, changed, readers, share_results, open_originals)
+COMMANDS = (init, approve, protect, protect_json, open_json, changed, readers, share_results,
+            open_originals)
 
 __all__ = ["COMMANDS"]

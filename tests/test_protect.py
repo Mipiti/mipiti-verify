@@ -10,7 +10,15 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from mipiti_verify.approvals import Approver, problem
 from mipiti_verify.code_refs import PathKey, PathKeys, RefError
 from mipiti_verify.file_access import digest_lines
-from mipiti_verify.protect import changes, digest, named_files, read_items, seal_request
+from mipiti_verify.protect import (
+    Repository,
+    changes,
+    digest,
+    named_files,
+    open_references,
+    read_items,
+    seal_request,
+)
 
 KEYS = PathKeys((PathKey(bytes(range(64))),))
 OTHER = PathKeys((PathKey(b"x" * 64),))
@@ -26,9 +34,15 @@ def root(tmp_path):
     return tmp_path
 
 
+def _never():
+    raise AssertionError("asked for a key the request does not need")
+
+
 def _seal(value, root, **more):
-    return seal_request(value, **{"keys": KEYS, "root": root, "files": FILES,
-                                  "private": PRIVATE, **more})
+    model_id = more.pop("model_id", "")
+    return seal_request(value, Repository(**{
+        "root": root, "keys": lambda: KEYS, "files": lambda: FILES,
+        "approval_key": lambda: PRIVATE, "name": "acme/app", **more}), model_id)
 
 
 def test_assertions_are_encrypted_and_approved_for_their_model(root):
@@ -41,9 +55,37 @@ def test_assertions_are_encrypted_and_approved_for_their_model(root):
     assert problem(a["approval"], APPROVERS, "m1", a["type"], a["params"],
                    a["description"]) == ""
     assert _seal(got, root) == got
-    for more in ({"model_id": ""}, {"private": None}):
-        with pytest.raises(RefError, match="approved for one model"):
-            _seal({"assertions": sent["assertions"]}, root, **more)
+    with pytest.raises(RefError, match="approved for one model"):
+        _seal({"assertions": sent["assertions"]}, root)
+    assert _seal({"assertions": sent["assertions"]}, root, model_id="m1") == {
+        "assertions": got["assertions"]}
+
+
+def test_a_key_is_asked_for_only_where_the_request_needs_it(root):
+    plain = {"title": "Payments", "assets": [{"name": "card data"}], "n": 3, "path": ""}
+    assert _seal(plain, root, approval_key=_never) == plain
+    assert _seal({"title": "Payments"}, root, keys=_never, approval_key=_never)
+    _seal({"file_path": "src/auth.py"}, root, approval_key=_never)
+
+
+def test_what_the_server_sends_back_is_written_out_for_the_agent(root):
+    code = {"path": "src/auth.py", "lines": "1-2", "digest": digest_lines(["a = 1", "b = 2"])}
+    sent = {"cites": [code], "path": "src/auth.py", "note": "ok",
+            "checked_locations": [{"file": "src/auth.py", "lines": "3-9"}]}
+    sealed = _seal(sent, root)
+    foreign = OTHER.seal_path("a")
+    params = KEYS.seal_params("sink_default_deny", {
+        "mechanism": "src/auth.py::login", "scope": ["src/**"], "expected_hash": "a" * 64})
+    assert open_references({**sealed, "foreign": foreign, "params": params, "n": 1,
+                            "text": f"at {KEYS.seal_cite(code)}, or {foreign}"},
+                           lambda: KEYS) == {
+        **sent, "foreign": foreign, "n": 1, "text": f"at src/auth.py:1-2, or {foreign}",
+        "params": {"mechanism": "src/auth.py::login", "scope": ["src/**"],
+                   "expected_hash": "a" * 64}}
+
+    def missing():
+        raise RefError("no key")
+    assert open_references(sealed, missing) == sealed
 
 
 def test_every_field_that_names_a_place_is_encrypted(root):
@@ -86,6 +128,12 @@ def test_a_word_is_a_file_only_where_the_repository_holds_it():
     assert named_files("Edit ./src/auth.py:3-9, then (README.md).", FILES) == \
         ["./src/auth.py", "README.md"]
     assert named_files("Makefile and e.g. src/other.py or auth", FILES) == []
+    # A link into the repository names the file; one elsewhere does not.
+    inside = "https://github.com/Acme/app/blob/main/src/auth.py#L3"
+    assert named_files(f"See {inside}.", FILES, "acme/app") == [inside]
+    assert named_files("https://github.com/other/x/blob/main/src/auth.py", FILES,
+                       "acme/app") == []
+    assert named_files("https://github.com/acme/app/issues/3", FILES, "acme/app") == []
 
 
 def _served():

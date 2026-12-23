@@ -14,7 +14,7 @@ from typing import Any
 
 from .approvals import APPROVERS_FILE, parse_approvers, problem
 from .code_refs import PathKeys, RefError, load_keys
-from .file_access import _run, _working_copy, refusal
+from .file_access import refusal, repository_files, repository_root
 from .originals import READERS_FILE, Reader, parse_readers
 from .outbound import Outbound, is_config
 
@@ -25,12 +25,6 @@ UNREADABLE = "unreadable_reference"
 #: The most source text one result's filter compares against. Past it the
 #: text is withheld rather than sent half checked.
 MAX_SOURCE = 16 * 1024 * 1024
-
-
-def repository_root(project_root: Path) -> Path:
-    """The working copy holding ``project_root``, else ``project_root``."""
-    found = _working_copy(Path(project_root).resolve())
-    return found[1] if found else Path(project_root).resolve()
 
 
 class Checkout:
@@ -61,10 +55,9 @@ class Checkout:
         """Every file of the repository, by its path from the root and, below
         a project root that is not the root, from there too."""
         found: set[str] = set()
-        listed = _run(["git", "-c", f"safe.directory={self.root}", "-C", str(self.root),
-                       "ls-files", "-z"])
+        listed = repository_files(self.root)
         if listed is not None:
-            found.update(p for p in listed.decode("utf-8", "replace").split("\0") if p)
+            found.update(listed)
         else:
             for base, dirs, names in os.walk(self.root):
                 dirs[:] = [d for d in dirs if d not in (".git", ".hg", ".svn", "node_modules")]

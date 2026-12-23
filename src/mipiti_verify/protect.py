@@ -17,16 +17,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .approvals import approve
-from .code_refs import PathKeys, RefError, is_token
-from .file_access import CiteRefused, cite
+from .code_refs import KINDS, PREFIX, TOKEN, PathKeys, RefError, is_token, load_keys
+from .file_access import CiteRefused, cite, repository_files, repository_name, repository_root
 
 #: Fields that are one path, by the name they have in a request.
 _PATH_FIELDS = frozenset({"file_path", "path"})
@@ -36,24 +37,54 @@ _WITHIN = {"evidence": ("paths",)}
 _NOT_PROSE = frozenset({"model_id", "repo", "repo_url", "commit", "commit_sha", "quote", "id"})
 
 
-def named_files(text: str, files: Iterable[str]) -> list[str]:
+def named_files(text: str, files: Iterable[str], repo: str = "") -> list[str]:
     """The repository's files ``text`` names, each as it is written. A bare
-    word is a file only where it has a ``/`` or a ``.``."""
+    word is a file only where it has a ``/`` or a ``.``; a link is one where
+    it leads into the repository itself (``repo``, ``owner/name``)."""
     held = files if isinstance(files, (set, frozenset)) else set(files)
     out = []
     for word in re.findall(r"[^\s\"'`()\[\]{}<>,;]+", text):
         word = re.sub(r"(:\d+(-\d+)?)?[.:!?]*$", "", word)
         path = word[2:] if word.startswith("./") else word
-        if ("/" in path or "." in path) and path in held and word not in out:
+        named = ("/" in path or "." in path) and path in held
+        if not named and repo and f"/{repo}/" in word.lower():
+            tail = re.split(r"[?#]", word[word.lower().index(f"/{repo}/") + len(repo) + 2:])[0]
+            parts = tail.split("/")
+            named = any("/".join(parts[i:]) in held for i in range(len(parts)))
+        if named and word not in out:
             out.append(word)
     return out
 
 
+@dataclass
+class Repository:
+    """What encrypting a request needs of the machine it is written on, each
+    asked only where the request calls for it: a request naming no place needs
+    no key, and one holding no assertion no approval key."""
+
+    root: Path
+    keys: Callable[[], PathKeys]
+    approval_key: Callable[[], Ed25519PrivateKey]
+    files: Callable[[], frozenset[str]]
+    name: str = ""
+
+
+def repository_at(project_root: Path,
+                  approval_key: Callable[[], Ed25519PrivateKey]) -> Repository:
+    """The repository holding ``project_root``."""
+    root = repository_root(project_root)
+    return Repository(
+        root=root, keys=cache(lambda: load_keys(root)), approval_key=cache(approval_key),
+        files=cache(lambda: frozenset(repository_files(root) or ())), name=repository_name(root))
+
+
 class _Sealer:
-    def __init__(self, keys: PathKeys, root: Path, files: frozenset[str],
-                 private: Ed25519PrivateKey | None, model_id: str) -> None:
-        self.keys, self.root, self.files = keys, root, files
-        self.private, self.model_id = private, model_id
+    def __init__(self, repository: Repository, model_id: str) -> None:
+        self.repository, self.root, self.model_id = repository, repository.root, model_id
+
+    @property
+    def keys(self) -> PathKeys:
+        return self.repository.keys()
 
     def _cite(self, value: dict[str, Any], where: str) -> str:
         if not value.get("digest"):
@@ -69,13 +100,14 @@ class _Sealer:
         self._prose(description, f"{where}.description")
         params = self.keys.seal_params(type_, value["params"])
         out = {**value, "params": params}
-        if self.private is None or not self.model_id:
+        if not self.model_id:
             raise RefError(f"{where}: an assertion is approved for one model: name it")
-        out["approval"] = approve(self.private, self.model_id, type_, params, description)
+        out["approval"] = approve(self.repository.approval_key(), self.model_id, type_, params,
+                                  description)
         return out
 
     def _prose(self, text: str, where: str) -> None:
-        named = named_files(text, self.files)
+        named = named_files(text, self.repository.files(), self.repository.name)
         if named:
             raise RefError(f"{where} names a file of the repository ({', '.join(named[:3])}): "
                            "say what the code does, and cite the file in the field for it")
@@ -122,14 +154,43 @@ class _Sealer:
         return out
 
 
-def seal_request(value: Any, *, keys: PathKeys, root: Path, files: Iterable[str] = (),
-                 private: Ed25519PrivateKey | None = None, model_id: str = "") -> Any:
+def seal_request(value: Any, repository: Repository, model_id: str = "") -> Any:
     """``value`` as it may be sent. Raises :class:`RefError` for a path that
     cannot be encrypted, a citation that cannot be made, or a free text that
     names a file."""
     if not model_id and isinstance(value, dict):
         model_id = str(value.get("model_id") or "")
-    return _Sealer(keys, Path(root), frozenset(files), private, model_id).walk(value)
+    return _Sealer(repository, model_id).walk(value)
+
+
+def open_references(value: Any, keys: Callable[[], PathKeys]) -> Any:
+    """``value``, as the server sent it, with every reference this
+    repository's keys open written out: a citation as ``{path, lines,
+    digest}``, or ``path:lines`` inside a text. One they do not open, another
+    repository's, stays as it is, and so does everything where the
+    repository has no key. For reading on this side only."""
+    def one(token: str) -> Any:
+        for kind in KINDS:
+            try:
+                if kind == "cite":
+                    return keys().open_cite(token)
+                return keys().open_path(token, kind) if kind in ("path", "glob") \
+                    else keys().open_text(token, kind)
+            except RefError:
+                continue
+        return token
+
+    def written(m: re.Match[str]) -> str:
+        got = one(m.group())
+        return f"{got['path']}:{got['lines']}" if isinstance(got, dict) else got
+
+    if isinstance(value, dict):
+        return {k: open_references(v, keys) for k, v in value.items()}
+    if isinstance(value, list):
+        return [open_references(v, keys) for v in value]
+    if not isinstance(value, str) or PREFIX not in value:
+        return value
+    return one(value) if is_token(value) else TOKEN.sub(written, value)
 
 
 # --- what a model already holds --------------------------------------------------
@@ -215,4 +276,5 @@ def digest(items: Iterable[Item]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
-__all__ = ["Item", "changes", "digest", "named_files", "read_items", "seal_request"]
+__all__ = ["Item", "Repository", "changes", "digest", "named_files", "open_references",
+           "read_items", "repository_at", "seal_request"]
