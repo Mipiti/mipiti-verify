@@ -403,7 +403,11 @@ def _opened(root, *more, ok=True):
     return {o["assertion_id"]: o for o in json.loads(out)}
 
 
-def test_a_listed_reader_opens_what_the_judge_wrote(judged, server):
+def test_a_listed_reader_opens_what_the_judge_wrote(judged, server, monkeypatch):
+    # As a user runs it, with the command line's own default: the pinned
+    # key's signature is enough to read by.
+    from mipiti_verify import post_quantum
+    monkeypatch.setitem(post_quantum.REQUIRE, "on", True)
     got = _opened(judged)
     assert "zebra-crossing-77" in got["a1"]["original"]["reasoning"]
     assert got["a1"]["original"]["params"]["file"] == "src/auth.py"

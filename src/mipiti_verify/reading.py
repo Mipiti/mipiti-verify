@@ -124,9 +124,11 @@ def signed_rows(run: dict[str, Any], ctx: dict[str, Any], *, repo: str, pinned: 
         )
 
         try:
+            # The key the reader pins is enough to read by, as a CI identity
+            # is: `audit` is what holds a run to a post-quantum signature.
             got = verify_customer_dsse_bundle(
                 str(run["dsse_bundle"]), content_hash=str(run.get("content_hash") or ""),
-                expected_fingerprint=pinned)
+                expected_fingerprint=pinned, require_post_quantum=False)
         except CustomerDsseVerificationError as e:
             raise OriginalsError(f"altered: {e}") from e
         return _rows(got.statement, ctx)
@@ -182,7 +184,7 @@ def inner_statement(bundle_json: str, ctx: dict[str, Any], *, repo: str, pinned:
         predicate = json.loads(base64.b64decode(bundle["payload"]))["predicate"]
         return verify_customer_dsse_bundle(
             bundle_json, content_hash=predicate_hash(predicate), expected_fingerprint=pinned,
-            predicate_type=originals.PREDICATE_TYPE).statement
+            predicate_type=originals.PREDICATE_TYPE, require_post_quantum=False).statement
     except CustomerDsseVerificationError as e:
         raise OriginalsError(f"altered: the inner signature: {e}") from e
     except (ValueError, KeyError, TypeError) as e:

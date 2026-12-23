@@ -100,6 +100,7 @@ def verify_customer_dsse_bundle(
     expected_fingerprint: str,
     expected_pq_fingerprint: str = "",
     predicate_type: str = PREDICATE_TYPE,
+    require_post_quantum: bool | None = None,
 ) -> CustomerDsseResult:
     """Verify a ``customer-dsse`` bundle fully offline.
 
@@ -121,6 +122,9 @@ def verify_customer_dsse_bundle(
             unpinned, and a bundle with none reads as classically signed.
         predicate_type: What the Statement must be of: a verification run,
             unless the caller asks for another.
+        require_post_quantum: Whether the pinned key's signature needs a
+            verifying ML-DSA-87 one beside it; ``None`` leaves it to the
+            command line's setting.
 
     Returns:
         ``CustomerDsseResult`` on success.
@@ -258,9 +262,9 @@ def verify_customer_dsse_bundle(
     trusted = (PQ.TrustedKeys(source="--expected-workspace-pq-key",
                               companions={computed_fp: expected_pq_fingerprint})
                if expected_pq_fingerprint else None)
-    pq = PQ.check(pae, ecdsa_kid=computed_fp, signature_b64=_text("pq_signature"),
-                  kid=_text("pq_key_fingerprint"), algorithm=_text("pq_algorithm"),
-                  trusted=trusted, embedded_key_b64=_text("pq_public_key"))
+    pq = PQ.check(pae, require=require_post_quantum, ecdsa_kid=computed_fp,
+                  signature_b64=_text("pq_signature"), kid=_text("pq_key_fingerprint"),
+                  algorithm=_text("pq_algorithm"), trusted=trusted, embedded_key_b64=_text("pq_public_key"))
     if pq.failed:
         raise CustomerDsseVerificationError(f"step 5: post-quantum signature: {pq.detail}")
 
