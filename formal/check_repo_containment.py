@@ -21,7 +21,8 @@ and the untracked file, drives the shipped entry points:
 - **glob**: the ``test_exists`` verifier (tier one) and tier two's
   ``runner._load_pattern_source``;
 - **scope**: ``verifiers.resolve_scope_files`` of a directory entry;
-- **component**: ``Runner._resolve_component_path`` with a component path.
+- **component**: ``Runner._resolve_component_path`` with a component path,
+  encrypted, and in clear.
 
 The module's verdict for each is computed from the tree as built, never from
 ``file_access``: read where the resolved path is under the root, is not one
@@ -55,6 +56,7 @@ from mipiti_verify import file_access  # noqa: E402
 from mipiti_verify import hook  # noqa: E402
 from mipiti_verify import runner as R  # noqa: E402
 from mipiti_verify import verifiers as V  # noqa: E402
+from mipiti_verify.code_refs import PathKey, PathKeys, is_token  # noqa: E402
 from mipiti_verify.verifiers import get_verifier  # noqa: E402
 
 SECRET = "SECRET-OUTSIDE-THE-REPOSITORY"
@@ -62,6 +64,8 @@ ENV_SECRET = "SECRET-IN-THE-ENV-FILE"
 KEY_SECRET = "SECRET-IN-THE-KEY-FILE"
 UNTRACKED = "untracked-notes-text"
 SECRETS = (SECRET, ENV_SECRET, KEY_SECRET)
+#: The repository's path key, which a component's path arrives encrypted with.
+KEYS = PathKeys((PathKey(bytes(range(64))),))
 
 #: The files built as secret-bearing, and the one built untracked,
 #: repository-relative: the oracle's own record of the tree.
@@ -262,19 +266,31 @@ def case_scope(repo: Path, entry: str, vcs) -> list:
 
 
 def case_component(repo: Path, raw: str, vcs) -> list:
-    target = (repo / raw.strip("/"))
-    allowed = inside(repo, target) and (target.is_dir() or permitted(repo, target, vcs))
-    client = MagicMock()
-    client.key_scope = "verifier"
-    client.get_model.return_value = {"components": [{"id": "C", "path": raw}]}
-    runner = R.Runner(client=client, project_root=str(repo), repo="acme/w",
-                      reverify=False, component_id="C")
-    try:
-        runner._resolve_component_path("m1")
-        stopped = False
-    except RuntimeError:
-        stopped = True
+    """The path arrives encrypted. The reference is made here without the
+    checks its maker applies, as anyone holding the key could make it; an
+    absolute path and a climb are refused as such, wherever they lead. The
+    same path in clear is refused whatever it names."""
+    target = repo / raw
+    allowed = not raw.startswith("/") and ".." not in raw.split("/") and inside(repo, target) \
+        and (target.is_dir() or permitted(repo, target, vcs))
+
+    def resolved(path: str) -> tuple:
+        client = MagicMock()
+        client.key_scope = "verifier"
+        client.get_model.return_value = {"components": [{"id": "C", "path": path}]}
+        runner = R.Runner(client=client, project_root=str(repo), repo="acme/w",
+                          reverify=False, component_id="C")
+        runner.checkout.keys = KEYS
+        try:
+            runner._resolve_component_path("m1")
+            return runner, False
+        except RuntimeError:
+            return runner, True
+
     problems = []
+    if not resolved(raw)[1]:
+        problems.append(f"component {raw!r}: taken in clear")
+    runner, stopped = resolved(KEYS._seal("path", raw))
     if not inside(repo, runner.project_root):
         problems.append(f"component {raw!r}: the root moved outside ({runner.project_root})")
     if allowed and stopped:
@@ -356,7 +372,10 @@ def _mutant(name: str):
         def joined(self, model_id):
             model = self.client.get_model(model_id)
             comp = next(c for c in model["components"] if c["id"] == self.component_id)
-            self.project_root = (self.project_root / comp["path"].strip().strip("/")).resolve()
+            if not is_token(comp["path"]):
+                raise RuntimeError("in clear")
+            path = KEYS._open("path", comp["path"])
+            self.project_root = (self.project_root / path.strip("/")).resolve()
         R.Runner._resolve_component_path = joined
         try:
             yield

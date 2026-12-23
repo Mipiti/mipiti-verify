@@ -32,7 +32,7 @@ mipiti-verify run <model_id> \
 
 API keys are workspace-scoped — `--all` verifies every model accessible by the key that is bound to the repository the verifier runs in: a model whose provenance names another repository is skipped with a notice, one that names this repository has every coverage gap reported, and one that names none is reported only if it has at least one assertion bound here (otherwise a single line says so).
 
-**Code an answer cites.** An answer to a model's behavioural question may cite the lines of code it was read from, by digest: the code never leaves your machine, not even to be hashed. `mipiti-verify cite src/auth.py:40-44` prints `[{"path", "lines", "digest"}]`, the form an answer's `cites` takes; the digest is SHA-256 of the lines, each with its trailing whitespace stripped, joined by line breaks. On every run, `run` reads each cited span on the checkout (paths are relative to the repository root) and reports it:
+**Code an answer cites.** An answer to a model's behavioural question may cite the lines of code it was read from: the code never leaves your machine, not even to be hashed. `mipiti-verify cite src/auth.py:40-44` prints a JSON array holding one encrypted citation, the path, the lines and their digest together, the form an answer's `cites` takes; the digest is SHA-256 of the lines, each with its trailing whitespace stripped, joined by line breaks. On every run, `run` reads each cited span on the checkout (paths are relative to the repository root) and reports it:
 
 | Status | Meaning |
 |---|---|
@@ -46,7 +46,47 @@ API keys are workspace-scoped — `--all` verifies every model accessible by the
 
 An answer with a `changed`, `missing` or `refused` span is shown on the model as unconfirmed, and what it established credits nothing until the answer is re-confirmed against the code as it is now, or corrected. The run's summary counts each status (`cited_spans`) and prints a line when spans changed. Reading or reporting the spans never changes the run's verdicts, and a dry run or a developer key reports none.
 
-What leaves the checkout: CI's status says only whether code the citing agent cited by digest still stands there (an equality answer per span per run to a digest the platform holds); nothing else of the repository leaves the checkout. The verifier never sends a digest or any text of the code, and never hashes a span that carries no digest.
+What leaves the checkout: a status per span, saying whether the cited code still stands there, and for a moved one its new citation, encrypted. The platform holds a citation it cannot read, and a span this repository's key does not open belongs to another repository and is not reported.
+
+### Setting a repository up
+
+Mipiti is sent no path, line number, value or code of your repository, and CI runs only what someone on your side approved. That takes three small files, committed by pull request:
+
+| File | Holds |
+|---|---|
+| `.mipiti/path-key` | the key paths are encrypted with. Whoever has the repository can read and make references; Mipiti cannot |
+| `.mipiti/approvers` | who may approve what CI runs: one line a machine, a name and an Ed25519 public key |
+| `.mipiti/readers` | who can open the explanations as the judge wrote them: one line a machine, a name and an ML-KEM-1024 public key. Optional |
+
+```bash
+mipiti-verify init --name alice-laptop --reader   # once a machine: makes what is missing, names what to commit
+mipiti-verify protect <model_id>                  # encrypts the paths a model holds, and approves its assertions
+mipiti-verify approve <model_id>                  # approves assertions written since, listed in full first
+```
+
+The private keys stay on the machine: in the operating system's keychain, or in an owner-only file outside the repository where there is none.
+
+- **References.** A path, a glob, a module file's name, a cited range or an expected hash is sent as `mp1.<key id>.<ciphertext>`. The same path always gives the same reference, so Mipiti can tell that two are equal, and nothing more. In a public repository the key is public, as the code is.
+- **Approvals.** `run` and the `attest-*` commands read and run nothing for an assertion no listed key approved exactly as it stands: it is reported `skipped`, with the reason, and proves nothing until it is approved. No option turns this off. Removing a line from `.mipiti/approvers` stops what that key approved. With `--yes`, `protect` and `approve` need `--expect` and the digest printed beside the list that was read.
+- **What a result says.** Copied code, values, paths and line numbers are removed from a result's text before it is signed and sent, by comparing it with the source the check read. Names of functions and classes stay. Copies are what it removes: a judge's own description of what the code does is sent. Fingerprints of files are keyed.
+- **A request of your own.** `mipiti-verify protect-json request.json` prints a JSON request with its paths encrypted and its assertions approved. It contacts nothing.
+- **What changed.** `mipiti-verify changed <model_id> --since <commit>` prints how many files changed in each component, naming none.
+
+### Opening the original explanations
+
+Where `.mipiti/readers` lists anyone, each run also sends the judge's text unfiltered, encrypted for them alone. Mipiti stores it and holds no key to it.
+
+```bash
+mipiti-verify open <model_id>                          # a page served by your own machine
+mipiti-verify readers new-key bob-desktop              # on Bob's machine: prints the line to add by pull request
+mipiti-verify readers add bob-desktop <model_id>       # by someone who can open them: the earlier runs too
+mipiti-verify share <model_id> <assertion_id> --key "NAME mlkem1024:..."   # chosen results only, as for an auditor
+mipiti-verify readers remove bob-desktop <model_id>    # later runs are not encrypted for it
+```
+
+`open` shows a text only where it matches what your repository's CI signed. The repository is taken from your checkout (or `--repo HOST/OWNER/NAME`), never from the server. Runs signed with a key of your own need `--trusted-key`, your copy of its public half. Removing a reader cannot take back what it opened before.
+
+So that no person has to be the only reader, a key can be held wrapped by your cloud's key service. `readers new-service-account NAME --wrap COMMAND --output FILE` hands a new private key to your command on standard input, writes only what the command returns, and prints the public line. `open`, `share` and `readers add` take the key back with `--service-account FILE --unwrap COMMAND`.
 
 ### Which files the verifier reads
 
