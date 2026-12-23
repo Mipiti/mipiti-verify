@@ -4,6 +4,7 @@ nobody without the key makes or opens one; what opens is checked again."""
 from __future__ import annotations
 
 import base64
+import json
 
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESSIV
@@ -96,6 +97,49 @@ def test_a_citation_is_one_token():
                 {**cite, "path": "../a"}):
         with pytest.raises(RefError):
             KEYS.seal_cite(bad)
+
+
+#: One assertion per shape a parameter can name a place in, and what must not
+#: be readable once sealed.
+PARAMS = [
+    ("function_exists", {"file": "src/auth.py", "name": "login"}, ["auth"]),
+    ("file_hash", {"file": "src/a.bin", "algorithm": "sha256", "expected_hash": DIGEST,
+                   "scope_file": "src/pins.py"}, ["a.bin", "pins", DIGEST]),
+    ("dependency_exists", {"manifest": "app/pyproject.toml", "package": "flask"}, ["app/"]),
+    ("test_exists", {"pattern": "tests/**/test_auth*.py"}, ["tests", "auth"]),
+    ("test_attested", {"test": "tests/test_auth.py::TestLogin::test_ok",
+                       "mechanism": "src/auth.py::Login.check"}, ["test_auth", "TestLogin",
+                                                                  "src/"]),
+    ("test_attested", {"test": "tests.test_auth.TestLogin::test_ok"}, ["test_auth"]),
+    ("test_attested", {"pattern": "tests/test_auth.py"}, ["test_auth"]),
+    ("import_present", {"file": "web/a.ts", "module": "../lib/session"}, ["web", "session"]),
+    ("sink_default_deny", {"scope": ["src/db/**/*.py", "src/q.py"], "sinks": [{"callee": "run"}],
+                           "allowlist": [{"file": "src/db/admin.py", "site": "42",
+                                          "callee": "run", "reason": "fixed",
+                                          "reviewed_by": "a"}]}, ["src", "admin", "42"]),
+    ("sink_default_deny", {"scope": "src"}, ["src"]),
+]
+
+
+@pytest.mark.parametrize("type_,params,hidden", PARAMS)
+def test_params_are_sealed_whole_and_open_as_they_were(type_, params, hidden):
+    sealed = KEYS.seal_params(type_, params)
+    assert not [h for h in hidden if h in json.dumps(sealed)]
+    assert KEYS.open_params(type_, sealed) == params
+    assert KEYS.seal_params(type_, sealed) == sealed == KEYS.seal_params(type_, params)
+    for keys in (OTHER, KEYS):
+        with pytest.raises(RefError):
+            keys.open_params(type_, sealed if keys is OTHER else params)
+
+
+def test_what_is_no_place_stays_readable():
+    for type_, params in [("test_attested", {"test": "test_ok"}),
+                          ("import_present", {"module": "hmac"}),
+                          ("pattern_matches", {"pattern": "a/b", "target": "feature_description"}),
+                          ("function_exists", {"name": "login"})]:
+        assert KEYS.seal_params(type_, params) == params == KEYS.open_params(type_, params)
+    sealed = KEYS.seal_params(*PARAMS[4][:2])
+    assert sealed["test"].endswith("::test_ok") and sealed["mechanism"].endswith("::Login.check")
 
 
 def test_a_new_first_key_encrypts_and_the_old_one_still_opens():

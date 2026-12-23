@@ -316,7 +316,7 @@ class TestParameterDefined:
             project_root,
         )
         assert r.passed is True
-        assert "256" in r.details
+        assert "256" not in r.details
 
     def test_value_pattern_mismatch(self, rtl_file, project_root):
         v = ParameterDefinedVerifier()
@@ -325,7 +325,7 @@ class TestParameterDefined:
             project_root,
         )
         assert r.passed is False
-        assert "256" in r.details
+        assert "256" not in r.details
 
     def test_module_not_found(self, rtl_file, project_root):
         v = ParameterDefinedVerifier()

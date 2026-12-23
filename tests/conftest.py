@@ -155,6 +155,26 @@ def _classical_fixtures_allowed(monkeypatch):
     monkeypatch.setitem(post_quantum.REQUIRE, "on", False)
 
 
+# A run verifies only what a listed key approved, with its references
+# encrypted. Most fixtures here serve plain assertions because they test
+# something else: for them a repository's key is fixed and every assertion
+# reads as approved, opened as it is served. A test of the real rule asks for
+# `real_checkout`, which the fixture below leaves alone.
+@pytest.fixture(autouse=True)
+def _plain_fixtures_admitted(request, monkeypatch):
+    if "real_checkout" in request.fixturenames:
+        return
+    from mipiti_verify.checkout import Checkout
+    from mipiti_verify.code_refs import PathKey, PathKeys
+    monkeypatch.setattr(Checkout, "keys", PathKeys((PathKey(bytes(range(64))),)))
+    monkeypatch.setattr(Checkout, "admit", lambda self, model_id, served: (served, "", ""))
+
+
+@pytest.fixture
+def real_checkout():
+    """The rule as a user's run applies it."""
+
+
 @pytest.fixture
 def requires_post_quantum_by_default(monkeypatch):
     """The command line as a user runs it: no variable, so the default holds."""

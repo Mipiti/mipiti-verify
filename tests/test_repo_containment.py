@@ -54,14 +54,25 @@ def test_a_mechanism_file_outside_the_root_is_not_read(tree, file):
     assert spans == [] and "escapes" in why
 
 
-def test_a_component_path_outside_the_root_stops_the_run(tree):
+@pytest.mark.parametrize("path,why", [
+    ("clear", "not encrypted"), ("outside", "climbs out"), ("linked", "outside the repository"),
+    ("foreign", "does not open")])
+def test_a_component_path_that_is_not_in_this_repository_stops_the_run(tree, path, why):
+    """Clear, climbing out, reaching out through a link, or encrypted for
+    another repository."""
+    from mipiti_verify.code_refs import PathKey, PathKeys
+
     repo, _outside = tree
     client = MagicMock()
     client.key_scope = "verifier"
-    client.get_model.return_value = {"components": [{"id": "C", "path": "../outside"}]}
     runner = Runner(client=client, project_root=str(repo), repo="acme/w",
                     reverify=False, component_id="C")
-    with pytest.raises(RuntimeError, match="outside the repository"):
+    keys = runner.checkout.keys
+    client.get_model.return_value = {"components": [{"id": "C", "path": {
+        "clear": "../outside", "outside": keys._seal("path", "../outside"),
+        "linked": keys.seal_path("link_dir"),
+        "foreign": PathKeys((PathKey(b"x" * 64),)).seal_path("tests")}[path]}]}
+    with pytest.raises(RuntimeError, match=why):
         runner._resolve_component_path("m1")
     assert runner.project_root == repo.resolve()
 
@@ -70,8 +81,9 @@ def test_a_component_path_inside_moves_the_root(tree):
     repo, _outside = tree
     client = MagicMock()
     client.key_scope = "verifier"
-    client.get_model.return_value = {"components": [{"id": "C", "path": "tests"}]}
     runner = Runner(client=client, project_root=str(repo), repo="acme/w",
                     reverify=False, component_id="C")
+    client.get_model.return_value = {"components": [
+        {"id": "C", "path": runner.checkout.keys.seal_path("tests")}]}
     runner._resolve_component_path("m1")
     assert runner.project_root == (repo / "tests").resolve()

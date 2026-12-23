@@ -19,11 +19,11 @@ the verifier reads every cited span on the checkout and reports it:
 - ``unchecked``: past the cap of spans read in one run.
 
 **What leaves the checkout.** Only those statuses, and a moved span's new
-range: the verifier never sends a digest or any text of the code. Each
-status answers one question about code the platform already holds the digest
-of: are those lines still there. A span without a digest is never hashed,
-whatever path it names, so the platform cannot use a run to learn what a file
-holds, and a file the file-access rule refuses is never read.
+citation, encrypted (:func:`check_sealed`): the platform sees neither the
+path, the lines nor the digest, and never any text of the code. Each status
+answers one question an encrypted citation asks: are those lines still there.
+The platform cannot make a citation, so it cannot use a run to learn what a
+file holds, and a file the file-access rule refuses is never read.
 
 The digest is SHA-256 of the cited lines joined by ``\\n``, each with its
 trailing whitespace stripped.
@@ -37,6 +37,7 @@ from typing import Any
 
 # The one digest of cited code and the citation made from it live with the
 # file-access rule, a module mipiti-mcp carries verbatim.
+from .code_refs import PathKeys, RefError
 from .file_access import CiteRefused, cite, digest_lines, refusal
 
 #: The largest file read to look for a span (bytes): a larger file is
@@ -107,5 +108,38 @@ def check_all(root: Path, spans: list[dict[str, Any]],
     return out
 
 
-__all__ = ["MAX_FILE_BYTES", "MAX_SPANS_PER_RUN", "CiteRefused", "check_all", "check_span",
-           "cite", "digest_lines"]
+def check_sealed(root: Path, spans: list[dict[str, Any]], keys: PathKeys,
+                 notes: list[str] | None = None) -> list[dict[str, Any]]:
+    """The report of the spans a model holds for this repository, each served
+    as ``{span_id, cite}`` with the citation encrypted. One that does not open
+    with this repository's keys is another repository's, and is not reported:
+    its own run answers for it. A moved span comes back as a new citation."""
+    opened: list[dict[str, Any]] = []
+    cites: dict[str, dict[str, str]] = {}
+    foreign = 0
+    for s in spans:
+        if not isinstance(s, dict):
+            continue
+        sid = str(s.get("span_id", ""))
+        try:
+            held = keys.open_cite(str(s.get("cite") or ""))
+        except RefError:
+            foreign += 1
+            continue
+        start, _, end = held["lines"].partition("-")
+        cites[sid] = held
+        opened.append({"span_id": sid, "path": held["path"], "digest": held["digest"],
+                       "lines": [int(start), int(end or start)]})
+    report = check_all(root, opened, notes)
+    for item in report:
+        if "lines" in item:
+            item["cite"] = keys.seal_cite({**cites[item["span_id"]], "lines": item.pop("lines")})
+    if foreign and notes is not None:
+        notes.append(f"{foreign} cited span(s) do not open with this repository's keys and "
+                     "were not reported: another repository's, or not yet encrypted "
+                     "('mipiti-verify protect')")
+    return report
+
+
+__all__ = ["MAX_FILE_BYTES", "MAX_SPANS_PER_RUN", "CiteRefused", "check_all", "check_sealed",
+           "check_span", "cite", "digest_lines"]

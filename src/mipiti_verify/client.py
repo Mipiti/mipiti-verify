@@ -193,6 +193,7 @@ class MipitiClient:
         pq_algorithm: str = "",
         pq_signature: str = "",
         pq_key_fingerprint: str = "",
+        originals: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """POST /api/models/{id}/verification/results
 
@@ -213,12 +214,18 @@ class MipitiClient:
         ``pq_*`` carry the workspace key's ML-DSA-87 companion signature over
         the same ``signed_hash`` string, required by a workspace that
         registered a post-quantum key beside its ECDSA one.
+
+        ``originals`` are the unfiltered explanations, encrypted for the
+        readers the repository lists; the server holds no key to them. Each
+        result names its own by commitment.
         """
         body: dict[str, Any] = {
             "pipeline": pipeline,
             "results": results,
             "content_hash": content_hash,
         }
+        if originals:
+            body["originals"] = originals
         if bundle:
             body["bundle"] = bundle
         if signature:

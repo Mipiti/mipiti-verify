@@ -14,10 +14,15 @@ from typing import Any
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
+from . import outbound
+from .checkout import Checkout
 from .client import MipitiClient
+from .code_refs import RefError
 from .customer_dsse_signer import (
     sign_verification_statement as sign_customer_dsse_statement,
 )
+from .originals import READERS_FILE, OriginalsError, Seal
+from .originals import context as originals_context
 from .sigstore_signer import sign_verification_statement
 from .tier2 import ABSENCE_TYPES, SUBJECT_FEATURE_DESCRIPTION, SUBJECT_REPOSITORY_FILE
 from .verifiers import get_verifier
@@ -592,6 +597,14 @@ class Runner:
                     f"regular expression: {e}"
                 ) from e
         self.project_root = Path(project_root).resolve()
+        #: What the repository says of this run: its keys, approvers, readers.
+        self.checkout = Checkout(self.project_root)
+        #: assertion id -> it with its references opened, or ``None`` where
+        #: CI does not run it. The served form is what is signed and sent.
+        self._opened: dict[str, dict[str, Any] | None] = {}
+        self._not_run: dict[str, tuple[str, str]] = {}
+        #: assertion id -> its tier-2 judgment's text as the judge wrote it.
+        self._originals: dict[str, dict[str, Any]] = {}
         self.repo = repo or _auto_detect_repo(self.project_root)
         self.component_id = component_id
         self.auto_component_path = auto_component_path
@@ -983,9 +996,15 @@ class Runner:
                     " using --project-root as-is[/yellow]"
                 )
             return
-        comp_path = (target.get("path") or "").strip().strip("/")
+        comp_path = (target.get("path") or "").strip()
         if not comp_path:
             return
+        try:
+            comp_path = self.checkout.keys.open_path(comp_path)
+        except RefError as e:
+            raise RuntimeError(
+                f"Component {self.component_id!r}: {e}; refusing to verify against "
+                "another tree") from e
         from .verifiers import PathTraversalError, safe_resolve_path
         try:
             # The component's directory under the project root, never outside
@@ -1012,7 +1031,7 @@ class Runner:
         unconfirmed}``, empty where the model has no
         spans. A failure to read or report them is shown and leaves the run's
         verdicts as they are."""
-        from .cited_spans import check_all
+        from .cited_spans import check_sealed
 
         try:
             got = self.client.get_cited_spans(model_id)
@@ -1023,9 +1042,15 @@ class Runner:
         if not spans:
             return {}
         notes: list[str] = []
-        report = check_all(root, spans, notes)
+        try:
+            report = check_sealed(root, spans, self.checkout.keys, notes)
+        except RefError as e:
+            console.print(f"  [yellow]Cited code not checked: {e}[/yellow]")
+            return {}
         for note in notes:
             console.print(f"  [yellow]Cited code:[/yellow] {note}")
+        if not report:
+            return {}
         counts = {s: sum(1 for r in report if r["status"] == s)
                   for s in ("unchanged", "moved", "changed", "missing", "refused",
                             "unverifiable", "unchecked")}
@@ -1060,7 +1085,10 @@ class Runner:
         pipeline = _pipeline_metadata()
         # VCS-neutral "same code" identity — a content digest of the verified
         # files. Shared by both tier submissions below. Independent of git/SVN/P4.
-        pipeline["source_digest"] = _source_digest(self.project_root, t1_assertions)
+        # Keyed, since the plain hash of a short file can be guessed.
+        digest = _source_digest(self.project_root, [
+            o for a in t1_assertions if (o := self._opened.get(a.get("id", ""))) is not None])
+        pipeline["source_digest"] = self.checkout.keys.fingerprint(digest) if digest else ""
 
         t1_run_ids: list[str] = []
         if t1_results and not self.dry_run and not self._developer_key:
@@ -1149,6 +1177,8 @@ class Runner:
                           f"{len(chunks)} submissions[/dim]")
         run_ids: list[str] = []
         for chunk_assertions, chunk_results in chunks:
+            # Before the rows are signed: each names its original.
+            originals = self._seal_originals(model_id, tier, chunk_results, pipeline)
             content_hash = compute_content_hash(chunk_assertions, chunk_results)
             bundle, signature, signed_hash, dsse_bundle = self._choose_attestation(
                 model_id=model_id,
@@ -1170,9 +1200,35 @@ class Runner:
                 content_hash=content_hash,
                 dsse_bundle=dsse_bundle,
                 **submission,
+                **({"originals": originals} if originals else {}),
             )
             run_ids.append(resp.get("run_id", ""))
         return run_ids
+
+    def _seal_originals(self, model_id: str, tier: int, rows: list[dict[str, Any]],
+                        pipeline: dict[str, Any]) -> dict[str, Any] | None:
+        """One submission's originals, encrypted for the readers the
+        repository lists, each row naming its own; ``None`` where there is
+        none, or no reader. A row's reference adds about 250 bytes to the
+        attested payload, well inside the room a submission leaves."""
+        held = [r for r in rows if tier == 2 and r["assertion_id"] in self._originals]
+        if not held:
+            return None
+        if not self.checkout.readers:
+            console.print(f"  [dim]No reader in {READERS_FILE}: the explanations are kept "
+                          "filtered only[/dim]")
+            return None
+        seal = Seal(originals_context(
+            model_id=model_id, repo=self.repo, commit=str(pipeline.get("commit_sha") or ""),
+            run=str(pipeline.get("run_id") or "")), self.checkout.readers)
+        for row in held:
+            try:
+                row["original"] = seal.add(row["assertion_id"], tier,
+                                           self._originals[row["assertion_id"]])
+            except OriginalsError as e:
+                console.print(f"  [yellow]{row['assertion_id']}: original not kept: {e}"
+                              "[/yellow]")
+        return seal.body()
 
     def _run_tier(
         self, model_id: str, tier: int
@@ -1258,6 +1314,17 @@ class Runner:
             except Exception as e:
                 console.print(f"  [yellow]Warning: component filter failed ({e}), verifying all[/yellow]")
 
+        # What CI does for each: nothing, for one no listed key approved or
+        # whose references do not open here. Decided before anything of it
+        # selects a file.
+        for assertions in controls.values():
+            for a in assertions:
+                a_id = a.get("id", "")
+                opened, why, words = self.checkout.admit(model_id, a)
+                self._opened[a_id] = opened
+                if opened is None:
+                    self._not_run[a_id] = (why, words)
+
         # Filter to assertions referencing changed files when --changed-files is set.
         # Assertions without a file param are always included (can't be scoped).
         # Test-backed assertions are always kept: what a test evidences is
@@ -1270,8 +1337,12 @@ class Runner:
             for ctrl_id, assertions in controls.items():
                 kept = []
                 for a in assertions:
-                    a_file = a.get("params", {}).get("file", "")
-                    if _is_test_backed(a, self.test_file_pattern):
+                    opened = self._opened[a.get("id", "")]
+                    if opened is None:
+                        kept.append(a)
+                        continue
+                    a_file = opened.get("params", {}).get("file", "")
+                    if _is_test_backed(opened, self.test_file_pattern):
                         kept.append(a)
                         if a_file and a_file not in self.changed_files:
                             kept_test_backed += 1
@@ -1314,14 +1385,14 @@ class Runner:
                 futures = {}
                 with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
                     for assertion in all_assertions:
-                        future = pool.submit(self._verify_tier2, assertion)
+                        future = pool.submit(self._verify, assertion, tier)
                         futures[future] = assertion
                     for future in as_completed(futures):
                         assertion = futures[future]
                         a_id = assertion["id"]
                         a_type = assertion["type"]
                         result = future.result()
-                        results.append(_result_row(a_id, a_type, tier, result))
+                        results.append(self._outgoing(assertion, tier, result))
                         details.append(_detail_record(a_id, a_type, tier, result))
                         progress.advance(task)
             else:
@@ -1330,16 +1401,85 @@ class Runner:
                     a_id = assertion["id"]
                     a_type = assertion["type"]
 
-                    if tier == 1:
-                        result = self._verify_tier1(assertion)
-                    else:
-                        result = self._verify_tier2(assertion)
-
-                    results.append(_result_row(a_id, a_type, tier, result))
+                    result = self._verify(assertion, tier)
+                    results.append(self._outgoing(assertion, tier, result))
                     details.append(_detail_record(a_id, a_type, tier, result))
                     progress.advance(task)
 
         return results, details, all_assertions
+
+    def _verify(self, served: dict[str, Any], tier: int) -> dict[str, Any]:
+        """One assertion's result, from its opened form; one CI does not run
+        reads nothing and says why."""
+        a_id = served.get("id", "")
+        opened = self._opened[a_id]
+        if opened is None:
+            why, words = self._not_run[a_id]
+            return {"status": "skipped", "details": words, "skip_reason": why,
+                    "not_run": why}
+        if tier == 1:
+            return self._verify_tier1(opened)
+        shown: dict[str, Any] = {}
+        return {**self._verify_tier2(opened, shown), **shown}
+
+    def _outgoing(self, served: dict[str, Any], tier: int,
+                  result: dict[str, Any]) -> dict[str, Any]:
+        """The row that leaves CI: every text of it filtered against the
+        source the check read, every fingerprint keyed. The run's own report
+        keeps the text as it was. The one place a row is made."""
+        a_id, a_type = served["id"], served["type"]
+        row = _result_row(a_id, a_type, tier, result)
+        if result.get("not_run"):
+            row["not_run"] = result["not_run"]
+            return row
+        opened = self._opened[a_id] or served
+        described = result.get("subject_kind") == SUBJECT_FEATURE_DESCRIPTION
+        sources: list[tuple[str, bool]] = []
+        if not described:
+            try:
+                sources = self.checkout.sources(opened.get("params") or {}, self.project_root)
+                if result.get("source"):
+                    named = str((opened.get("params") or {}).get("file") or "x.py")
+                    sources.append((result["source"], outbound.is_config(named)))
+            except (OSError, ValueError):
+                sources = []
+                result = {**result, "unfiltered": True}
+        try:
+            if result.get("unfiltered"):
+                raise RefError("the source could not be read again")
+            # A description check read the server's own text, and nothing here.
+            text = str if described else self.checkout.outbound(opened, sources).explanation
+        except (OSError, ValueError):
+            text = _withheld
+        # A judgment made in this run keeps its text whole for the readers the
+        # repository lists. One reused holds only what was sent before: it
+        # names the seal of the run that made it, which holds its original.
+        if tier == 2 and row["reasoning"] and row["reviewer"] != "cache":
+            self._originals[a_id] = {"reasoning": row["reasoning"], "details": row["details"],
+                                     "params": {k: v for k, v in
+                                                (opened.get("params") or {}).items()
+                                                if k != "target_content"}}
+        row["details"] = text(str(result.get("details_sent", row["details"])))
+        row["reasoning"] = text(row["reasoning"])
+        held = served.get("tier2_cached") if tier == 2 else served
+        held = held if isinstance(held, dict) else {}
+        original = held.get("original")
+        if row["reviewer"] == "cache" and isinstance(original, dict):
+            row["original"] = {f: str(original.get(f) or "")
+                               for f in ("seal", "commitment", "sha256")}
+        for field in ("evidence_hash", "tier2_evidence_hash"):
+            if not row.get(field):
+                continue
+            keys = self.checkout.keys
+            was = str(held.get("evidence_hash") or "")
+            # The held fingerprint is of this very content, under an older
+            # key or none: the row says so, so the change of fingerprint is
+            # not read as a change of evidence.
+            if was and keys.same_fingerprint(was, row[field]) \
+                    and was != keys.fingerprint(row[field]):
+                row["restates"] = was
+            row[field] = keys.fingerprint(row[field])
+        return row
 
     def _verify_tier1(self, assertion: dict) -> dict[str, Any]:
         """Run Tier 1 mechanical verification."""
@@ -1374,10 +1514,22 @@ class Runner:
                     out[count] = value
             return out
         except Exception as e:
-            return {"status": "fail", "details": f"Verifier error: {e}"}
+            return {"status": "fail", "details": f"Verifier error: {e}",
+                    "details_sent": f"Verifier error: {outbound.error(e)}"}
 
-    def _verify_tier2(self, assertion: dict) -> dict[str, Any]:
+    def _same_evidence(self, held: Any, digest: str) -> bool:
+        """Whether a stored verdict's fingerprint is of this evidence. One
+        kept from before fingerprints were keyed is compared as it is."""
+        held = str(held or "")
+        return held == digest or (bool(held) and held.startswith("hk1:")
+                                  and self.checkout.keys.same_fingerprint(held, digest))
+
+    def _verify_tier2(self, assertion: dict,
+                      shown: dict[str, Any] | None = None) -> dict[str, Any]:
         """Run Tier 2 semantic verification using AI provider.
+
+        ``shown`` is given what the judge was shown, which its answer's text
+        is compared with before it leaves (:meth:`_outgoing`).
 
         The backend payload MUST carry the structured ``type`` +
         ``params`` fields. The runner renders its own per-type
@@ -1623,6 +1775,9 @@ class Runner:
                 except Exception:
                     pass
 
+        if shown is not None:
+            shown.update(source=source_code, subject_kind=subject_kind)
+
         # Pre-LLM fail-closed guard. If a type requires source-code
         # evidence and loading produced nothing, refuse to call the LLM:
         # an empty SOURCE_CODE block leaves nothing for the model to
@@ -1754,7 +1909,7 @@ class Runner:
             a_id = str(assertion.get("id", "")) if isinstance(assertion, dict) else ""
             if (
                 isinstance(cached, dict)
-                and cached.get("evidence_hash") == ev_hash
+                and self._same_evidence(cached.get("evidence_hash"), ev_hash)
                 and cached.get("status") in _REUSABLE_TIER2_STATUSES
                 # A verdict earned over at least as many judgments as this run
                 # asks for already clears the bar being asked about, so a run
@@ -1897,7 +2052,8 @@ class Runner:
             return {"status": "skipped", "details": f"Provider not available: {e}",
                     "skip_reason": SKIP_NO_PROVIDER}
         except Exception as e:
-            return {"status": "fail", "details": f"Tier 2 error: {e}"}
+            return {"status": "fail", "details": f"Tier 2 error: {e}",
+                    "details_sent": f"Tier 2 error: {outbound.error(e)}"}
 
 
 
@@ -1927,6 +2083,10 @@ _DECLARATION_TYPES = frozenset({
 
 _NOT_FOUND_DECLARATION = re.compile(
     r"^\s*REASON:\s*NOT_FOUND\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def _withheld(text: str) -> str:
+    return outbound.WITHHELD if text else text
 
 
 def _declared_not_found(reasoning: str) -> bool:

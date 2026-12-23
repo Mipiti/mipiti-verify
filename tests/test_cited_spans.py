@@ -15,6 +15,7 @@ import pytest
 from mipiti_verify import cited_spans as cs
 from mipiti_verify import file_access
 from mipiti_verify.cited_spans import check_all, digest_lines
+from mipiti_verify.code_refs import PathKey, PathKeys
 
 CODE = ["import os", "", "def check(op):", "    if op.cls != 'admin':", "        raise Denied()",
         "    return True"]
@@ -203,19 +204,28 @@ def test_the_run_reports_every_span_and_counts_them(tmp_path):
 
     root = _repo(tmp_path)
     _rewrite(root, ["# moved"] + CODE)
-    runner = Runner.__new__(Runner)
-    runner.client = MagicMock()
+    runner = Runner(client=MagicMock(key_scope="verifier"), project_root=str(root), repo="a/b")
+    keys = runner.checkout.keys
+
+    def sealed(sid, path="src/auth.py", lines="3-5", digest=digest_lines(CITED), by=keys):
+        return {"span_id": sid, "cite": by.seal_cite(
+            {"path": path, "lines": lines, "digest": digest})}
+
+    (root / "gone").symlink_to(root / ".env")
     runner.client.get_cited_spans.return_value = {"spans": [
-        _span(), _span(span_id="sp-2", path="src/gone.py"), _span(span_id="sp-3", digest=""),
-        _span(span_id="sp-4", path=".env", lines=[3, 3], digest=SECRET)]}
+        sealed("sp-1"), sealed("sp-2", path="src/gone.py"),
+        sealed("sp-3", path="gone", lines="3", digest=SECRET),
+        sealed("another-repo", by=PathKeys((PathKey(b"x" * 64),))), _span(span_id="clear")]}
     runner.client.report_cited_spans.return_value = {"unconfirmed": ["Q2"]}
     out = runner._report_cited_spans("m1", root, {"commit_sha": "abc"})
     sent = runner.client.report_cited_spans.call_args
     assert sent.args[0] == "m1" and sent.kwargs["commit"] == "abc"
-    assert [r["status"] for r in sent.args[1]] == ["moved", "missing", "unverifiable", "refused"]
-    assert all("digest" not in r for r in sent.args[1])
-    assert out == {"checked": 4, "unchanged": 0, "moved": 1, "changed": 0, "missing": 1,
-                   "refused": 1, "unverifiable": 1, "unchecked": 0, "unconfirmed": ["Q2"]}
+    moved = sealed("sp-1", lines="4-6")["cite"]
+    assert sent.args[1] == [{"span_id": "sp-1", "status": "moved", "cite": moved},
+                            {"span_id": "sp-2", "status": "missing"},
+                            {"span_id": "sp-3", "status": "refused"}]
+    assert out == {"checked": 3, "unchanged": 0, "moved": 1, "changed": 0, "missing": 1,
+                   "refused": 1, "unverifiable": 0, "unchecked": 0, "unconfirmed": ["Q2"]}
 
 
 def test_a_model_with_no_spans_or_no_such_read_reports_nothing(tmp_path):

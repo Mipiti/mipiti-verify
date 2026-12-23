@@ -221,7 +221,7 @@ class FileHashVerifier:
 
         if actual == expected:
             return VerifierResult(passed=True, details=f"Hash matches ({algorithm})")
-        return VerifierResult(passed=False, details=f"Hash mismatch: expected {expected[:16]}... got {actual[:16]}...")
+        return VerifierResult(passed=False, details=f"Hash mismatch ({algorithm}): the file is not the one recorded")
 
 
 @register("pattern_matches", soundness=SOUNDNESS_SCAN)

@@ -41,8 +41,12 @@ KEY_BYTES = 64
 MAX_KEYS = 50
 #: A value is padded to a multiple of this many bytes.
 BLOCK = 64
-KINDS = ("path", "glob", "hash", "cite")
+#: ``name`` is a name that spells out a file or module (a test's qualifier, a
+#: relative import); ``line`` a line number.
+KINDS = ("path", "glob", "hash", "cite", "name", "line")
 FINGERPRINT_PREFIX = "hk1:"
+#: The assertion parameters that are one path, whatever the type.
+PATH_PARAMS = ("file", "scope_file", "manifest")
 
 _TOKEN = re.compile(r"mp1\.[0-9a-f]{8}\.[A-Za-z0-9_-]{16,}")
 
@@ -188,6 +192,75 @@ class PathKeys:
         _check(path, "the cited path")
         return {"path": path, "lines": lines, "digest": digest}
 
+    def _seal_plain(self, kind: str, value: str) -> str:
+        if is_token(value):
+            self._open(kind, value)
+            return value
+        return self._seal(kind, value)
+
+    # -- an assertion's parameters
+
+    def _params(self, type_: str, params: dict[str, Any], seal: bool) -> dict[str, Any]:
+        """``params`` with every reference sealed, or opened. The two walk
+        the same fields, so what one hides the other finds."""
+        def path(value: Any, kind: str = "path") -> Any:
+            if not isinstance(value, str):
+                raise RefError(f"a {kind} is not text")
+            return self.seal_path(value, kind) if seal else self.open_path(value, kind)
+
+        def plain(value: Any, kind: str) -> Any:
+            return self._seal_plain(kind, str(value)) if seal else self._open(kind, str(value))
+
+        def qualified(value: Any, kind: str) -> Any:
+            """``<place>::<name>``: the place is hidden, the name stays."""
+            text = str(value)
+            place, sep, name = text.rpartition("::") if kind == "name" else text.partition("::")
+            if not sep:
+                hides = is_token(text) or "/" in text or "\\" in text
+                return plain(text, kind) if hides else value
+            if not place:
+                return value
+            return (path(place) if kind == "path" else plain(place, kind)) + sep + name
+
+        out = dict(params)
+        for field in PATH_PARAMS:
+            if out.get(field):
+                out[field] = path(out[field])
+        if out.get("scope"):
+            entries = out["scope"]
+            out["scope"] = [path(e, "glob") for e in entries] if isinstance(entries, list) \
+                else path(entries, "glob")
+        if out.get("expected_hash"):
+            out["expected_hash"] = plain(str(out["expected_hash"]).strip().lower()
+                                         if seal and not is_token(out["expected_hash"])
+                                         else out["expected_hash"], "hash")
+        if out.get("mechanism"):
+            out["mechanism"] = qualified(out["mechanism"], "path")
+        if type_ == "test_exists" and out.get("pattern"):
+            out["pattern"] = path(out["pattern"], "glob")
+        if type_ == "test_attested":
+            for field in ("test", "pattern"):
+                if out.get(field):
+                    out[field] = qualified(out[field], "name")
+        if type_ == "import_present" and out.get("module") and \
+                (str(out["module"]).startswith(".") or is_token(out["module"])):
+            out["module"] = plain(out["module"], "name")
+        if isinstance(out.get("allowlist"), list):
+            out["allowlist"] = [
+                {**e, **({"file": path(e["file"])} if e.get("file") else {}),
+                 **({"site": plain(e["site"], "line")} if e.get("site") else {})}
+                if isinstance(e, dict) else e for e in out["allowlist"]]
+        return out
+
+    def seal_params(self, type_: str, params: dict[str, Any] | None) -> dict[str, Any]:
+        """An assertion's parameters as they are sent and approved."""
+        return self._params(type_, params or {}, True)
+
+    def open_params(self, type_: str, params: dict[str, Any] | None) -> dict[str, Any]:
+        """The parameters CI verifies with; a reference that is not
+        encrypted, or not for this repository, raises :class:`RefError`."""
+        return self._params(type_, params or {}, False)
+
     def opens(self, token: str, kind: str = "path") -> bool:
         try:
             self._open(kind, token)
@@ -259,5 +332,6 @@ def new_key_line() -> str:
     return "v1:" + base64.b64encode(os.urandom(KEY_BYTES)).decode("ascii")
 
 
-__all__ = ["BLOCK", "FINGERPRINT_PREFIX", "KINDS", "PATH_KEY_FILE", "PathKey", "PathKeys",
+__all__ = ["BLOCK", "FINGERPRINT_PREFIX", "KINDS", "PATH_KEY_FILE", "PATH_PARAMS", "PathKey",
+           "PathKeys",
            "RefError", "is_token", "load_keys", "new_key_line", "normalise", "parse_keys"]

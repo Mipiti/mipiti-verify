@@ -512,7 +512,7 @@ class TestResolveComponentPath:
         runner.client.get_model = MagicMock(return_value={
             "components": [
                 {"id": "CMP0", "path": "ignore"},
-                {"id": "CMP1", "path": "services/auth"},
+                {"id": "CMP1", "path": runner.checkout.keys.seal_path("services/auth")},
             ],
         })
         runner._resolve_component_path("m-1")
@@ -557,7 +557,8 @@ class TestResolveComponentPath:
             component_id="CMP1",
         )
         runner.client.get_model = MagicMock(return_value={
-            "components": [{"id": "CMP1", "path": "services/auth"}],
+            "components": [
+                {"id": "CMP1", "path": runner.checkout.keys.seal_path("services/auth")}],
         })
         runner._resolve_component_path("m-1")
         runner._resolve_component_path("m-1")
@@ -565,19 +566,6 @@ class TestResolveComponentPath:
         # Mock called once, not three times — idempotency guards against
         # re-applying the path-prefix on every tier-N invocation.
         assert runner.client.get_model.call_count == 1
-        assert runner.project_root == sub.resolve()
-
-    def test_path_with_leading_or_trailing_slash_is_normalized(self, tmp_path):
-        sub = tmp_path / "services" / "auth"
-        sub.mkdir(parents=True)
-        runner = self._runner(
-            project_root=str(tmp_path),
-            component_id="CMP1",
-        )
-        runner.client.get_model = MagicMock(return_value={
-            "components": [{"id": "CMP1", "path": "/services/auth/"}],
-        })
-        runner._resolve_component_path("m-1")
         assert runner.project_root == sub.resolve()
 
 

@@ -239,11 +239,11 @@ class ParameterDefinedVerifier:
         if match:
             return VerifierResult(
                 passed=True,
-                details=f"Parameter '{name}' declared at line {line_no} with value '{value}' matching pattern",
+                details=f"Parameter '{name}' declared at line {line_no} with a value matching pattern",
             )
         return VerifierResult(
             passed=False,
-            details=f"Parameter '{name}' value '{value}' does not match pattern '{value_pattern}'",
+            details=f"Parameter '{name}' has a value that does not match pattern '{value_pattern}'",
         )
 
 
