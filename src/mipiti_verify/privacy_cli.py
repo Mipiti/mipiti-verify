@@ -25,7 +25,7 @@ import httpx
 
 from . import protect as P
 from .approvals import APPROVERS_FILE, ApprovalError, approver_line, problem
-from .checkout import Checkout
+from .checkout import Checkout, committed_readers
 from .client import MipitiClient, UnsafePath
 from .code_refs import PATH_KEY_FILE, RefError, new_key_line
 from .machine_keys import MachineKeyError, NoMachineKey, load_approval_key, new_approval_key
@@ -34,7 +34,6 @@ from .originals import (
     OriginalsError,
     Reader,
     lock,
-    parse_reader,
     reader_line,
     share,
 )
@@ -424,12 +423,16 @@ class _Opening:
         return self._verifier
 
     def reader(self, named: str) -> Reader:
-        """A reader by its name in the repository's file, or its whole line."""
-        if " " in named.strip():
-            return parse_reader(named, "--key")
-        found = next((r for r in self.checkout.readers if r.name == named), None)
+        """A reader by its name in the repository's file, as committed on its
+        default branch: nobody else is given access."""
+        here = repo_identity(self.checkout.root)
+        if self.repo != here:
+            raise Refused(f"run this in a checkout of {self.repo}: who may be given access is "
+                          f"read from its default branch, and this is {here or 'no repository'}")
+        found = next((r for r in committed_readers(self.checkout.root) if r.name == named), None)
         if found is None:
-            raise Refused(f"{READERS_FILE} lists no {named}")
+            raise Refused(f"{READERS_FILE} on the default branch lists no {named}: add the line "
+                          "by pull request, and run this again once it is merged")
         return found
 
     def relock(self, model_id: str, reader: Reader, chosen: list[tuple[str, int]] | None = None,
@@ -484,7 +487,8 @@ def readers_list(project_root: str) -> None:
     """The readers this checkout lists."""
     with _told():
         for reader in Checkout(Path(project_root)).readers:
-            say(f"{reader.name}  {reader.key_id}")
+            say(f"{reader.name}  {reader.key_id}"
+                + ("  shared results only" if reader.results_only else ""))
 
 
 @readers.command(name="new-key")
@@ -533,15 +537,19 @@ def new_service_account(name: str, wrap: str, output: str) -> None:
 @click.argument("model_ids", nargs=-1, required=True)
 @_opening
 def readers_add(name: str, model_ids: tuple[str, ...], **options: Any) -> None:
-    """Let NAME, listed in .mipiti/readers, open the earlier runs too.
+    """Let NAME open the earlier runs too.
 
-    Run by anyone who can open them. No text is encrypted again, and no other
+    NAME is listed in .mipiti/readers on the repository's default branch. Run
+    by anyone who can open those runs. No text is encrypted again, and no other
     reader changes.
     """
     with _told():
         opening = _Opening(**options)
         with opening.client:
             reader = opening.reader(name)
+            if reader.results_only:
+                raise Refused(f"{READERS_FILE} lists {name} for shared results only: use "
+                              "'mipiti-verify share'")
             done, failed = 0, []
             for model_id in model_ids:
                 more, why = opening.relock(model_id, reader)
@@ -586,12 +594,15 @@ def readers_remove(name: str, model_ids: tuple[str, ...], even_if_unreadable: bo
 @click.command(name="share")
 @click.argument("model_id")
 @click.argument("results", nargs=-1, required=True, metavar="ASSERTION_ID...")
-@click.option("--key", "to", required=True,
-              help="Who to share with: a name in .mipiti/readers, or the whole line they "
-                   "sent you ('NAME mlkem1024:...')")
+@click.option("--with", "to", required=True, metavar="NAME",
+              help="Who to share with: a name .mipiti/readers lists on the default branch")
 @_opening
 def share_results(model_id: str, results: tuple[str, ...], to: str, **options: Any) -> None:
-    """Let someone open the original explanations of chosen assertions only."""
+    """Let someone open the original explanations of chosen assertions only.
+
+    List a person who should open nothing else with 'results-only' at the end
+    of their line in .mipiti/readers.
+    """
     with _told():
         opening = _Opening(**options)
         with opening.client:

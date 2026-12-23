@@ -58,7 +58,7 @@ Mipiti is sent no path, line number, value or code of your repository, and CI ru
 |---|---|
 | `.mipiti/path-key` | the key paths are encrypted with. Whoever has the repository can read and make references; Mipiti cannot |
 | `.mipiti/approvers` | who may approve what CI runs: one line a machine, a name and an Ed25519 public key |
-| `.mipiti/readers` | who can open the explanations as the judge wrote them: one line a machine, a name and an ML-KEM-1024 public key. Optional |
+| `.mipiti/readers` | who can open the explanations as the judge wrote them: one line a machine, a name and an ML-KEM-1024 public key. `results-only` after it lists someone who opens only what is shared with them. Optional |
 
 ```bash
 mipiti-verify init --name alice-laptop --reader   # once a machine: makes what is missing, names what to commit
@@ -76,15 +76,17 @@ The private keys stay on the machine: in the operating system's keychain, or in 
 
 ### Opening the original explanations
 
-Where `.mipiti/readers` lists anyone, each run also sends the judge's text unfiltered, encrypted for them alone. Mipiti stores it and holds no key to it.
+Where `.mipiti/readers` lists anyone, each run also sends the judge's text unfiltered, encrypted for them alone. Mipiti stores it and holds no key to it. The run signs the texts, encrypts them together with that signature, then signs the results that name the encrypted copies, with its CI identity or your own key. A run with nothing to sign with sends the filtered text only, and says so.
 
 ```bash
 mipiti-verify open <model_id>                          # a page served by your own machine
 mipiti-verify readers new-key bob-desktop              # on Bob's machine: prints the line to add by pull request
 mipiti-verify readers add bob-desktop <model_id>       # by someone who can open them: the earlier runs too
-mipiti-verify share <model_id> <assertion_id> --key "NAME mlkem1024:..."   # chosen results only, as for an auditor
+mipiti-verify share <model_id> <assertion_id> --with acme-auditor   # chosen results only
 mipiti-verify readers remove bob-desktop <model_id>    # later runs are not encrypted for it
 ```
+
+`readers add` and `share` give access only to a name `.mipiti/readers` lists on your repository's default branch, which they ask your `origin` for: a line in your working tree or on another branch is not enough, and no key is taken on the command line. Someone listed `results-only` is given no run, only what is shared with them.
 
 `open` shows a text only where it matches what your repository's CI signed. The repository is taken from your checkout (or `--repo HOST/OWNER/NAME`), never from the server. Runs signed with a key of your own need `--trusted-key`, your copy of its public half. Removing a reader cannot take back what it opened before.
 

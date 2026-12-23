@@ -16,9 +16,16 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, mlkem
 
 from mipiti_verify import reading
-from mipiti_verify.customer_dsse_signer import build_statement_bytes
+from mipiti_verify.customer_dsse_signer import build_statement_bytes, sign_originals_statement
 from mipiti_verify.customer_dsse_verifier import key_fingerprint
-from mipiti_verify.originals import OriginalsError, Reader, Seal, context, share
+from mipiti_verify.originals import (
+    PREDICATE_TYPE,
+    OriginalsError,
+    Reader,
+    Seal,
+    context,
+    share,
+)
 from mipiti_verify.runner import compute_content_hash
 from mipiti_verify.workspace_key_signer import (
     WorkspaceKeySigner,
@@ -64,16 +71,22 @@ def sigstore(monkeypatch):
     return verifier
 
 
-def _run(model_id="m1", commit=COMMIT, texts=("because <b>", "second")):
+def _statement(predicate):
+    return json.dumps({"predicateType": PREDICATE_TYPE, "predicate": predicate})
+
+
+def _run(model_id="m1", commit=COMMIT, texts=("because <b>", "second"), inner=_statement):
     ctx = context(model_id="m1", repo="acme/app", commit=COMMIT, run="7")
     seal = Seal(ctx, [_reader("alice", ALICE)])
-    rows = [{"assertion_id": f"a{i}", "tier": 2, "result": "pass",
-             "original": seal.add(f"a{i}", 2, {"reasoning": t, "params": {"file": "x.py"}})}
-            for i, t in enumerate(texts)]
+    for i, t in enumerate(texts):
+        seal.add(f"a{i}", 2, {"reasoning": t, "params": {"file": "x.py"}})
+    named, body = seal.close(inner)
+    rows = [{"assertion_id": aid, "tier": tier, "result": "pass", "original": o}
+            for (aid, tier), o in named.items()]
     statement = build_statement_bytes(
         model_id=model_id, tier=2, content_hash=compute_content_hash([], rows),
         pipeline={"commit_sha": commit}, assertions=[], results=rows)
-    return {**seal.body(), "run": {"sigstore_bundle": statement.decode()}}, rows
+    return {**body, "run": {"sigstore_bundle": statement.decode()}}, rows
 
 
 def _open(sealed, verifier, key=ALICE, **more):
@@ -134,6 +147,45 @@ def test_an_original_the_signed_rows_do_not_name_is_told(sigstore):
     _refused({**other, "run": sealed["run"]}, sigstore(), "altered")
 
 
+def test_a_text_the_inner_signature_does_not_cover_is_not_shown(sigstore):
+    # The rows are signed and name these ciphertexts: the inner signature is
+    # held on its own.
+    def of(change):
+        def sign(predicate):
+            change(predicate)
+            return _statement(predicate)
+        return sign
+
+    def swap(p):
+        (a, t, first), (b, _, second) = p["originals"]
+        p["originals"] = [[a, t, second], [b, t, first]]
+
+    _refused(_run(inner=of(swap))[0], sigstore(), "not the one CI signed")
+    _refused(_run(inner=of(lambda p: p.update(run="8")))[0], sigstore(), "another run's")
+    _refused(_run(inner=lambda p: "forged")[0], sigstore(), "inner signature cannot be read")
+    _refused(_run(inner=lambda p: _statement(p).replace("originals", "x", 1))[0], sigstore(),
+             "not over a run's originals")
+    missing, _ = _run()
+    del missing["signature"]
+    _refused(missing, sigstore(), "altered")
+
+
+def test_the_inner_signature_is_by_the_readers_own_ci_too(sigstore, monkeypatch):
+    # Both signatures verify; the inner one's certificate names another
+    # repository.
+    from mipiti_verify import seen_locations
+
+    sealed, _ = _run()
+    verifier, asked = sigstore(), []
+
+    def extension(cert, oid):
+        asked.append(oid)
+        return "https://github.com/eve/app" if len(asked) == 3 else verifier.facts[oid]
+
+    monkeypatch.setattr(seen_locations, "_extension", extension)
+    _refused(sealed, verifier, "signed by github.com/eve/app")
+
+
 def test_someone_not_listed_opens_only_what_was_shared(sigstore):
     sealed, rows = _run()
     _refused(sealed, sigstore(), "not among the run's readers", key=BOB)
@@ -151,8 +203,9 @@ def test_a_run_signed_with_a_workspace_key_needs_the_readers_own_copy_of_it(tmp_
         serialization.NoEncryption()))
     pem = key.public_key().public_bytes(
         serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
-    sealed, rows = _run()
-    signature, _ = WorkspaceKeySigner(tmp_path / "k.pem").sign(results_hash(rows))
+    signer = WorkspaceKeySigner(tmp_path / "k.pem")
+    sealed, rows = _run(inner=signer.sign_originals)
+    signature, _ = signer.sign(results_hash(rows))
     sealed["run"] = {"signature": signature, "public_key_pem": pem,
                      "results_canonical": canonical_results_text(rows)}
     pinned = key_fingerprint(pem)
@@ -161,6 +214,13 @@ def test_a_run_signed_with_a_workspace_key_needs_the_readers_own_copy_of_it(tmp_
     _refused(sealed, None, "other than the one you named", pinned="0" * 64)
     sealed["run"]["results_canonical"] = canonical_results_text(rows[:1])
     _refused(sealed, None, "does not verify", pinned=pinned)
+    # The rows signed by the pinned key, the originals by another.
+    other = ec.generate_private_key(ec.SECP256R1())
+    sealed, rows = _run(inner=lambda p: sign_originals_statement(p, other))
+    signature, _ = signer.sign(results_hash(rows))
+    sealed["run"] = {"signature": signature, "public_key_pem": pem,
+                     "results_canonical": canonical_results_text(rows)}
+    _refused(sealed, None, "inner signature", pinned=pinned)
 
 
 def test_the_page_holds_no_markup_of_the_text_it_shows(sigstore):

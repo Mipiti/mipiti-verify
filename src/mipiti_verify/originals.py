@@ -5,17 +5,24 @@ What a result says leaves CI filtered (:mod:`mipiti_verify.outbound`). The
 original goes beside it encrypted, for the readers in ``.mipiti/readers`` at
 the run's commit. The server stores it and holds no key to it.
 
-One submission is one **seal**: a random run key; each result's original
-under a key derived from it for that result alone; and the run key locked
-once to each reader (ML-KEM-1024, HKDF-SHA256, AES-256-GCM). The seal's
-context (the model, repository, commit, CI run and a random seal id) is bound
-into every key and every ciphertext. A result row names its ciphertext's hash
-and a commitment to the run key, so CI's signature over the row covers both,
-and neither can be exchanged.
+One submission is one **seal**, signed, encrypted, then signed again:
+
+- CI signs a statement naming a salted hash of each original: the **inner
+  signature**, which proves a text by itself;
+- each original, with its salt, is encrypted under a key derived from a
+  random run key for that result alone, the inner signature under one of its
+  own, and the run key is locked once to each reader (ML-KEM-1024,
+  HKDF-SHA256, AES-256-GCM);
+- a result row names the hashes of its ciphertext and of the encrypted inner
+  signature, and a commitment to the run key, so CI's signature over the
+  rows, the **outer signature**, covers them and none can be exchanged.
+
+The seal's context (the model, repository, commit, CI run and a random seal
+id) is bound into every key, ciphertext and salted hash.
 
 Adding a reader later locks the run key once more; no text is encrypted
-again. Sharing chosen results locks their derived keys, which open nothing
-else.
+again. Sharing chosen results locks their derived keys and the inner
+signature's, which open no other result.
 """
 
 from __future__ import annotations
@@ -25,8 +32,9 @@ import hashlib
 import hmac
 import json
 import os
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import mlkem
@@ -35,11 +43,16 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 READERS_FILE = ".mipiti/readers"
 ALGORITHM = "mlkem1024"
+#: Ends the line of a reader who opens only what is shared with them.
+RESULTS_ONLY = "results-only"
 #: The kind of a locked key. A later kind is kept and reported as one this
 #: version cannot open.
 LOCK_TYPE = "mlkem1024-v1"
+#: What the inner signature's statement is of.
+PREDICATE_TYPE = "https://mipiti.io/attestations/v1/originals"
 MAX_READERS = 50
 MAX_ORIGINAL = 256 * 1024
+MAX_SIGNATURE = 1024 * 1024
 #: An original is padded to a multiple of this many bytes.
 BLOCK = 256
 CONTEXT_FIELDS = ("model_id", "repo", "commit", "run", "seal")
@@ -67,6 +80,8 @@ def _unb64(text: Any, what: str) -> bytes:
 class Reader:
     name: str
     public: bytes
+    #: Opens only the results someone shares with them, never a whole run.
+    results_only: bool = False
 
     @property
     def key_id(self) -> str:
@@ -77,22 +92,25 @@ def reader_line(name: str, public: bytes) -> str:
     return f"{name} {ALGORITHM}:{_b64(public)}"
 
 
-def parse_reader(line: str, where: str = "the key") -> Reader:
+def _parse_reader(line: str, where: str) -> Reader:
     parts = line.split()
-    if len(parts) != 2 or not parts[1].startswith(ALGORITHM + ":"):
-        raise OriginalsError(f"{where}: expected 'name {ALGORITHM}:<key>'")
+    if len(parts) not in (2, 3) or not parts[1].startswith(ALGORITHM + ":") \
+            or parts[2:] not in ([], [RESULTS_ONLY]):
+        raise OriginalsError(f"{where}: expected 'name {ALGORITHM}:<key>', and "
+                             f"'{RESULTS_ONLY}' after it for a reader of shared results alone")
     public = _unb64(parts[1].split(":", 1)[1], where)
     try:
         mlkem.MLKEM1024PublicKey.from_public_bytes(public)
     except ValueError as e:
         raise OriginalsError(f"{where}: not an ML-KEM-1024 public key") from e
-    return Reader(parts[0], public)
+    return Reader(parts[0], public, bool(parts[2:]))
 
 
 def parse_readers(text: str | bytes | None) -> list[Reader]:
     """The readers a repository lists: ``name mlkem1024:<base64>`` a line,
-    ``#`` starting a comment. A malformed line, or a name or key listed
-    twice, refuses the whole file, so no reader is dropped unseen."""
+    ``results-only`` after it for one who opens only what is shared, ``#``
+    starting a comment. A malformed line, or a name or key listed twice,
+    refuses the whole file, so no reader is dropped unseen."""
     if text is None:
         return []
     if isinstance(text, bytes):
@@ -102,7 +120,7 @@ def parse_readers(text: str | bytes | None) -> list[Reader]:
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
-        reader = parse_reader(line, f"{READERS_FILE} line {n}")
+        reader = _parse_reader(line, f"{READERS_FILE} line {n}")
         if any(r.name == reader.name or r.public == reader.public for r in found):
             raise OriginalsError(f"{READERS_FILE} line {n}: the name or key is listed twice")
         found.append(reader)
@@ -143,9 +161,16 @@ def result_key(run_key: bytes, ctx: dict[str, Any], assertion_id: str, tier: int
     return _derive(run_key, b"mipiti/original\0" + _bytes(ctx, assertion_id, str(tier)))
 
 
+def signature_key(run_key: bytes, ctx: dict[str, Any]) -> bytes:
+    """The key of the seal's encrypted inner signature."""
+    return _derive(run_key, b"mipiti/signature\0" + _bytes(ctx))
+
+
 def lock(secret: bytes, reader: Reader, ctx: dict[str, Any], scope: str = "run") -> dict[str, str]:
     """``secret`` (the run key, or the derived keys being shared) locked to
     ``reader``. ``scope`` is bound in, so a share cannot stand as a run key."""
+    if scope == "run" and reader.results_only:
+        raise OriginalsError(f"{reader.name} is listed for shared results only")
     aad = b"mipiti/lock\0" + _bytes(ctx, scope, reader.key_id)
     shared, encapsulation = mlkem.MLKEM1024PublicKey.from_public_bytes(
         reader.public).encapsulate()
@@ -196,6 +221,53 @@ def open_run_key(locks: Iterable[dict[str, Any]], private: mlkem.MLKEM1024Privat
     return run_key
 
 
+# --- what CI signs of a text -----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Text:
+    """One result's original as it was signed: the exact text, and the salt
+    without which its hash says nothing."""
+
+    salt: bytes
+    text: str
+
+    @property
+    def original(self) -> dict[str, Any]:
+        return json.loads(self.text)
+
+    def hash(self, ctx: dict[str, Any], assertion_id: str, tier: int) -> str:
+        return hmac.new(self.salt, b"mipiti/text\0" + _bytes(ctx, assertion_id, str(tier))
+                        + b"\0" + self.text.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def statement_predicate(ctx: dict[str, Any], hashes_: list[list[Any]]) -> dict[str, Any]:
+    """What the inner signature is over: the seal's context, and each
+    result's salted hash."""
+    return {**{k: ctx[k] for k in CONTEXT_FIELDS}, "originals": hashes_}
+
+
+def predicate_hash(predicate: dict[str, Any]) -> str:
+    """``sha256:<hex>`` of a predicate: the statement's subject."""
+    raw = json.dumps(predicate, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def check_text(statement: dict[str, Any], ctx: dict[str, Any], assertion_id: str, tier: int,
+               text: Text) -> None:
+    """``text`` is the one a verified inner statement names for this result
+    of this seal."""
+    predicate = statement.get("predicate")
+    if statement.get("predicateType") != PREDICATE_TYPE or not isinstance(predicate, dict):
+        raise OriginalsError("altered: the inner signature is not over a run's originals")
+    if any(predicate.get(k) != ctx.get(k) for k in CONTEXT_FIELDS):
+        raise OriginalsError("altered: the inner signature is over another run's originals")
+    named = predicate.get("originals")
+    if [assertion_id, tier, text.hash(ctx, assertion_id, tier)] not in (
+            named if isinstance(named, list) else []):
+        raise OriginalsError("altered: the text is not the one CI signed for this result")
+
+
 # --- sealing ---------------------------------------------------------------------
 
 
@@ -204,69 +276,99 @@ def _pad(data: bytes) -> bytes:
     return data + b"\0" * (-len(data) % BLOCK)
 
 
+def _encrypt(key: bytes, data: bytes, aad: bytes) -> bytes:
+    nonce = os.urandom(12)
+    return nonce + AESGCM(key).encrypt(nonce, _pad(data), aad)
+
+
 class Seal:
     """The originals of one submission."""
 
     def __init__(self, ctx: dict[str, str], readers: list[Reader]) -> None:
-        if not readers:
-            raise OriginalsError(f"{READERS_FILE} lists no reader")
+        self._readers = [r for r in readers if not r.results_only]
+        if not self._readers:
+            raise OriginalsError(f"{READERS_FILE} lists no reader of whole runs")
         self.context = ctx
         self._key = os.urandom(32)
-        self._readers = readers
-        self._sealed: list[dict[str, Any]] = []
+        self._held: dict[tuple[str, int], Text] = {}
 
-    def add(self, assertion_id: str, tier: int, original: dict[str, Any]) -> dict[str, str]:
-        """Encrypt one result's original; returns what its row carries."""
-        data = _pad(json.dumps(original, separators=(",", ":"), ensure_ascii=False,
-                               sort_keys=True).encode("utf-8", "surrogatepass"))
-        if len(data) > MAX_ORIGINAL:
-            raise OriginalsError(f"an original of {len(data)} bytes; at most {MAX_ORIGINAL} "
-                                 "are taken")
-        if any(s["assertion_id"] == assertion_id and s["tier"] == tier for s in self._sealed):
+    def add(self, assertion_id: str, tier: int, original: dict[str, Any]) -> None:
+        """Take one result's original."""
+        text = Text(os.urandom(32), json.dumps(original, separators=(",", ":"), sort_keys=True))
+        if len(text.text) > MAX_ORIGINAL - 2 * BLOCK:
+            raise OriginalsError(f"an original of {len(text.text)} bytes; at most "
+                                 f"{MAX_ORIGINAL - 2 * BLOCK} are taken")
+        if (assertion_id, tier) in self._held:
             raise OriginalsError("a result was sealed twice")
-        nonce = os.urandom(12)
-        body = nonce + AESGCM(result_key(self._key, self.context, assertion_id, tier)).encrypt(
-            nonce, data, _bytes(self.context, assertion_id, str(tier)))
-        self._sealed.append({"assertion_id": assertion_id, "tier": tier,
-                             "ciphertext": _b64(body)})
-        return {"seal": self.context["seal"], "commitment": commitment(self._key, self.context),
-                "sha256": hashlib.sha256(body).hexdigest()}
+        self._held[(assertion_id, tier)] = text
 
-    def body(self) -> dict[str, Any] | None:
-        """What travels beside the results; ``None`` where nothing was
-        sealed."""
-        if not self._sealed:
-            return None
-        return {"context": self.context, "originals": self._sealed,
-                "locks": [lock(self._key, r, self.context) for r in self._readers]}
+    def close(self, sign: Callable[[dict[str, Any]], str]) \
+            -> tuple[dict[tuple[str, int], dict[str, str]], dict[str, Any] | None]:
+        """Sign the originals taken, then encrypt them with that signature:
+        what each result's row carries, and what travels beside the results
+        (``None`` where nothing was taken). ``sign`` answers a bundle over the
+        statement of the predicate it is given."""
+        if not self._held:
+            return {}, None
+        ctx, key = self.context, self._key
+        signature = sign(statement_predicate(ctx, [
+            [aid, tier, text.hash(ctx, aid, tier)]
+            for (aid, tier), text in sorted(self._held.items())])).encode("utf-8")
+        if len(signature) > MAX_SIGNATURE:
+            raise OriginalsError(f"a signature of {len(signature)} bytes; at most "
+                                 f"{MAX_SIGNATURE} are taken")
+        signed = _encrypt(signature_key(key, ctx), signature, _bytes(ctx, "signature"))
+        named, sealed = {}, []
+        for (aid, tier), text in self._held.items():
+            data = json.dumps({"salt": _b64(text.salt), "text": text.text},
+                              separators=(",", ":")).encode("ascii")
+            body = _encrypt(result_key(key, ctx, aid, tier), data, _bytes(ctx, aid, str(tier)))
+            sealed.append({"assertion_id": aid, "tier": tier, "ciphertext": _b64(body)})
+            named[(aid, tier)] = {
+                "seal": ctx["seal"], "commitment": commitment(key, ctx),
+                "sha256": hashlib.sha256(body).hexdigest(),
+                "signature_sha256": hashlib.sha256(signed).hexdigest()}
+        return named, {"context": ctx, "originals": sealed, "signature": _b64(signed),
+                       "locks": [lock(key, r, ctx) for r in self._readers]}
 
 
 # --- opening ---------------------------------------------------------------------
 
 
-def _open(key: bytes, ctx: dict[str, Any], assertion_id: str, tier: int, ciphertext: Any,
-          sha256: Any) -> dict[str, Any]:
-    body = _unb64(ciphertext, "an original")
+def _decrypt(key: bytes, aad: bytes, ciphertext: Any, sha256: Any, what: str) -> bytes:
+    """A ciphertext, held to the hash a signed row names before it is
+    decrypted."""
+    body = _unb64(ciphertext, what)
     if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), str(sha256)):
-        raise OriginalsError("altered: the original is not the one the signed result names")
+        raise OriginalsError(f"altered: {what} is not the one the signed result names")
     try:
-        data = AESGCM(key).decrypt(body[:12], body[12:], _bytes(ctx, assertion_id, str(tier)))
-        return json.loads(data.rpartition(b"\x80")[0].decode("utf-8", "surrogatepass"))
+        return AESGCM(key).decrypt(body[:12], body[12:], aad).rpartition(b"\x80")[0]
     except Exception as e:
-        raise OriginalsError("altered: the original does not open for this result") from e
+        raise OriginalsError(f"altered: {what} does not open for this result") from e
 
 
-def open_original(run_key: bytes, ctx: dict[str, Any], row: dict[str, Any],
-                  ciphertext: Any) -> dict[str, Any]:
-    """One result's original. ``row`` is the signed result: its
-    ``assertion_id``, ``tier`` and ``original``."""
-    named = row.get("original") or {}
-    if named.get("seal") != ctx.get("seal") or not hmac.compare_digest(
-            commitment(run_key, ctx), str(named.get("commitment"))):
-        raise OriginalsError("altered: the run is not the one the signed result names")
+def open_text(key: bytes, ctx: dict[str, Any], row: dict[str, Any], ciphertext: Any) -> Text:
+    """One result's original under its own ``key``. ``row`` is the signed
+    result. Its inner signature is the caller's to check
+    (:func:`check_text`)."""
     aid, tier = str(row["assertion_id"]), int(row["tier"])
-    return _open(result_key(run_key, ctx, aid, tier), ctx, aid, tier, ciphertext,
-                 named.get("sha256"))
+    data = _decrypt(key, _bytes(ctx, aid, str(tier)), ciphertext,
+                    (row.get("original") or {}).get("sha256"), "the original")
+    try:
+        held = json.loads(data)
+        text = Text(_unb64(held["salt"], "a salt"), held["text"])
+        if len(text.salt) == 32 and isinstance(text.original, dict):
+            return text
+    except (ValueError, KeyError, TypeError):
+        pass
+    raise OriginalsError("altered: the original cannot be read")
+
+
+def open_signature(key: bytes, ctx: dict[str, Any], row: dict[str, Any], ciphertext: Any) -> str:
+    """The seal's inner signature, a bundle still to be verified."""
+    return _decrypt(key, _bytes(ctx, "signature"), ciphertext,
+                    (row.get("original") or {}).get("signature_sha256"),
+                    "the inner signature").decode("utf-8", "replace")
 
 
 # --- sharing ---------------------------------------------------------------------
@@ -275,29 +377,39 @@ def open_original(run_key: bytes, ctx: dict[str, Any], row: dict[str, Any],
 def share(run_key: bytes, ctx: dict[str, Any], results: list[tuple[str, int]],
           reader: Reader) -> dict[str, str]:
     """Chosen results' keys locked to ``reader``, who can open those results
-    of the run and no other."""
+    of the run and no other, and the key of the signature that proves them."""
     if not results:
         raise OriginalsError("no result to share")
-    keys = [[aid, tier, _b64(result_key(run_key, ctx, aid, tier))]
-            for aid, tier in sorted(set(results))]
+    keys = {"results": [[aid, tier, _b64(result_key(run_key, ctx, aid, tier))]
+                        for aid, tier in sorted(set(results))],
+            "signature": _b64(signature_key(run_key, ctx))}
     return lock(json.dumps(keys, separators=(",", ":")).encode("utf-8"), reader, ctx, "results")
 
 
-def open_shared(locks: Iterable[dict[str, Any]], private: mlkem.MLKEM1024PrivateKey,
-                ctx: dict[str, Any], row: dict[str, Any], ciphertext: Any) -> dict[str, Any]:
+def shared_keys(locks: Iterable[dict[str, Any]], private: mlkem.MLKEM1024PrivateKey,
+                ctx: dict[str, Any]) -> tuple[dict[tuple[str, int], bytes], bytes]:
+    """The keys of the results shared with this reader, by result, and the
+    inner signature's. Each time results were shared is a locked key of its
+    own. A key the server made opens nothing the signed rows name."""
     entries = _mine(locks, private, "results")
     if not entries:
         raise OriginalsError("nothing of this run was shared with this key")
-    aid, tier = str(row["assertion_id"]), int(row["tier"])
-    # Each time results were shared is a locked key of its own.
+    found: dict[tuple[str, int], bytes] = {}
+    signature = b""
     for entry in entries:
-        for held_aid, held_tier, key in json.loads(_unlock(entry, private, ctx, "results")):
-            if (held_aid, held_tier) == (aid, tier):
-                return _open(_unb64(key, "a key"), ctx, aid, tier, ciphertext,
-                             (row.get("original") or {}).get("sha256"))
-    raise OriginalsError("this result was not shared with this key")
+        opened = _unlock(entry, private, ctx, "results")
+        try:
+            held = json.loads(opened)
+            for aid, tier, key in held["results"]:
+                found.setdefault((str(aid), int(tier)), _unb64(key, "a key"))
+            signature = signature or _unb64(held["signature"], "a key")
+        except (ValueError, KeyError, TypeError) as e:
+            raise OriginalsError("altered: the shared keys cannot be read") from e
+    return found, signature
 
 
-__all__ = ["LOCK_TYPE", "MAX_ORIGINAL", "MAX_READERS", "OriginalsError", "READERS_FILE",
-           "Reader", "Seal", "commitment", "context", "lock", "open_original", "open_run_key",
-           "open_shared", "parse_reader", "parse_readers", "reader_line", "result_key", "share"]
+__all__ = ["LOCK_TYPE", "MAX_ORIGINAL", "MAX_READERS", "OriginalsError", "PREDICATE_TYPE",
+           "READERS_FILE", "RESULTS_ONLY", "Reader", "Seal", "Text", "check_text", "commitment",
+           "context", "lock", "open_run_key", "open_signature", "open_text", "parse_readers",
+           "predicate_hash", "reader_line", "result_key", "share", "shared_keys",
+           "signature_key"]

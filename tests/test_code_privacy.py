@@ -24,6 +24,7 @@ from mipiti_verify import machine_keys
 from mipiti_verify.cli import main
 from mipiti_verify.client import MipitiClient
 from mipiti_verify.code_refs import RefError, is_token, load_keys
+from mipiti_verify.customer_dsse_verifier import key_fingerprint
 from mipiti_verify.runner import Runner
 from mipiti_verify.seen_locations import new_agent_key
 
@@ -410,28 +411,150 @@ def test_a_listed_reader_opens_what_the_judge_wrote(judged, server):
     assert "--trusted-key" in _cli(judged, "open", "m1", "--output", "json", ok=False)
 
 
-def test_a_reader_added_later_and_one_shared_with(judged, server, monkeypatch):
+@pytest.fixture
+def origin(judged, monkeypatch):
+    """The repository's own remote, answering for its address: ``merge``
+    puts what the checkout holds on its default branch, from a clone of its
+    own, so the checkout has not fetched it."""
+    bare, clone = judged.parent / "origin.git", judged.parent / "clone"
+    subprocess.run(["git", "clone", "-q", "--bare", str(judged), str(bare)], check=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "Acme/app")
+    _git(judged, "remote", "set-url", "origin", str(bare))
+
+    def merge(readers, branch="main"):
+        _git(clone, "checkout", "-q", "-B", branch)
+        (clone / ".mipiti").mkdir(exist_ok=True)
+        (clone / ".mipiti/readers").write_text(readers)
+        _git(clone, "add", "-A")
+        _git(clone, "commit", "-qm", "readers")
+        _git(clone, "push", "-q", "-f", "origin", branch)
+        _git(clone, "checkout", "-q", "main")
+
+    return merge
+
+
+def test_access_is_given_only_to_a_key_the_default_branch_lists(judged, server, origin,
+                                                                monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "bob"))
+    line, _ = new_agent_key("bob")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "home"))
+    trusted = ("--trusted-key", str(judged.parent / "ci.pub"))
+    sent = len(server.sent)
+
+    def refused(why):
+        for args in (("readers", "add", "bob", "m1"), ("share", "m1", "a1", "--with", "bob")):
+            assert why in _cli(judged, *args, *trusted, ok=False)
+        assert not [s for s in server.sent[sent:] if s[1].endswith("/locks")]
+
+    refused("lists no bob")  # No file there at all.
+    # In the working tree, committed here, and on another branch of the
+    # remote: none of them reviewed.
+    with (judged / ".mipiti/readers").open("a") as fh:
+        fh.write(line + "\n")
+    refused("lists no bob")
+    _git(judged, "add", "-A")
+    _git(judged, "commit", "-qm", "mine alone")
+    refused("lists no bob")
+    origin(line + "\n", branch="bobs-idea")
+    refused("lists no bob")
+    # A key pasted for a name is no name.
+    assert "lists no bob mlkem1024" in _cli(judged, "share", "m1", "a1", "--with", line,
+                                            *trusted, ok=False)
+    origin(line + "\nbroken")
+    refused("line 2")
+    head = subprocess.run(["git", "-C", str(judged), "rev-parse", "HEAD"], check=True,
+                          capture_output=True).stdout
+    origin(line + "\n")
+    assert "1 more" in _cli(judged, "readers", "add", "bob", "m1", *trusted)
+    assert head == subprocess.run(["git", "-C", str(judged), "rev-parse", "HEAD"], check=True,
+                                  capture_output=True).stdout
+    assert "in a checkout of github.com/acme/other" in _cli(
+        judged, "readers", "add", "bob", "m1", *trusted, "--repo", "github.com/acme/other",
+        ok=False)
+    # A remote that does not answer gives nobody access.
+    _git(judged, "remote", "set-url", "origin", str(judged.parent / "gone.git"))
+    assert "Error" in _cli(judged, "readers", "add", "bob", "m1", *trusted, ok=False)
+
+
+def test_a_run_with_nothing_to_sign_with_keeps_no_original(repo, server, capsys):
+    _protected(repo)
+    runner = Runner(client=MipitiClient(api_key="mv_x"), project_root=str(repo),
+                    tier2_provider="anthropic", repo="acme/app")
+    with patch("mipiti_verify.tier2.get_provider", return_value=Judge("YES\nIt compares.")):
+        runner.run("m1")
+    assert server.runs and not any(b.get("originals") for b in server.runs)
+    assert not any("original" in r for r in _rows(server, 2).values())
+    assert "nothing to sign them with" in " ".join(capsys.readouterr().err.split())
+
+
+def test_the_originals_are_signed_by_what_signs_the_results(repo, tmp_path):
+    from mipiti_verify.customer_dsse_verifier import verify_customer_dsse_bundle
+    from mipiti_verify.originals import PREDICATE_TYPE, OriginalsError, predicate_hash
+
+    keys = {}
+    for name in ("customer", "workspace"):
+        key = ec.generate_private_key(ec.SECP256R1())
+        (tmp_path / name).write_bytes(key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption()))
+        keys[name] = str(tmp_path / name)
+    predicate = {"model_id": "m1", "repo": "acme/app", "commit": "c", "run": "7", "seal": "s",
+                 "originals": [["a1", 2, "0" * 64]]}
+
+    def by(ci=None, **how):
+        runner = Runner(client=MipitiClient(api_key="mv_x"), project_root=str(repo), **how)
+        with patch.object(Runner, "_fresh_oidc_token", return_value="t"), \
+                patch("mipiti_verify.runner.sign_originals_statement", side_effect=ci) as asked:
+            made = runner._sign_originals(predicate)
+        return made, asked
+
+    def signed_with(made, name):
+        pem = serialization.load_pem_private_key(
+            (tmp_path / name).read_bytes(), None).public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        got = verify_customer_dsse_bundle(made, content_hash=predicate_hash(predicate),
+                                          expected_fingerprint=key_fingerprint(pem),
+                                          predicate_type=PREDICATE_TYPE)
+        return got.statement["predicate"] == predicate
+
+    ours, theirs = keys["customer"], keys["workspace"]
+    made, asked = by(oidc_token="t", customer_key_path=ours, workspace_signing_key_path=theirs)
+    assert signed_with(made, "customer") and not asked.called
+    made, asked = by(ci=["bundle"], oidc_token="t", workspace_signing_key_path=theirs)
+    assert made == "bundle" and asked.call_args.kwargs["predicate"] == predicate
+    made, asked = by(oidc_token="t", workspace_signing_key_path=theirs, signing_prefer="workspace")
+    assert signed_with(made, "workspace") and not asked.called
+    made, _ = by(ci=RuntimeError("down"), oidc_token="t", workspace_signing_key_path=theirs)
+    assert signed_with(made, "workspace")
+    with pytest.raises(OriginalsError, match="signing them failed: down"):
+        by(ci=RuntimeError("down"), oidc_token="t")
+
+
+def test_a_reader_added_later_and_one_shared_with(judged, server, origin, monkeypatch):
     bodies = json.dumps([b["originals"]["originals"] for b in server.runs if b.get("originals")])
     monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "bob"))
     line, _ = new_agent_key("bob")
     assert "not among" in _opened(judged, ok=False)["a1"]["problem"]
     trusted = ("--trusted-key", str(judged.parent / "ci.pub"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "home"))
-    assert "lists no bob" in _cli(judged, "readers", "add", "bob", "m1", *trusted, ok=False)
-    assert "no run holds" in _cli(judged, "share", "m1", "a9", "--key", line, *trusted, ok=False)
-    _cli(judged, "share", "m1", "a1", "--key", line, *trusted)
+    origin(line + " results-only\n")
+    assert "no run holds" in _cli(judged, "share", "m1", "a9", "--with", "bob", *trusted,
+                                  ok=False)
+    assert "shared results only" in _cli(judged, "readers", "add", "bob", "m1", *trusted,
+                                         ok=False)
+    _cli(judged, "share", "m1", "a1", "--with", "bob", *trusted)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "bob"))
     got = _opened(judged, ok=False)
     assert got["a1"]["original"] and got["a2"]["original"] is None
     # Shared again, a second time beside the first.
     monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "home"))
-    _cli(judged, "share", "m1", "a2", "--key", line, *trusted)
+    _cli(judged, "share", "m1", "a2", "--with", "bob", *trusted)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "bob"))
     assert all(o["original"] for o in _opened(judged).values())
     # Added whole, from the repository's reviewed file.
     monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "home"))
-    with (judged / ".mipiti/readers").open("a") as fh:
-        fh.write(line + "\n")
+    origin(line + "\n")
     assert "1 more" in _cli(judged, "readers", "add", "bob", "m1", *trusted)
     assert "0 more" in _cli(judged, "readers", "add", "bob", "m1", *trusted)
     assert json.dumps([b["originals"]["originals"] for b in server.runs

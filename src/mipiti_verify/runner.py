@@ -18,13 +18,15 @@ from . import outbound
 from .checkout import Checkout
 from .client import MipitiClient
 from .code_refs import RefError
+from .customer_dsse_signer import load_private_key
+from .customer_dsse_signer import sign_originals_statement as sign_own_originals
 from .customer_dsse_signer import (
     sign_verification_statement as sign_customer_dsse_statement,
 )
 from .facts import facts, is_test_file
 from .originals import READERS_FILE, OriginalsError, Seal
 from .originals import context as originals_context
-from .sigstore_signer import sign_verification_statement
+from .sigstore_signer import sign_originals_statement, sign_verification_statement
 from .tier2 import ABSENCE_TYPES, SUBJECT_FEATURE_DESCRIPTION, SUBJECT_REPOSITORY_FILE
 from .verifiers import get_verifier
 from .verifiers.sound import SCOPE_TYPES
@@ -1213,28 +1215,59 @@ class Runner:
 
     def _seal_originals(self, model_id: str, tier: int, rows: list[dict[str, Any]],
                         pipeline: dict[str, Any]) -> dict[str, Any] | None:
-        """One submission's originals, encrypted for the readers the
-        repository lists, each row naming its own; ``None`` where there is
-        none, or no reader. A row's reference adds about 250 bytes to the
-        attested payload, well inside the room a submission leaves."""
+        """One submission's originals, signed, then encrypted with that
+        signature for the readers the repository lists, each row naming its
+        own; ``None`` where there is none, no reader, or nothing to sign
+        with. The rows' own signature then covers the ciphertexts. A row's
+        reference adds about 350 bytes to the attested payload, well inside
+        the room a submission leaves."""
         held = [r for r in rows if tier == 2 and r["assertion_id"] in self._originals]
         if not held:
             return None
-        if not self.checkout.readers:
-            console.print(f"  [dim]No reader in {READERS_FILE}: the explanations are kept "
-                          "filtered only[/dim]")
+        if all(r.results_only for r in self.checkout.readers):
+            console.print(f"  [dim]No reader of whole runs in {READERS_FILE}: the "
+                          "explanations are kept filtered only[/dim]")
             return None
         seal = Seal(originals_context(
             model_id=model_id, repo=self.repo, commit=str(pipeline.get("commit_sha") or ""),
             run=str(pipeline.get("run_id") or "")), self.checkout.readers)
         for row in held:
             try:
-                row["original"] = seal.add(row["assertion_id"], tier,
-                                           self._originals[row["assertion_id"]])
+                seal.add(row["assertion_id"], tier, self._originals[row["assertion_id"]])
             except OriginalsError as e:
                 console.print(f"  [yellow]{row['assertion_id']}: original not kept: {e}"
                               "[/yellow]")
-        return seal.body()
+        try:
+            named, body = seal.close(self._sign_originals)
+        except Exception as e:  # noqa: BLE001: a signer's failure keeps no original
+            console.print(f"  [yellow]The explanations are kept filtered only: {e}[/yellow]")
+            return None
+        for row in held:
+            if (row["assertion_id"], tier) in named:
+                row["original"] = named[(row["assertion_id"], tier)]
+        return body
+
+    def _sign_originals(self, predicate: dict[str, Any]) -> str:
+        """The inner signature, by what signs the results, in the order
+        :meth:`_choose_attestation` takes: a customer key, the CI identity,
+        the workspace key."""
+        if self.customer_key_path:
+            return sign_own_originals(
+                predicate, load_private_key(self.customer_key_path,
+                                            self.customer_key_passphrase), self.pq_signer)
+        failed = ""
+        if self.oidc_token and self.signing_prefer != "workspace":
+            token = self._fresh_oidc_token()
+            try:
+                return sign_originals_statement(
+                    token, predicate=predicate, tuf_url=self.sigstore_tuf_url,
+                    trust_config_path=self.sigstore_trust_config_path)
+            except Exception as e:  # noqa: BLE001: the workspace key may still sign
+                failed = f"signing them failed: {e}{_expiry_hint(token)}"
+        if self.workspace_signer is not None:
+            return self.workspace_signer.sign_originals(predicate, self.pq_signer)
+        raise OriginalsError(failed or "this run has nothing to sign them with, and a reader "
+                                       "opens no unsigned one")
 
     def _run_tier(
         self, model_id: str, tier: int
@@ -1476,7 +1509,7 @@ class Runner:
         original = held.get("original")
         if row["reviewer"] == "cache" and isinstance(original, dict):
             row["original"] = {f: str(original.get(f) or "")
-                               for f in ("seal", "commitment", "sha256")}
+                               for f in ("seal", "commitment", "sha256", "signature_sha256")}
         for field in ("evidence_hash", "tier2_evidence_hash"):
             if not row.get(field):
                 continue

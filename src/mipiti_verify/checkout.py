@@ -8,6 +8,7 @@ server can neither add a key nor name a file CI did not find itself.
 from __future__ import annotations
 
 import os
+import re
 from functools import cached_property
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,25 @@ UNREADABLE = "unreadable_reference"
 #: The most source text one result's filter compares against. Past it the
 #: text is withheld rather than sent half checked.
 MAX_SOURCE = 16 * 1024 * 1024
+
+
+def committed_readers(root: Path) -> list[Reader]:
+    """The readers the repository's default branch lists at its head, as its
+    ``origin`` answers now: who may be given what CI already encrypted. The
+    working tree and other branches are not asked, since nobody reviewed
+    them. Moves no branch and writes no file of the checkout."""
+    from .seen_check import SeenError, _git  # noqa: PLC0415
+
+    said = _git(root, "ls-remote", "--symref", "origin", "HEAD").decode("utf-8", "replace")
+    head = next((sha for sha, _, ref in (line.partition("\t") for line in said.splitlines())
+                 if ref == "HEAD" and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha)), "")
+    if not head:
+        raise SeenError("the repository's origin names no default branch")
+    if not _git(root, "rev-parse", "-q", "--verify", f"{head}^{{commit}}", check=False):
+        _git(root, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", head)
+    if not _git(root, "ls-tree", head, "--", READERS_FILE):
+        return []
+    return parse_readers(_git(root, "show", f"{head}:{READERS_FILE}"))
 
 
 class Checkout:
@@ -134,4 +154,5 @@ class Checkout:
         return out
 
 
-__all__ = ["Checkout", "MAX_SOURCE", "NOT_APPROVED", "UNREADABLE", "repository_root"]
+__all__ = ["Checkout", "MAX_SOURCE", "NOT_APPROVED", "UNREADABLE", "committed_readers",
+           "repository_root"]

@@ -4,7 +4,9 @@ The server serves a sealed run: its ciphertexts, its locked keys and the run's
 signature. Nothing of it is taken on the server's word. The rows are read out
 of the signed statement itself; the statement has to be signed by the CI of
 the repository and commit the seal names, or by a key the reader pins; each
-row names its ciphertext and commits to the run's key. What does not match is
+row names its ciphertext and commits to the run's key. Only then is anything
+decrypted, and the text shown only where the signature found inside, held to
+the same rule, is over that text for that result. What does not match is
 reported as altered, never as text.
 """
 
@@ -23,7 +25,18 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .originals import OriginalsError, open_original, open_run_key, open_shared
+from . import originals
+from .originals import (
+    OriginalsError,
+    check_text,
+    open_run_key,
+    open_signature,
+    open_text,
+    predicate_hash,
+    result_key,
+    shared_keys,
+    signature_key,
+)
 from .seen_locations import _repo_of
 from .sigstore_signer import PREDICATE_TYPE
 
@@ -145,6 +158,37 @@ def _workspace_rows(run: dict[str, Any], pinned: str) -> list[dict[str, Any]]:
         raise OriginalsError("altered: the run's signature does not verify") from e
 
 
+def inner_statement(bundle_json: str, ctx: dict[str, Any], *, repo: str, pinned: str = "",
+                    verifier: Any = None) -> dict[str, Any]:
+    """The statement of a seal's originals, out of the inner signature: signed
+    by the CI of the reader's own repository at the seal's commit, or by the
+    key the reader pins."""
+    try:
+        bundle = json.loads(bundle_json)
+        own = bundle.get("kind") == "customer-dsse"
+    except (ValueError, AttributeError) as e:
+        raise OriginalsError("altered: the inner signature cannot be read") from e
+    if not own:
+        return _sigstore_statement(bundle_json, ctx, repo, verifier)
+    if not pinned:
+        raise OriginalsError("the explanations are signed with a key of your own: name its "
+                             "public key with --trusted-key")
+    from .customer_dsse_verifier import (  # noqa: PLC0415
+        CustomerDsseVerificationError,
+        verify_customer_dsse_bundle,
+    )
+
+    try:
+        predicate = json.loads(base64.b64decode(bundle["payload"]))["predicate"]
+        return verify_customer_dsse_bundle(
+            bundle_json, content_hash=predicate_hash(predicate), expected_fingerprint=pinned,
+            predicate_type=originals.PREDICATE_TYPE).statement
+    except CustomerDsseVerificationError as e:
+        raise OriginalsError(f"altered: the inner signature: {e}") from e
+    except (ValueError, KeyError, TypeError) as e:
+        raise OriginalsError("altered: the inner signature cannot be read") from e
+
+
 @dataclass
 class Opened:
     """One result as a reader is shown it."""
@@ -181,11 +225,20 @@ def open_sealed_run(sealed: dict[str, Any], private: Any, *, repo: str, pinned: 
                            verifier=verifier)
     except OriginalsError as e:
         return [Opened(aid, tier, commit, problem=str(e)) for aid, tier in sorted(held)]
+    run_key: bytes | None = None
+    shared: dict[tuple[str, int], bytes] = {}
+    signed_with = b""
     try:
-        run_key: bytes | None = run_key_of(sealed, rows, private)
-        why = ""
+        run_key, why = run_key_of(sealed, rows, private), ""
+        signed_with = signature_key(run_key, ctx)
     except OriginalsError as e:
-        run_key, why = None, str(e)
+        why = str(e)
+        try:
+            shared, signed_with = shared_keys(sealed.get("locks") or [], private, ctx)
+            why = "this result was not shared with this key"
+        except OriginalsError as e2:
+            why = why if "nothing of this run" in str(e2) else str(e2)
+    inner: dict[str, Any] | OriginalsError | None = None
     out = []
     for row in rows:
         named = row.get("original")
@@ -198,15 +251,22 @@ def open_sealed_run(sealed: dict[str, Any], private: Any, *, repo: str, pinned: 
         try:
             if ciphertext is None:
                 raise OriginalsError("the server did not serve this original")
-            if run_key is not None:
-                got.original = open_original(run_key, ctx, row, ciphertext)
-            else:
+            key = result_key(run_key, ctx, aid, tier) if run_key else shared.get((aid, tier))
+            if key is None:
+                raise OriginalsError(why)
+            text = open_text(key, ctx, row, ciphertext)
+            if inner is None:
+                # One signature for the seal: every row names the same.
                 try:
-                    got.original = open_shared(sealed.get("locks") or [], private, ctx, row,
-                                               ciphertext)
+                    inner = inner_statement(
+                        open_signature(signed_with, ctx, row, sealed.get("signature")), ctx,
+                        repo=repo, pinned=pinned, verifier=verifier)
                 except OriginalsError as e:
-                    raise OriginalsError(why if "nothing of this run" in str(e)
-                                         else str(e)) from e
+                    inner = e
+            if isinstance(inner, OriginalsError):
+                raise inner
+            check_text(inner, ctx, aid, tier, text)
+            got.original = text.original
         except OriginalsError as e:
             got.problem = str(e)
     out += [Opened(aid, tier, commit, problem="altered: no signed result names this original")
@@ -293,5 +353,5 @@ def pinned_fingerprint(path: str) -> str:
     return key_fingerprint(Path(path).read_text(encoding="utf-8")) if path else ""
 
 
-__all__ = ["Opened", "open_sealed_run", "page", "pinned_fingerprint", "run_key_of", "serve",
-           "signed_rows"]
+__all__ = ["Opened", "inner_statement", "open_sealed_run", "page", "pinned_fingerprint",
+           "run_key_of", "serve", "signed_rows"]

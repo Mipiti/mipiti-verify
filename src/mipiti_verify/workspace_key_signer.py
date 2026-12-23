@@ -88,6 +88,12 @@ class WorkspaceKeySigner:
 
         self._key = key
 
+    def sign_originals(self, predicate: dict[str, Any], pq_signer: Any = None) -> str:
+        """The inner signature of a run's originals, by this key."""
+        from .customer_dsse_signer import sign_originals_statement
+
+        return sign_originals_statement(predicate, self._key, pq_signer)
+
     def sign(self, signed_hash: str) -> tuple[str, str]:
         """Sign a results hash (:func:`results_hash`, ``sha256:<hex>``).
 

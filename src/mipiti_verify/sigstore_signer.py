@@ -236,21 +236,46 @@ def sign_cited_span_report(
         tuf_url=tuf_url, trust_config_path=trust_config_path)
 
 
+def sign_originals_statement(
+    identity_token: str,
+    *,
+    predicate: dict[str, Any],
+    tuf_url: str | None = None,
+    trust_config_path: str | None = None,
+) -> str:
+    """The inner signature of a run's originals (:mod:`.originals`), by the
+    CI identity that signs the run's results. The transparency log publishes
+    a hash of the statement, which names each text by a salted hash alone."""
+    from .originals import PREDICATE_TYPE as ORIGINALS, predicate_hash
+
+    return _sign(identity_token, f"mipiti:originals:{predicate['model_id']}",
+                 predicate_hash(predicate), ORIGINALS, predicate,
+                 tuf_url=tuf_url, trust_config_path=trust_config_path)
+
+
 def _sign_report(identity_token: str, subject: str, predicate_type: str, body: dict[str, Any],
                  named: dict[str, Any], *, tuf_url: str | None,
                  trust_config_path: str | None) -> tuple[str, str]:
+    content_hash = seen_content_hash(body)
+    return _sign(identity_token, subject, content_hash, predicate_type,
+                 {**named, "content_hash": content_hash}, tuf_url=tuf_url,
+                 trust_config_path=trust_config_path), content_hash
+
+
+def _sign(identity_token: str, subject: str, content_hash: str, predicate_type: str,
+          predicate: dict[str, Any], *, tuf_url: str | None,
+          trust_config_path: str | None) -> str:
     if not identity_token:
         raise ValueError("identity_token is required")
-    content_hash = seen_content_hash(body)
     statement = (
         StatementBuilder()
         .subjects([Subject(name=subject, digest={"sha256": content_hash.split(":", 1)[1]})])
         .predicate_type(predicate_type)
-        .predicate({**named, "content_hash": content_hash})
+        .predicate(predicate)
         .build()
     )
     trust_config = _load_trust_config(tuf_url, trust_config_path)
     signing_context = SigningContext.from_trust_config(trust_config)
     with signing_context.signer(IdentityToken(identity_token)) as signer:
         bundle = signer.sign_dsse(statement)
-    return bundle.to_json(), content_hash
+    return bundle.to_json()

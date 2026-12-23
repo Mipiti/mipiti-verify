@@ -155,7 +155,7 @@ def compute_pae(payload: bytes) -> bytes:
     )
 
 
-def _load_private_key(
+def load_private_key(
     key_path: str | Path,
     passphrase: str | None,
 ) -> ec.EllipticCurvePrivateKey:
@@ -252,7 +252,7 @@ def sign_verification_statement(
         ValueError if ``tier``/``content_hash`` are invalid or the key
             cannot be loaded.
     """
-    key = _load_private_key(key_path, passphrase)
+    key = load_private_key(key_path, passphrase)
 
     payload = build_statement_bytes(
         model_id=model_id,
@@ -262,6 +262,30 @@ def sign_verification_statement(
         assertions=assertions,
         results=results,
     )
+    return _bundle(key, payload, pq_signer)
+
+
+def sign_originals_statement(predicate: dict[str, Any], key: ec.EllipticCurvePrivateKey,
+                             pq_signer: Any = None) -> str:
+    """The inner signature of a run's originals (:mod:`.originals`), by the
+    key that signs the run's results: a ``customer-dsse`` bundle over a
+    statement of ``predicate``."""
+    from .originals import PREDICATE_TYPE as ORIGINALS, predicate_hash
+
+    statement = {
+        "_type": _STATEMENT_TYPE,
+        "subject": [{"name": f"mipiti:originals:{predicate['model_id']}",
+                     "digest": {"sha256": predicate_hash(predicate).split(":", 1)[1]}}],
+        "predicateType": ORIGINALS,
+        "predicate": predicate,
+    }
+    return _bundle(key, json.dumps(statement, sort_keys=True,
+                                   separators=(",", ":")).encode("utf-8"), pq_signer)
+
+
+def _bundle(key: ec.EllipticCurvePrivateKey, payload: bytes, pq_signer: Any) -> str:
+    """``payload``, an in-toto Statement, signed as a ``customer-dsse``
+    bundle."""
     pae = compute_pae(payload)
     signature_der = key.sign(pae, ec.ECDSA(hashes.SHA256()))
 
