@@ -29,18 +29,16 @@ import base64
 import hashlib
 import json
 import os
-import stat
 import struct
-import subprocess
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import mlkem
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from .machine_keys import MachineKey, MachineKeyError
 
 #: Where a repository lists the agents a report's locations are encrypted to.
 AGENTS_FILE = ".mipiti/seen-agents"
@@ -60,8 +58,6 @@ def path_slots(path: str) -> int:
     return -(-(2 + len(path.encode("utf-8", "surrogateescape"))) // FILE_SLOT)
 
 ENV_KEY = "MIPITI_SEEN_AGENT_KEY"
-KEYCHAIN_SERVICE = "mipiti-verify-seen"
-KEYCHAIN_ACCOUNT = "agent-key"
 _INFO = b"mipiti seen locations v1\x00"
 
 
@@ -264,75 +260,20 @@ def open_sealed(locations: dict[str, Any], private: mlkem.MLKEM1024PrivateKey,
 # --- the agent's private key ------------------------------------------------------
 
 
-def key_file_path(env: dict[str, str] | None = None) -> Path:
-    """Where a machine with no keychain keeps its key, outside any repository."""
-    env = env if env is not None else dict(os.environ)
-    if sys.platform == "win32" and env.get("APPDATA"):
-        return Path(env["APPDATA"]) / "mipiti" / "seen-agent.key"
-    base = env.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(base) / "mipiti" / "seen-agent.key"
-
-
-def _keyring():
-    try:
-        import keyring  # noqa: PLC0415
-        from keyring.backends import fail  # noqa: PLC0415
-    except ImportError:
-        return None
-    try:
-        if isinstance(keyring.get_keyring(), fail.Keyring):
-            return None
-    except Exception:
-        return None
-    return keyring
-
-
-def _inside_work_tree(path: Path) -> bool:
-    """Whether ``path`` is, or would be once made, inside a git working tree:
-    asked of its nearest directory that exists."""
-    where = path.parent.absolute()
-    while not where.is_dir() and where != where.parent:
-        where = where.parent
-    try:
-        out = subprocess.run(["git", "-C", str(where), "rev-parse", "--is-inside-work-tree"],
-                             capture_output=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return out.returncode == 0 and out.stdout.strip() == b"true"
-
-
-def _from_seed(text: str, where: str) -> mlkem.MLKEM1024PrivateKey:
-    try:
-        return mlkem.MLKEM1024PrivateKey.from_seed_bytes(_unb64(text.strip(), where))
-    except ValueError as e:
-        raise LocationsError(f"{where} does not hold an agent key") from e
+AGENT_KEY = MachineKey(noun="an agent key", service="mipiti-verify-seen", account="agent-key",
+                       env_key=ENV_KEY, filename="seen-agent.key",
+                       make="mipiti-verify seen --new-agent-key NAME")
 
 
 def load_agent_key(env: dict[str, str] | None = None) -> mlkem.MLKEM1024PrivateKey:
-    """This machine's agent key: ``MIPITI_SEEN_AGENT_KEY`` where it is set,
-    else the keychain, else the key file. A key file inside a git working
-    tree, or one another user can read, is refused."""
-    env = env if env is not None else dict(os.environ)
-    if env.get(ENV_KEY):
-        return _from_seed(env[ENV_KEY], ENV_KEY)
-    kr = _keyring()
-    if kr is not None:
-        try:
-            held = kr.get_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
-        except Exception:
-            held = None
-        if held:
-            return _from_seed(held, "the keychain's agent key")
-    path = key_file_path(env)
-    if not path.is_file():
-        raise LocationsError("this machine has no agent key: make one with "
-                             "'mipiti-verify seen --new-agent-key NAME'")
-    if _inside_work_tree(path):
-        raise LocationsError(f"{path} is inside a git working tree: move it out, so it is "
-                             "never committed")
-    if os.name == "posix" and path.stat().st_mode & 0o077:
-        raise LocationsError(f"{path} can be read by other users: chmod 600 it")
-    return _from_seed(path.read_text(), str(path))
+    """This machine's agent key (:meth:`MachineKey.load`)."""
+    try:
+        seed, where = AGENT_KEY.load(env)
+        return mlkem.MLKEM1024PrivateKey.from_seed_bytes(seed)
+    except MachineKeyError as e:
+        raise LocationsError(str(e)) from e
+    except ValueError as e:
+        raise LocationsError(f"{where} does not hold an agent key") from e
 
 
 def new_agent_key(name: str, env: dict[str, str] | None = None) -> tuple[str, str]:
@@ -341,33 +282,12 @@ def new_agent_key(name: str, env: dict[str, str] | None = None) -> tuple[str, st
     holding one is refused, so a key is never replaced unseen."""
     if not name or any(c.isspace() for c in name):
         raise LocationsError("the agent's name is one word, such as alice-laptop")
-    env = env if env is not None else dict(os.environ)
     private = mlkem.MLKEM1024PrivateKey.generate()
-    seed = _b64(private.private_bytes_raw())
-    line = roster_line(name, private.public_key().public_bytes_raw())
-    kr = _keyring()
-    if kr is not None:
-        try:
-            if kr.get_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT):
-                raise LocationsError("this machine's keychain already holds an agent key")
-            kr.set_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, seed)
-            return line, "the keychain"
-        except LocationsError:
-            raise
-        except Exception:
-            pass
-    path = key_file_path(env)
-    if _inside_work_tree(path):
-        raise LocationsError(f"{path} is inside a git working tree; set XDG_CONFIG_HOME "
-                             "outside it")
-    path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, stat.S_IRUSR | stat.S_IWUSR)
-    except FileExistsError as e:
-        raise LocationsError(f"{path} already holds an agent key") from e
-    with os.fdopen(fd, "w") as fh:
-        fh.write(seed + "\n")
-    return line, str(path)
+        where = AGENT_KEY.keep(private.private_bytes_raw(), env)
+    except MachineKeyError as e:
+        raise LocationsError(str(e)) from e
+    return roster_line(name, private.public_key().public_bytes_raw()), where
 
 
 # --- the report's signature ------------------------------------------------------
@@ -429,6 +349,6 @@ def signature_problem(bundle_json: str, body: dict[str, Any], verifier: Any = No
     return ""
 
 
-__all__ = ["AGENTS_FILE", "Agent", "LocationsError", "associated_data", "key_file_path",
-           "load_agent_key", "new_agent_key", "open_sealed", "padded_size", "parse_roster",
-           "roster_line", "seal", "signature_problem", "unit_order"]
+__all__ = ["AGENTS_FILE", "Agent", "LocationsError", "associated_data", "load_agent_key",
+           "new_agent_key", "open_sealed", "padded_size", "parse_roster", "roster_line", "seal",
+           "signature_problem", "unit_order"]

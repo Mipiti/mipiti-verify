@@ -16,9 +16,11 @@ from pathlib import Path
 
 import pytest
 
+from mipiti_verify import machine_keys
 from mipiti_verify import seen as S
 from mipiti_verify import seen_check as C
 from mipiti_verify import seen_locations as L
+from mipiti_verify.code_refs import PathKey, PathKeys
 
 SECRET = "k" * 40
 
@@ -595,7 +597,7 @@ def test_more_agents_than_the_platform_takes_are_refused():
 
 @pytest.fixture
 def no_keychain(monkeypatch):
-    monkeypatch.setattr(L, "_keyring", lambda: None)
+    monkeypatch.setattr(machine_keys, "_keyring", lambda: None)
 
 
 def test_a_new_agent_key_is_kept_owner_only_outside_the_repository(tmp_path, no_keychain):
@@ -640,7 +642,7 @@ def test_the_keychain_is_used_where_there_is_one(tmp_path, monkeypatch):
         def set_password(self, service, account, value):
             held[(service, account)] = value
 
-    monkeypatch.setattr(L, "_keyring", lambda: Keychain())
+    monkeypatch.setattr(machine_keys, "_keyring", lambda: Keychain())
     env = {"XDG_CONFIG_HOME": str(tmp_path / "cfg")}
     line, where = L.new_agent_key("a", env)
     assert where == "the keychain" and not (tmp_path / "cfg").exists()
@@ -665,12 +667,46 @@ def test_no_agent_key_says_how_to_make_one(tmp_path, no_keychain):
         L.load_agent_key({"XDG_CONFIG_HOME": str(tmp_path / "none")})
 
 
+#: The key the fixtures' repositories hold (``conftest.py``).
+KEYS = PathKeys((PathKey(bytes(range(64))),))
+
+
+def _served(s: dict) -> dict:
+    """A read as the platform holds it: every path encrypted."""
+    def sealed(comps):
+        return [{**c, "path": KEYS.seal_path(c["path"])} for c in comps]
+    return {**s, "components": sealed(s["components"]),
+            "other_components": sealed(s["other_components"]),
+            "protected_paths": [KEYS.seal_path(p) for p in s["protected_paths"]]}
+
+
+def test_a_read_opens_with_this_repositorys_keys(repo):
+    here, repo_id = "github.com/acme/shop", "github.com/acme/shop"
+    foreign = PathKeys((PathKey(b"x" * 64),))
+    s = _served(state("b", others=[{"id": "O", "repo_url": here, "path": "docs"}],
+                      protected=["src/a.py"]))
+    s["protected_paths"] += [
+        KEYS.seal_path("src/**/*.py", "glob"), foreign.seal_path("elsewhere"),
+        KEYS.seal_cite({"path": "src/b.py", "lines": "1-2", "digest": "0" * 64})]
+    s["other_components"].append({"id": "P", "repo_url": here, "path": foreign.seal_path("x")})
+    s["components"].append({"id": "E", "repo_url": "github.com/acme/else",
+                            "path": foreign.seal_path("x")})
+    got = C.opened_state(s, repo, repo_id)
+    assert [c["path"] for c in got["components"]] == ["src", s["components"][1]["path"]]
+    assert [c["id"] for c in got["other_components"]] == ["O"]
+    assert got["protected_paths"] == ["src/a.py", "src/b.py"]
+    for path in ("src", foreign.seal_path("src")):
+        s["components"][0]["path"] = path
+        with pytest.raises(C.SeenError, match="component C1"):
+            C.opened_state(s, repo, repo_id)
+
+
 class _Client:
     """The platform as the seen command reads it: models, each one's read,
     and the reports it is sent."""
 
     def __init__(self, states: dict[str, dict]):
-        self.states, self.reports = states, []
+        self.states, self.reports = {m: _served(s) for m, s in states.items()}, []
 
     def list_models(self):
         return [{"id": m} for m in self.states]

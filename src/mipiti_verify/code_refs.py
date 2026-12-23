@@ -192,6 +192,14 @@ class PathKeys:
         _check(path, "the cited path")
         return {"path": path, "lines": lines, "digest": digest}
 
+    def open_place(self, token: str) -> str:
+        """The path or glob a token of any kind naming one holds: what an
+        exclusion may not hide, whichever field it came from."""
+        for kind in ("path", "glob"):
+            if self.opens(token, kind):
+                return self.open_path(token, kind)
+        return self.open_cite(token)["path"]
+
     def _seal_plain(self, kind: str, value: str) -> str:
         if is_token(value):
             self._open(kind, value)

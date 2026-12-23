@@ -21,6 +21,7 @@ from .code_refs import RefError
 from .customer_dsse_signer import (
     sign_verification_statement as sign_customer_dsse_statement,
 )
+from .facts import facts, is_test_file
 from .originals import READERS_FILE, OriginalsError, Seal
 from .originals import context as originals_context
 from .sigstore_signer import sign_verification_statement
@@ -295,32 +296,9 @@ def _mechanism_section(project_root: Path, mech_file: str, symbol: str, content:
     return header + "(definition not found in the checkout)"
 
 
-# Path shapes that mark a file as a test. A test-backed assertion's subject is
-# the code its test exercises, not the test file, so a change filter keyed on
-# the assertion's own file does not apply to it.
-_TEST_PATH_MARKERS = ("/tests/", "/test/", "/__tests__/")
-_TEST_BASENAME_MARKERS = ("_test.", "_spec.", ".test.", ".spec.")
-
-
-def _is_test_file(path: str, pattern: re.Pattern[str] | None = None) -> bool:
-    """Whether a repository-relative path is a test file.
-
-    The layout heuristic always applies; ``pattern`` (from
-    ``--test-file-pattern``) marks additional paths for repositories whose
-    tests live outside the conventional layouts.
-    """
-    rel = str(path or "").replace("\\", "/")
-    if pattern is not None and pattern.search(rel):
-        return True
-    text = "/" + rel.lstrip("/")
-    if any(marker in text for marker in _TEST_PATH_MARKERS):
-        return True
-    base = text.rsplit("/", 1)[-1]
-    if base.startswith("test_") or base.startswith("conftest"):
-        return True
-    return any(marker in base for marker in _TEST_BASENAME_MARKERS)
-
-
+# A test-backed assertion's subject is the code its test exercises, not the
+# test file, so a change filter keyed on the assertion's own file does not
+# apply to it.
 def _is_test_backed(assertion: dict[str, Any],
                     pattern: re.Pattern[str] | None = None) -> bool:
     """Whether an assertion's verdict can change while its own file does not.
@@ -340,7 +318,7 @@ def _is_test_backed(assertion: dict[str, Any],
     if evidence_class(a_type) == EVIDENCE_BEHAVIORAL:
         return True
     if a_type in ("function_exists", "class_exists"):
-        return _is_test_file(
+        return is_test_file(
             str((assertion.get("params") or {}).get("file") or ""), pattern)
     return False
 
@@ -605,6 +583,10 @@ class Runner:
         self._not_run: dict[str, tuple[str, str]] = {}
         #: assertion id -> its tier-2 judgment's text as the judge wrote it.
         self._originals: dict[str, dict[str, Any]] = {}
+        #: The model's components (id and path token), and the directory a
+        #: check's paths are relative to, from the root components' are.
+        self._components: list[dict[str, Any]] = []
+        self._prefix = ""
         self.repo = repo or _auto_detect_repo(self.project_root)
         self.component_id = component_id
         self.auto_component_path = auto_component_path
@@ -1022,6 +1004,7 @@ class Runner:
                 f"{comp_path!r} → resolving assertion paths under {new_root}[/dim]"
             )
         self.project_root = new_root
+        self._prefix = comp_path
 
     def _report_cited_spans(self, model_id: str, root: Path,
                             pipeline: dict[str, Any]) -> dict[str, Any]:
@@ -1245,6 +1228,7 @@ class Runner:
         else:
             pending = self.client.get_pending(model_id, tier=tier, repo=self.repo)
         controls = pending.get("controls", {})
+        self._components = [c for c in pending.get("components") or [] if isinstance(c, dict)]
         # Merge assumption assertions into the same verification pass
         for as_id, as_assertions in pending.get("assumptions", {}).items():
             controls[as_id] = as_assertions
@@ -1433,6 +1417,9 @@ class Runner:
             row["not_run"] = result["not_run"]
             return row
         opened = self._opened[a_id] or served
+        if tier == 1:
+            row.update(facts(opened.get("params") or {}, self._components, self.checkout.keys,
+                             self._prefix, self.test_file_pattern))
         described = result.get("subject_kind") == SUBJECT_FEATURE_DESCRIPTION
         sources: list[tuple[str, bool]] = []
         if not described:

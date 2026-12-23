@@ -973,19 +973,19 @@ class TestChangedFilesKeepsTestBacked:
         ("app/guard.py", False), ("src/attestation.py", False), ("testing/helpers.py", False),
     ])
     def test_test_file_heuristic(self, path, expected):
-        from mipiti_verify.runner import _is_test_file
+        from mipiti_verify.facts import is_test_file
 
-        assert _is_test_file(path) is expected
+        assert is_test_file(path) is expected
 
     def test_pattern_adds_to_the_heuristic_without_replacing_it(self):
         import re
 
-        from mipiti_verify.runner import _is_test_file
+        from mipiti_verify.facts import is_test_file
 
         pattern = re.compile(r"^specs/")
-        assert _is_test_file("specs/auth.py", pattern) is True
-        assert _is_test_file("tests/test_x.py", pattern) is True
-        assert _is_test_file("app/guard.py", pattern) is False
+        assert is_test_file("specs/auth.py", pattern) is True
+        assert is_test_file("tests/test_x.py", pattern) is True
+        assert is_test_file("app/guard.py", pattern) is False
 
 
 # ---------------------------------------------------------------------------

@@ -120,6 +120,44 @@ def components_of(seen_state: dict[str, Any], repo: str) -> tuple[list[Component
     return [Component("*", repo, "")], True
 
 
+def opened_state(seen_state: dict[str, Any], root: Path, repo: str) -> dict[str, Any]:
+    """The platform's read with its encrypted paths opened by this
+    repository's keys (``.mipiti/path-key``), which are read only where it
+    holds one. A component of the model naming ``repo`` whose path does not
+    open stops the check: without it the scope would be a guess. One of
+    another model is left out, so its files count as in no model. A path the
+    model points at that does not open is another repository's."""
+    from .checkout import Checkout
+
+    checkout = Checkout(root)
+
+    def here(c: dict[str, Any]) -> bool:
+        return bool(c.get("path")) and normalise_repo(str(c.get("repo_url") or "")) == repo
+
+    comps, others, named = [], [], []
+    for c in seen_state.get("components") or []:
+        if here(c):
+            try:
+                c = {**c, "path": checkout.keys.open_path(str(c["path"]))}
+            except ValueError as e:
+                raise SeenError(f"component {c.get('id')}: {e}") from e
+        comps.append(c)
+    for c in seen_state.get("other_components") or []:
+        if here(c):
+            try:
+                c = {**c, "path": checkout.keys.open_path(str(c["path"]))}
+            except ValueError:
+                continue
+        others.append(c)
+    for token in seen_state.get("protected_paths") or []:
+        try:
+            named.append(checkout.keys.open_place(str(token)))
+        except ValueError:
+            continue
+    return {**seen_state, "components": comps, "other_components": others,
+            "protected_paths": [p for p in named if p and not any(c in p for c in "*?[")]}
+
+
 def component_of(comps: list[Component], repo: str, rel: str) -> str | None:
     """The most specific component holding ``rel``, or ``None``."""
     best: Component | None = None
@@ -608,4 +646,5 @@ def report_body(result: Result, key: SeenKey | None, *, ref: str,
 
 
 __all__ = ["Change", "Component", "EXCLUDE_FILE", "Item", "Result", "SeenError", "check",
-           "component_of", "components_of", "normalise_repo", "repo_identity", "report_body"]
+           "component_of", "components_of", "normalise_repo", "opened_state", "repo_identity",
+           "report_body"]

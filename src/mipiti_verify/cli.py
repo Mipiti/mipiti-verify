@@ -1918,7 +1918,7 @@ def seen(model_id: str | None, project_root: str, key_spec: str | None, send: bo
     from pathlib import Path
 
     from .seen import load_key, new_secret
-    from .seen_check import SeenError, components_of, repo_identity
+    from .seen_check import SeenError, components_of, opened_state, repo_identity
     from .seen_locations import LocationsError, new_agent_key
 
     if new_key:
@@ -1962,7 +1962,7 @@ def seen(model_id: str | None, project_root: str, key_spec: str | None, send: bo
             for m in client.list_models():
                 state = client.get_seen(str(m["id"]), repo)
                 if state is not None and not components_of(state, repo)[1]:
-                    targets.append((str(m["id"]), state))
+                    targets.append((str(m["id"]), opened_state(state, root, repo)))
             if not targets:
                 console.print(f"No model of the workspace has a component in {repo}.")
         else:
@@ -1970,7 +1970,7 @@ def seen(model_id: str | None, project_root: str, key_spec: str | None, send: bo
             if state is None:
                 click.echo("This server does not track the code a model has seen.", err=True)
                 return
-            targets = [(model_id, state)]
+            targets = [(model_id, opened_state(state, root, repo))]
         for mid, state in targets:
             if every_model and output_format != "json":
                 console.print(f"[bold]{mid}[/bold]")
