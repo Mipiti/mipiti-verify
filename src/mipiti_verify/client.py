@@ -5,12 +5,24 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Iterator
+from importlib import metadata
 from typing import Any
 from urllib.parse import quote, unquote
 
 import httpx
 
 DEFAULT_BASE_URL = "https://api.mipiti.io"
+
+#: Names the package and version a request comes from, so the platform can
+#: tell one too old for it which to install.
+CLIENT_HEADER = "X-Mipiti-Client"
+
+
+def _client_name() -> str:
+    try:
+        return f"mipiti-verify/{metadata.version('mipiti-verify')}"
+    except metadata.PackageNotFoundError:  # run from a source tree
+        return "mipiti-verify/0"
 
 # How much of the response body to surface in the diagnostic message on
 # HTTP errors. Trimmed because some endpoints return verbose validation
@@ -123,7 +135,7 @@ class MipitiClient:
         from ._tls import tls_context
         self._client = _GuardedClient(
             base_url=self.base_url,
-            headers={"X-API-Key": self.api_key},
+            headers={"X-API-Key": self.api_key, CLIENT_HEADER: _client_name()},
             timeout=httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0),
             verify=tls_context(),
         )

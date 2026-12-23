@@ -63,9 +63,15 @@ def test_assertions_are_encrypted_and_approved_for_their_model(root):
 
 def test_a_key_is_asked_for_only_where_the_request_needs_it(root):
     plain = {"title": "Payments", "assets": [{"name": "card data"}], "n": 3, "path": ""}
-    assert _seal(plain, root, approval_key=_never) == plain
-    assert _seal({"title": "Payments"}, root, keys=_never, approval_key=_never)
+    assert _seal(plain, root, keys=_never, approval_key=_never) == plain
     _seal({"file_path": "src/auth.py"}, root, approval_key=_never)
+
+
+def test_a_quotation_of_the_models_own_text_is_given_back_as_it_is(root):
+    quote = {"kind": "quote", "source": "description", "text": "Read from src/auth.py."}
+    assert _seal({"citations": [quote]}, root) == {"citations": [quote]}
+    with pytest.raises(RefError, match="names a file"):
+        _seal({"note": quote["text"]}, root)
 
 
 def test_what_the_server_sends_back_is_written_out_for_the_agent(root):

@@ -131,6 +131,8 @@ class _Sealer:
             return value
         if not isinstance(value, dict):
             return value
+        if value.get("kind") == "quote":
+            return value  # The model's own text, given back word for word.
         if isinstance(value.get("type"), str) and isinstance(value.get("params"), dict):
             return self._assertion(value, where or "the assertion")
         if value.get("path") and any(value.get(k) for k in ("lines", "line")):
@@ -146,7 +148,7 @@ class _Sealer:
             at = f"{where}.{key}" if where else key
             fields = _WITHIN.get(name, ())
             if (key in _PATH_FIELDS or key in fields) and isinstance(held, str):
-                out[key] = self.keys.seal_path(held)
+                out[key] = self.keys.seal_path(held) if held else held
             elif key in fields and isinstance(held, list):
                 out[key] = [self.keys.seal_path(p) for p in held]
             else:
