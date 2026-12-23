@@ -296,7 +296,9 @@ def test_the_cite_command_prints_json_and_refuses_a_secret(tmp_path):
     ok = CliRunner().invoke(main, ["cite", "--project-root", str(root), "src/auth.py:3-5",
                                    "src/auth.py:6"])
     assert ok.exit_code == 0, ok.output
-    assert json.loads(ok.output) == [
+    keys = PathKeys((PathKey(bytes(range(64))),))
+    assert "src" not in ok.output
+    assert [keys.open_cite(token) for token in json.loads(ok.output)] == [
         {"path": "src/auth.py", "lines": "3-5", "digest": digest_lines(CITED)},
         {"path": "src/auth.py", "lines": "6", "digest": digest_lines(["    return True"])}]
     refused = CliRunner().invoke(main, ["cite", "--project-root", str(root), ".env:3"])

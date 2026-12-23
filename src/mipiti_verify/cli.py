@@ -15,6 +15,7 @@ from rich.table import Table
 
 from .client import MipitiClient
 from .ecdsa_curves import ecdsa_for
+from .privacy_cli import COMMANDS as PRIVACY_COMMANDS
 from .runner import Runner, BINDING_OTHER_REPO, BINDING_UNBOUND, model_binding, repo_slug
 
 # Force unbuffered output so CI and MCP tool runners see progress in real-time.
@@ -410,6 +411,10 @@ def main() -> None:
     """Turnkey CI verification for Mipiti threat model assertions."""
 
 
+for _command in PRIVACY_COMMANDS:
+    main.add_command(_command)
+
+
 @main.command(name="attest-tests")
 @click.option("--junit", "junit_path", required=True,
               type=click.Path(exists=True, dir_okay=False),
@@ -619,6 +624,34 @@ def _attest_run_options(command):
     return command
 
 
+def _approved(payload: dict, model_id: str, root) -> dict:
+    """The served assertions a listed key approved, their references opened:
+    a test the server names is run only where the customer's side approved
+    exactly it. The others are told and named to no runner."""
+    from .approvals import ApprovalError
+    from .checkout import Checkout
+    from .code_refs import RefError
+
+    checkout = Checkout(root)
+    out: dict = {}
+    try:
+        for block in ("controls", "assumptions"):
+            held = payload.get(block)
+            for key, assertions in (held if isinstance(held, dict) else {}).items():
+                for a in assertions or []:
+                    if not isinstance(a, dict) or a.get("type") != "test_attested":
+                        continue
+                    opened, _why, words = checkout.admit(model_id, a)
+                    if opened is None:
+                        click.echo(f"{a.get('id', '')}: {words}", err=True)
+                    else:
+                        out.setdefault(block, {}).setdefault(key, []).append(opened)
+    except (ApprovalError, RefError) as e:
+        click.echo(f"Error: {e}", err=True)
+        raise SystemExit(1)
+    return out
+
+
 def _collect_pairs(pair_specs: tuple, model_id, api_key, base_url, repo, root) -> list:
     from .attestation import AttestationError
     from .dependence import pairs_from_assertions, parse_pair
@@ -646,7 +679,7 @@ def _collect_pairs(pair_specs: tuple, model_id, api_key, base_url, repo, root) -
             raise SystemExit(1)
         finally:
             client.close()
-        for pair in pairs_from_assertions(payload):
+        for pair in pairs_from_assertions(_approved(payload, model_id, root)):
             if pair not in pairs:
                 pairs.append(pair)
 
@@ -1825,11 +1858,12 @@ def cite(spans: tuple[str, ...], project_root: str) -> None:
     """Cite code by its digest, computed here (no API key needed).
 
     Each SPAN is <path>:<N> or <path>:<N-M>, relative to the project root.
-    Prints a JSON array of {path, lines, digest}, the form a behavioural
-    answer's ``cites`` takes. The code itself never leaves this machine: the
-    digest is SHA-256 of the lines, each with its trailing whitespace
-    stripped, joined by line breaks, the same digest ``run`` checks on every
-    CI run. A file the file-access rule refuses (a secret-bearing file, one
+    Prints a JSON array of citations, each the path, the lines and their
+    digest encrypted with the repository's path key (.mipiti/path-key), the
+    form an answer's ``cites`` takes. The code itself never leaves this
+    machine: the digest is SHA-256 of the lines, each with its trailing
+    whitespace stripped, joined by line breaks, the same digest ``run``
+    checks on every CI run. A file the file-access rule refuses (a secret-bearing file, one
     the VCS reports ignored or untracked, a link out of the tree) is never
     hashed: the command fails naming the rule.
 
@@ -1839,14 +1873,16 @@ def cite(spans: tuple[str, ...], project_root: str) -> None:
     """
     from pathlib import Path
 
+    from .checkout import Checkout
     from .cited_spans import CiteRefused, cite as cite_span
+    from .code_refs import RefError
 
     root = Path(project_root).resolve()
     out = []
     for spec in spans:
         try:
-            out.append(cite_span(root, spec))
-        except CiteRefused as e:
+            out.append(Checkout(root).keys.seal_cite(cite_span(root, spec)))
+        except (CiteRefused, RefError) as e:
             click.echo(f"Error: {e}", err=True)
             sys.exit(1)
     click.echo(json.dumps(out))

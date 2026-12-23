@@ -1,0 +1,498 @@
+"""Code privacy as a user runs it: a repository set up by ``init``, a model
+protected and approved, a CI run over what the server then holds, and a
+reader opening what the run encrypted. Real keys, a real git repository and
+the real HTTP client, over a server that records every byte it is sent."""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import hashlib
+import json
+import subprocess
+import sys
+from unittest.mock import patch
+
+import httpx
+import pytest
+from click.testing import CliRunner
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from mipiti_verify import client as client_module
+from mipiti_verify import machine_keys
+from mipiti_verify.cli import main
+from mipiti_verify.client import MipitiClient
+from mipiti_verify.code_refs import RefError, is_token, load_keys
+from mipiti_verify.runner import Runner
+from mipiti_verify.seen_locations import new_agent_key
+
+pytestmark = pytest.mark.usefixtures("real_checkout")
+
+SOURCE = ('import hmac\n\nTIMEOUT = 5\n\n\ndef check_token(given, held):\n'
+          '    marker = "zebra-crossing-77"\n    return hmac.compare_digest(given, held)\n')
+
+
+def _git(root, *args):
+    subprocess.run(["git", "-C", str(root), "-c", "user.email=t@t", "-c", "user.name=t",
+                    "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine_keys, "_keyring", lambda: None)
+    for name in ("GITHUB_REPOSITORY", "CI_PROJECT_PATH", "MIPITI_APPROVAL_KEY",
+                 "MIPITI_SEEN_AGENT_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "home"))
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "auth.py").write_text(SOURCE)
+    (root / "tests").mkdir()
+    (root / "tests" / "test_auth.py").write_text("def test_it():\n    assert True\n")
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "remote", "add", "origin", "https://github.com/Acme/app.git")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "c")
+    return root
+
+
+def _etag(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:16]
+
+
+class Server:
+    """What the platform stores, and every request it was sent."""
+
+    def __init__(self):
+        self.assertions = {
+            "a1": {"id": "a1", "type": "function_exists", "repo": "acme/app",
+                   "params": {"file": "src/auth.py", "name": "check_token"},
+                   "description": "compares in constant time"},
+            "a2": {"id": "a2", "type": "file_exists", "repo": "acme/app",
+                   "params": {"file": "tests/test_auth.py"}, "description": "the test is there"}}
+        self.component = "src"
+        self.runs, self.sent, self.pages = [], [], 1
+
+    def references(self):
+        items = [{"ref": f"assertion:{a['id']}", "etag": _etag(a),
+                  "kind": "assertion", "label": f"CTRL-1 {a['id']}",
+                  **{k: a.get(k) for k in ("type", "params", "description", "approval")}}
+                 for a in self.assertions.values()]
+        return items + [{"ref": "component:c1", "etag": _etag(self.component), "kind": "path",
+                         "label": "API", "value": self.component}]
+
+    def __call__(self, request):
+        path, body = request.url.path, json.loads(request.content or b"null")
+        self.sent.append((request.method, path, request.content.decode()))
+        if path.endswith("/code-references"):
+            held = {i["ref"]: i for i in self.references()}
+            if request.method == "GET":
+                return httpx.Response(200, json={"items": list(held.values())})
+            if any(held[c["ref"]]["etag"] != c["etag"] for c in body["changes"]):
+                return httpx.Response(409, json={"detail": {"code": "changed"}})
+            for c in body["changes"]:
+                kind, _, key = c["ref"].partition(":")
+                if kind == "component":
+                    self.component = c["value"]
+                else:
+                    self.assertions[key].update(params=c["params"], approval=c["approval"])
+            return httpx.Response(200, json={"changed": len(body["changes"])})
+        if path.endswith("/verification/assertions"):
+            return httpx.Response(200, json={
+                "controls": {"CTRL-1": [dict(a) for a in self.assertions.values()]},
+                "components": [{"id": "c1", "path": self.component}]})
+        if path.endswith("/verification/results"):
+            self.runs.append(body)
+            return httpx.Response(200, json={"run_id": f"r{len(self.runs)}"})
+        if path.endswith("/originals"):
+            sealed = [{**b["originals"], "run": {
+                "dsse_bundle": b.get("dsse_bundle"), "content_hash": b["content_hash"]}}
+                for b in self.runs if b.get("originals")]
+            if request.url.params["bodies"] == "false":
+                sealed = [{k: v for k, v in s.items() if k != "originals"} for s in sealed]
+            at = int(request.url.params.get("cursor") or 0)
+            more = at + 1 < len(sealed)
+            return httpx.Response(200, json={"runs": sealed[at:at + 1],
+                                             "next": str(at + 1) if more else ""})
+        if path.endswith("/originals/locks"):
+            for b in self.runs:
+                if b.get("originals") and b["originals"]["context"]["seal"] == body["seal"]:
+                    b["originals"]["locks"].append(body["lock"])
+            return httpx.Response(200, json={})
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"removed": 1, "kept": 0})
+        if path.endswith("/seen"):
+            return httpx.Response(200, json={"components": [
+                {"id": "c1", "repo_url": "https://github.com/acme/app",
+                 "path": self.component}]})
+        return httpx.Response(404, json={})
+
+
+@pytest.fixture
+def server(monkeypatch):
+    held = Server()
+    real = client_module._GuardedClient
+    monkeypatch.setattr(client_module, "_GuardedClient", lambda **kw: real(
+        **{**kw, "transport": httpx.MockTransport(held)}))
+    monkeypatch.setenv("MIPITI_API_KEY", "mk_x")
+    monkeypatch.setenv("MIPITI_BASE_URL", "https://mipiti.test")
+    return held
+
+
+def _cli(root, *args, ok=True, **more):
+    got = CliRunner().invoke(main, [*args, "--project-root", str(root)], **more)
+    assert (got.exit_code == 0) is ok, got.output
+    return got.output
+
+
+class Judge:
+    def __init__(self, text):
+        self.text, self.shown = text, []
+
+    def evaluate(self, *, assertion_type, assertion_params, source_code, subject_kind=""):
+        self.shown.append((assertion_params, source_code))
+        # A judge quotes what it was shown.
+        return True, self.text if "zebra" in source_code else "YES\nThe test is there."
+
+
+def _ci(root, judge=None, **more):
+    key = ec.generate_private_key(ec.SECP256R1())
+    (root.parent / "ci.pem").write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    (root.parent / "ci.pub").write_bytes(key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    runner = Runner(client=MipitiClient(api_key="mv_x"), project_root=str(root),
+                    tier2_provider="anthropic" if judge else None, repo="acme/app",
+                    customer_key_path=str(root.parent / "ci.pem"), **more)
+    with patch("mipiti_verify.tier2.get_provider", return_value=judge):
+        runner.run("m1")
+    return runner
+
+
+def _rows(server, tier):
+    return {r["assertion_id"]: r for b in server.runs for r in b["results"] if r["tier"] == tier}
+
+
+def _protected(root):
+    _cli(root, "init", "--name", "laptop", "--reader")
+    _cli(root, "protect", "m1", input="y\n")
+
+
+# --- setting up, protecting, approving -------------------------------------------
+
+
+def test_init_sets_up_once_and_changes_nothing_after(repo):
+    out = _cli(repo, "init", "--name", "laptop", "--reader")
+    held = {n: (repo / ".mipiti" / n).read_text() for n in ("path-key", "approvers", "readers")}
+    assert all(f".mipiti/{n}" in out for n in held)
+    for secret in (repo.parent / "home" / "mipiti").iterdir():
+        assert secret.stat().st_mode & 0o077 == 0
+        assert secret.read_text().strip() not in out + "".join(held.values())
+    assert "are set up" in _cli(repo, "init", "--reader")
+    assert held == {n: (repo / ".mipiti" / n).read_text() for n in held}
+
+
+def test_a_second_machine_adds_its_own_line_and_never_takes_a_name(repo, monkeypatch):
+    _cli(repo, "init", "--name", "laptop")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(repo.parent / "other"))
+    assert "already listed" in _cli(repo, "init", "--name", "laptop", ok=False)
+    assert "--name" in _cli(repo, "init", ok=False)
+    assert "one word" in _cli(repo, "init", "--name", "a b", ok=False)
+    key = (repo / ".mipiti/path-key").read_text()
+    _cli(repo, "init", "--name", "desk")
+    assert len((repo / ".mipiti/approvers").read_text().splitlines()) == 2
+    assert (repo / ".mipiti/path-key").read_text() == key
+
+
+def test_init_says_where_git_would_not_carry_the_files(repo):
+    (repo / ".gitignore").write_text(".mipiti/\n")
+    assert "Git ignores" in _cli(repo, "init", "--name", "laptop")
+
+
+def test_protect_lists_everything_and_sends_no_path(repo, server):
+    _cli(repo, "init", "--name", "laptop")
+    out = _cli(repo, "protect", "m1", input="n\n", ok=False)
+    assert "src/auth.py" in out and "check_token" in out and "constant time" in out
+    assert not [s for s in server.sent if s[0] == "POST"]
+    _cli(repo, "protect", "m1", input="y\n")
+    posted = [s[2] for s in server.sent if s[0] == "POST"]
+    assert len(posted) == 1 and "auth.py" not in posted[0]
+    assert is_token(server.component) and is_token(server.assertions["a1"]["params"]["file"])
+    assert "Nothing to encrypt" in _cli(repo, "protect", "m1")
+
+
+def test_a_list_that_changed_since_it_was_read_is_not_approved(repo, server):
+    _cli(repo, "init", "--name", "laptop")
+    assert "--expect" in _cli(repo, "approve", "m1", "--yes", ok=False)
+    out = _cli(repo, "approve", "m1", input="n\n", ok=False)
+    digest = out.split("Digest: ")[1].split()[0]
+    server.assertions["a1"]["description"] = "something else"
+    assert "not the one" in _cli(repo, "approve", "m1", "--yes", "--expect", digest, ok=False)
+    server.assertions["a1"]["description"] = "compares in constant time"
+    _cli(repo, "approve", "m1", "--yes", "--expect", digest)
+    assert all("approval" in a for a in server.assertions.values())
+    # Approving is of assertions alone: the component is protect's.
+    assert server.component == "src"
+
+
+def test_what_the_server_names_cannot_rewrite_the_screen(repo, server):
+    _cli(repo, "init", "--name", "laptop")
+    server.assertions["a1"]["description"] = "safe\x1b[2K\r\u202egnihtemos"
+    out = _cli(repo, "approve", "m1", input="n\n", ok=False)
+    assert not set("\x1b\r\u202e") & set(out) and "\\x1b[2K" in out and "\\u202e" in out
+
+
+def test_a_machine_nobody_listed_approves_nothing(repo, server, monkeypatch):
+    _cli(repo, "init", "--name", "laptop")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(repo.parent / "other"))
+    machine_keys.new_approval_key()
+    assert "does not list this machine's key" in _cli(repo, "approve", "m1", ok=False)
+
+
+def test_protect_json_prints_what_may_be_sent_and_contacts_nothing(repo):
+    _cli(repo, "init", "--name", "laptop")
+    sent = json.dumps({"assertions": [{"type": "file_exists", "params": {"file": "src/auth.py"},
+                                       "description": "there"}]})
+    out = json.loads(_cli(repo, "protect-json", "--model", "m1", input=sent))
+    assert is_token(out["assertions"][0]["params"]["file"]) and out["assertions"][0]["approval"]
+    assert "approved for one model" in _cli(repo, "protect-json", input=sent, ok=False)
+    assert "not JSON" in _cli(repo, "protect-json", input="{", ok=False)
+
+
+# --- a run -----------------------------------------------------------------------
+
+
+def test_a_run_verifies_what_was_approved_and_sends_no_path_or_code(repo, server):
+    _protected(repo)
+    server.sent.clear()
+    judge = Judge('YES\nIn src/auth.py line 7 `marker = "zebra-crossing-77"` is beside '
+                  'the comparison by check_token.')
+    _ci(repo, judge)
+    first, second = _rows(server, 1), _rows(server, 2)
+    assert {r["result"] for r in first.values()} == {"pass"} and second["a1"]["result"] == "pass"
+    # The judge read the file; the platform is sent neither it nor its name.
+    assert any("zebra-crossing-77" in source for _, source in judge.shown)
+    posted = "".join(s[2] for s in server.sent if s[0] == "POST")
+    statements = [json.loads(base64.b64decode(json.loads(b["dsse_bundle"])["payload"]))
+                  for b in server.runs]
+    signed = [gzip.decompress(base64.b64decode(s["predicate"]["compressed_payload"])).decode()
+              for s in statements]
+    assert len(signed) == 2
+    for text in (posted, *signed):
+        for clear in ("auth.py", "zebra", "src/", "line 7"):
+            assert clear not in text, clear
+    assert "check_token" in second["a1"]["reasoning"]
+    # What only CI can say of the paths.
+    assert first["a2"]["target_is_test"] is True and first["a1"]["target_is_test"] is False
+    assert first["a1"]["in_components"] == {"c1": server.component}
+    assert first["a2"]["in_components"] == {}
+
+
+@pytest.mark.parametrize("change", [
+    lambda a: a.pop("approval"),
+    lambda a: a.update(description="another claim"),
+    lambda a: a.update(type="file_exists"),
+    lambda a: a["params"].update(name="other"),
+    lambda a: a["params"].update(scope=["**"]),
+])
+def test_an_assertion_the_server_changed_is_not_run(repo, server, change):
+    _protected(repo)
+    a = server.assertions["a1"]
+    a["params"] = dict(a["params"])
+    change(a)
+    judge = Judge("YES")
+    _ci(repo, judge)
+    for tier in (1, 2):
+        row = _rows(server, tier)["a1"]
+        assert row["result"] == "skipped" and row["not_run"] == "not_approved"
+        assert "in_components" not in row and "original" not in row
+    assert not any("compare_digest" in source for _, source in judge.shown)
+
+
+def test_an_approval_does_not_move_to_another_assertion_or_model(repo, server):
+    _protected(repo)
+    server.assertions["a1"]["approval"] = server.assertions["a2"]["approval"]
+    _ci(repo)
+    assert _rows(server, 1)["a1"]["not_run"] == "not_approved"
+    assert "not_run" not in _rows(server, 1)["a2"]
+
+
+def test_a_removed_approvers_checks_stop(repo, server):
+    _protected(repo)
+    (repo / ".mipiti/approvers").write_text("")
+    _ci(repo)
+    assert {r.get("not_run") for r in _rows(server, 1).values()} == {"not_approved"}
+
+
+def test_a_reference_of_a_key_the_repository_lost_is_told(repo, server):
+    _protected(repo)
+    from mipiti_verify.code_refs import new_key_line
+    (repo / ".mipiti/path-key").write_text(new_key_line() + "\n")
+    _ci(repo)
+    assert {r.get("not_run") for r in _rows(server, 1).values()} == {"unreadable_reference"}
+
+
+def test_a_rotated_key_reads_what_the_old_one_wrote(repo, server):
+    _protected(repo)
+    from mipiti_verify.code_refs import new_key_line
+    path = repo / ".mipiti/path-key"
+    path.write_text(new_key_line() + "\n" + path.read_text())
+    _ci(repo)
+    assert {r["result"] for r in _rows(server, 1).values()} == {"pass"}
+
+
+def test_a_repository_with_no_path_key_sends_nothing(repo, server):
+    _protected(repo)
+    (repo / ".mipiti/path-key").unlink()
+    with pytest.raises(RefError, match="mipiti-verify init"):
+        _ci(repo)
+    assert not server.runs
+
+
+def test_a_rotated_key_restates_the_fingerprint_and_asks_the_judge_nothing(repo, server):
+    from mipiti_verify.code_refs import new_key_line
+    _protected(repo)
+    judge = Judge("YES\nThe comparison is constant time.")
+    _ci(repo, judge)
+    first = _rows(server, 2)["a1"]
+    field = "tier2_evidence_hash" if first.get("tier2_evidence_hash") else "evidence_hash"
+    assert first[field].startswith("hk1:") and "restates" not in first
+    server.assertions["a1"]["tier2_cached"] = {
+        "evidence_hash": first[field], "status": first["result"],
+        "reasoning": first["reasoning"], "consistency_n": 10, "original": first["original"]}
+    path = repo / ".mipiti/path-key"
+    path.write_text(new_key_line() + "\n" + path.read_text())
+    server.runs.clear()
+    asked = len(judge.shown)
+    del server.assertions["a2"]
+    _ci(repo, judge)
+    again = _rows(server, 2)["a1"]
+    assert len(judge.shown) == asked and again["reviewer"] == "cache"
+    assert again["restates"] == first[field] != again[field]
+    assert again["original"] == first["original"]
+
+
+def test_a_test_nobody_approved_is_named_to_no_runner(repo, server):
+    _protected(repo)
+    server.assertions = {"t1": {"id": "t1", "type": "test_attested", "description": "",
+                                "params": {"test": "tests/x.py::test_y",
+                                           "mechanism": "src/auth.py::check_token"}}}
+    with patch("mipiti_verify.dependence.subprocess.run") as run:
+        out = _cli(repo, "attest-dependence", "--from-model", "m1", "--repo", "acme/app",
+                   ok=False)
+    assert "Not run: not approved" in out and "nothing to run" in out and not run.called
+
+
+# --- readers ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def judged(repo, server):
+    _protected(repo)
+    text = "YES\nThe literal zebra-crossing-77 is beside the comparison."
+    _ci(repo, Judge(text))
+    return repo
+
+
+def _opened(root, *more, ok=True):
+    out = _cli(root, "open", "m1", "--output", "json", "--trusted-key",
+               str(root.parent / "ci.pub"), *more, ok=ok)
+    return {o["assertion_id"]: o for o in json.loads(out)}
+
+
+def test_a_listed_reader_opens_what_the_judge_wrote(judged, server):
+    got = _opened(judged)
+    assert "zebra-crossing-77" in got["a1"]["original"]["reasoning"]
+    assert got["a1"]["original"]["params"]["file"] == "src/auth.py"
+    assert set(_opened(judged, "a1")) == {"a1"}
+    assert "--trusted-key" in _cli(judged, "open", "m1", "--output", "json", ok=False)
+
+
+def test_a_reader_added_later_and_one_shared_with(judged, server, monkeypatch):
+    bodies = json.dumps([b["originals"]["originals"] for b in server.runs if b.get("originals")])
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "bob"))
+    line, _ = new_agent_key("bob")
+    assert "not among" in _opened(judged, ok=False)["a1"]["problem"]
+    trusted = ("--trusted-key", str(judged.parent / "ci.pub"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "home"))
+    assert "lists no bob" in _cli(judged, "readers", "add", "bob", "m1", *trusted, ok=False)
+    assert "no run holds" in _cli(judged, "share", "m1", "a9", "--key", line, *trusted, ok=False)
+    _cli(judged, "share", "m1", "a1", "--key", line, *trusted)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "bob"))
+    got = _opened(judged, ok=False)
+    assert got["a1"]["original"] and got["a2"]["original"] is None
+    # Shared again, a second time beside the first.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "home"))
+    _cli(judged, "share", "m1", "a2", "--key", line, *trusted)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "bob"))
+    assert all(o["original"] for o in _opened(judged).values())
+    # Added whole, from the repository's reviewed file.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "home"))
+    with (judged / ".mipiti/readers").open("a") as fh:
+        fh.write(line + "\n")
+    assert "1 more" in _cli(judged, "readers", "add", "bob", "m1", *trusted)
+    assert "0 more" in _cli(judged, "readers", "add", "bob", "m1", *trusted)
+    assert json.dumps([b["originals"]["originals"] for b in server.runs
+                       if b.get("originals")]) == bodies
+
+
+def test_a_removed_reader_leaves_the_file_and_the_store(judged, server):
+    out = _cli(judged, "readers", "remove", "laptop", "m1")
+    assert "1 key(s) removed" in out and "cannot be taken back" in out
+    assert (judged / ".mipiti/readers").read_text() == ""
+    method, path, _ = server.sent[-1]
+    assert method == "DELETE" and path.startswith("/api/models/m1/originals/locks/")
+    assert "lists no laptop" in _cli(judged, "readers", "remove", "laptop", ok=False)
+
+
+def _filter(tmp_path, name, code):
+    script = tmp_path / name
+    script.write_text(f"import sys\nd = sys.stdin.buffer.read()\n{code}\n")
+    return f"{sys.executable} {script}"
+
+
+def test_a_service_accounts_key_is_wrapped_and_never_written(judged, server, tmp_path):
+    flip = _filter(tmp_path, "flip.py", "sys.stdout.buffer.write(bytes(b ^ 90 for b in d))")
+    same = _filter(tmp_path, "same.py", "sys.stdout.buffer.write(d)")
+    fail = _filter(tmp_path, "fail.py", "sys.exit(3)")
+    wrapped = str(tmp_path / "ci.wrapped")
+
+    def make(command, ok=True):
+        got = CliRunner().invoke(main, ["readers", "new-service-account", "relock", "--wrap",
+                                        command, "--output", wrapped])
+        assert (got.exit_code == 0) is ok, got.output
+        return got.output
+
+    assert "as it was given it" in make(same, ok=False)
+    assert "exit status 3" in make(fail, ok=False)
+    line = make(flip).strip().splitlines()[-1]
+    assert "never replaced" in make(flip, ok=False)
+    (judged / ".mipiti/readers").write_text(line + "\n")
+    server.runs.clear()
+    _ci(judged, Judge("YES\nThe literal zebra-crossing-77."))
+    got = _opened(judged, "--service-account", wrapped, "--unwrap", flip)
+    assert "zebra-crossing-77" in got["a1"]["original"]["reasoning"]
+    assert "go together" in _cli(judged, "open", "m1", "--service-account", wrapped, ok=False)
+
+
+# --- what changed ----------------------------------------------------------------
+
+
+def test_changed_counts_per_component_and_names_no_file(repo, server):
+    _protected(repo)
+    (repo / "src" / "auth.py").write_text(SOURCE + "\n")
+    (repo / "docs.md").write_text("x")
+    _git(repo, "add", "src", "docs.md")
+    _git(repo, "commit", "-qm", "d")
+    out = json.loads(_cli(repo, "changed", "m1", "--since", "HEAD~1"))
+    assert (out["files"], out["in_none"], out["components"]) == (2, 1, {"c1": 1})
+    assert "auth" not in json.dumps(out)
+    assert "Error" in _cli(repo, "changed", "m1", "--since", "--output=x", ok=False)
+
+
+def test_cite_prints_what_an_answer_takes(repo):
+    _cli(repo, "init", "--name", "laptop")
+    token = json.loads(_cli(repo, "cite", "src/auth.py:7"))[0]
+    assert load_keys(repo).open_cite(token)["path"] == "src/auth.py"

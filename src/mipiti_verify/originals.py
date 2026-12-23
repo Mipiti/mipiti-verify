@@ -176,21 +176,21 @@ def _unlock(entry: dict[str, Any], private: mlkem.MLKEM1024PrivateKey, ctx: dict
 
 
 def _mine(locks: Iterable[dict[str, Any]], private: mlkem.MLKEM1024PrivateKey,
-          scope: str) -> dict[str, Any] | None:
+          scope: str) -> list[dict[str, Any]]:
     mine = hashlib.sha256(private.public_key().public_bytes_raw()).hexdigest()[:32]
-    return next((e for e in locks if isinstance(e, dict) and e.get("key_id") == mine
-                 and e.get("scope", "run") == scope), None)
+    return [e for e in locks if isinstance(e, dict) and e.get("key_id") == mine
+            and e.get("scope", "run") == scope]
 
 
 def open_run_key(locks: Iterable[dict[str, Any]], private: mlkem.MLKEM1024PrivateKey,
                  ctx: dict[str, Any], committed: str) -> bytes:
     """The run key, checked against the commitment a signed result names: a
     key the server put there is refused, never read with or passed on."""
-    entry = _mine(locks, private, "run")
-    if entry is None:
+    entries = _mine(locks, private, "run")
+    if not entries:
         raise OriginalsError("this key is not among the run's readers: ask someone who can "
                              "open it to run 'mipiti-verify readers add'")
-    run_key = _unlock(entry, private, ctx, "run")
+    run_key = _unlock(entries[0], private, ctx, "run")
     if len(run_key) != 32 or not hmac.compare_digest(commitment(run_key, ctx), str(committed)):
         raise OriginalsError("the run's key is not the one its signed results name")
     return run_key
@@ -285,14 +285,16 @@ def share(run_key: bytes, ctx: dict[str, Any], results: list[tuple[str, int]],
 
 def open_shared(locks: Iterable[dict[str, Any]], private: mlkem.MLKEM1024PrivateKey,
                 ctx: dict[str, Any], row: dict[str, Any], ciphertext: Any) -> dict[str, Any]:
-    entry = _mine(locks, private, "results")
-    if entry is None:
+    entries = _mine(locks, private, "results")
+    if not entries:
         raise OriginalsError("nothing of this run was shared with this key")
     aid, tier = str(row["assertion_id"]), int(row["tier"])
-    for held_aid, held_tier, key in json.loads(_unlock(entry, private, ctx, "results")):
-        if (held_aid, held_tier) == (aid, tier):
-            return _open(_unb64(key, "a key"), ctx, aid, tier, ciphertext,
-                         (row.get("original") or {}).get("sha256"))
+    # Each time results were shared is a locked key of its own.
+    for entry in entries:
+        for held_aid, held_tier, key in json.loads(_unlock(entry, private, ctx, "results")):
+            if (held_aid, held_tier) == (aid, tier):
+                return _open(_unb64(key, "a key"), ctx, aid, tier, ciphertext,
+                             (row.get("original") or {}).get("sha256"))
     raise OriginalsError("this result was not shared with this key")
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterator
 from typing import Any
 from urllib.parse import quote, unquote
 
@@ -337,3 +338,73 @@ class MipitiClient:
         return resp.json()
 
 
+
+    # ------------------------------------------------------------------
+    # References to code, and the encrypted explanations
+    # ------------------------------------------------------------------
+
+    def get_code_references(self, model_id: str, repo: str) -> list[dict[str, Any]]:
+        """GET /api/models/{id}/code-references: everything the model holds
+        that names a place in ``repo``, each with the ``etag`` a change of it
+        names."""
+        out: list[dict[str, Any]] = []
+        cursor = ""
+        while True:
+            resp = self._client.get(
+                f"/api/models/{_seg(model_id)}/code-references",
+                params={"repo": repo, **({"cursor": cursor} if cursor else {})})
+            _raise_for_status_with_body(resp)
+            page = resp.json()
+            out += page.get("items") or []
+            cursor = str(page.get("next") or "")
+            if not cursor:
+                return out
+
+    def protect_references(self, model_id: str, repo: str,
+                           changes: list[dict[str, Any]]) -> dict[str, Any]:
+        """POST /api/models/{id}/code-references: each ``{ref, etag, ...}``
+        replaced with its encrypted form, all or none; 409 where one changed
+        since it was read."""
+        resp = self._client.post(f"/api/models/{_seg(model_id)}/code-references",
+                                 json={"repo": repo, "changes": changes})
+        _raise_for_status_with_body(resp)
+        return resp.json()
+
+    def sealed_runs(self, model_id: str, repo: str, assertions: list[str] | None = None,
+                    bodies: bool = True) -> Iterator[dict[str, Any]]:
+        """GET /api/models/{id}/originals: the runs holding encrypted
+        originals, newest first, a page at a time: each its context, its
+        locked keys, the run's signature and, with ``bodies``, the
+        ciphertexts."""
+        cursor = ""
+        while True:
+            params: dict[str, Any] = {"repo": repo, "bodies": "true" if bodies else "false"}
+            if assertions:
+                params["assertion_ids"] = ",".join(assertions)
+            if cursor:
+                params["cursor"] = cursor
+            resp = self._client.get(f"/api/models/{_seg(model_id)}/originals", params=params)
+            _raise_for_status_with_body(resp)
+            page = resp.json()
+            yield from page.get("runs") or []
+            cursor = str(page.get("next") or "")
+            if not cursor:
+                return
+
+    def add_lock(self, model_id: str, seal: str, lock: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/models/{id}/originals/locks: one run's key, locked to
+        one more reader."""
+        resp = self._client.post(f"/api/models/{_seg(model_id)}/originals/locks",
+                                 json={"seal": seal, "lock": lock})
+        _raise_for_status_with_body(resp)
+        return resp.json()
+
+    def remove_locks(self, model_id: str, key_id: str,
+                     even_if_unreadable: bool = False) -> dict[str, Any]:
+        """DELETE /api/models/{id}/originals/locks/{key_id}: every key of the
+        model's runs locked to one reader, but the last of a run."""
+        resp = self._client.delete(
+            f"/api/models/{_seg(model_id)}/originals/locks/{_seg(key_id)}",
+            params={"even_if_unreadable": "true" if even_if_unreadable else "false"})
+        _raise_for_status_with_body(resp)
+        return resp.json()

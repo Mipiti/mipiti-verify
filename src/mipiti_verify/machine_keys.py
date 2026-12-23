@@ -1,9 +1,9 @@
 """Where one machine keeps its own private keys.
 
-In the operating system's keychain (through ``keyring``, the ``agent``
-extra), else in an owner-only file under the user's configuration directory,
-outside any repository, else, on a host built for one job, in an environment
-variable. A private key is never printed and never replaced unseen.
+In the operating system's keychain (through ``keyring``), else in an
+owner-only file under the user's configuration directory, outside any
+repository. On a host built for one job, an environment variable holds it
+instead. A private key is never printed and never replaced unseen.
 
 A machine has two: the approval key here (Ed25519), which says what CI may
 run, and the agent key (:mod:`mipiti_verify.seen_locations`, ML-KEM-1024),
@@ -28,6 +28,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 class MachineKeyError(ValueError):
     """A machine key that is missing, held already, or kept unsafely."""
+
+
+class NoMachineKey(MachineKeyError):
+    """This machine holds none: the one case in which one is made."""
 
 
 def _keyring():
@@ -101,8 +105,8 @@ class MachineKey:
                 return self._decoded(held, "the keychain"), "the keychain"
         path = self.file_path(env)
         if not path.is_file():
-            raise MachineKeyError(f"this machine has no {self.noun.split(' ', 1)[1]}: make one with "
-                            f"'{self.make}'")
+            raise NoMachineKey(f"this machine has no {self.noun.split(' ', 1)[1]}: make one "
+                               f"with '{self.make}'")
         if _inside_work_tree(path):
             raise MachineKeyError(f"{path} is inside a git working tree: move it out, so it is "
                             "never committed")
@@ -158,4 +162,5 @@ def new_approval_key(env: dict[str, str] | None = None) -> tuple[Ed25519PrivateK
     return private, APPROVAL.keep(private.private_bytes_raw(), env)
 
 
-__all__ = ["APPROVAL", "MachineKeyError", "MachineKey", "load_approval_key", "new_approval_key"]
+__all__ = ["APPROVAL", "MachineKey", "MachineKeyError", "NoMachineKey", "load_approval_key",
+           "new_approval_key"]
