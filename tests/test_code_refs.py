@@ -22,8 +22,10 @@ from mipiti_verify.code_refs import (
     parse_keys,
 )
 
-KEYS = parse_keys(new_key_line())
-OTHER = parse_keys(new_key_line())
+#: Fixed keys: under a random one, a short word looked for in a token can be
+#: spelled by its ciphertext by chance.
+KEYS = parse_keys("v1:" + base64.b64encode(bytes(range(1, 65))).decode())
+OTHER = parse_keys("v1:" + base64.b64encode(bytes(range(2, 66))).decode())
 DIGEST = "ab" * 32
 
 

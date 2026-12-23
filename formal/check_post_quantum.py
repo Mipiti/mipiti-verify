@@ -369,9 +369,10 @@ def _mutant(name: str):
     if name == "require_unanchored":
         real = PQ.check
 
-        def unanchored(message, **kwargs):
+        def unanchored(message, *, require=None, **kwargs):
             result = PQ._check(message, **kwargs)
-            if PQ.REQUIRE["on"] and result.status in (PQ.CLASSICAL, PQ.UNCHECKED):
+            required = PQ.REQUIRE["on"] if require is None else require
+            if required and result.status in (PQ.CLASSICAL, PQ.UNCHECKED):
                 return PQ.Check(PQ.FAILED, "classical")
             return result
         PQ.check = unanchored
