@@ -219,13 +219,64 @@ def test_the_run_reports_every_span_and_counts_them(tmp_path):
     runner.client.report_cited_spans.return_value = {"unconfirmed": ["Q2"]}
     out = runner._report_cited_spans("m1", root, {"commit_sha": "abc"})
     sent = runner.client.report_cited_spans.call_args
-    assert sent.args[0] == "m1" and sent.kwargs["commit"] == "abc"
+    model_id, body = sent.args
+    assert model_id == "m1" == body["model_id"] and body["commit"] == "abc"
+    assert "sigstore_bundle" not in body, "no identity to sign it with"
     moved = sealed("sp-1", lines="4-6")["cite"]
-    assert sent.args[1] == [{"span_id": "sp-1", "status": "moved", "cite": moved},
+    assert body["spans"] == [{"span_id": "sp-1", "status": "moved", "cite": moved},
                             {"span_id": "sp-2", "status": "missing"},
                             {"span_id": "sp-3", "status": "refused"}]
     assert out == {"checked": 3, "unchanged": 0, "moved": 1, "changed": 0, "missing": 1,
                    "refused": 1, "unverifiable": 0, "unchecked": 0, "unconfirmed": ["Q2"]}
+
+
+def _signing_runner(tmp_path, monkeypatch, sign):
+    from mipiti_verify.runner import Runner
+
+    root = _repo(tmp_path)
+    runner = Runner(client=MagicMock(key_scope="verifier"), project_root=str(root), repo="a/b",
+                    oidc_token="tok")
+    runner.client.get_cited_spans.return_value = {"spans": [
+        {"span_id": "sp-1", "cite": runner.checkout.keys.seal_cite(
+            {"path": "src/auth.py", "lines": "3-5", "digest": "a" * 64})}]}
+    monkeypatch.setattr("mipiti_verify.sigstore_signer.sign_cited_span_report", sign)
+    monkeypatch.setenv("SOURCE_REVISION", "abc")
+    monkeypatch.setenv("SOURCE_DEFAULT_BRANCH", "trunk")
+    for name in ("GITHUB_ACTIONS", "GITLAB_CI"):
+        monkeypatch.delenv(name, raising=False)
+    return runner, root
+
+
+def test_the_report_is_signed_whole_with_the_default_branch(tmp_path, monkeypatch, capsys):
+    signed = {}
+
+    def sign(token, *, body, **_):
+        signed.update(token=token, body=dict(body))
+        return "bundle", "sha256:h"
+    runner, root = _signing_runner(tmp_path, monkeypatch, sign)
+    runner.client.report_cited_spans.return_value = {
+        "unconfirmed": [], "decisions": {"counted": False, "why_not": "not a run on the "
+                                         "default branch", "needs_reconfirming": ["d1"],
+                                         "would_change": ["d2", "d3"]}}
+    out = runner._report_cited_spans("m1", root, {"commit_sha": "abc"})
+    body = runner.client.report_cited_spans.call_args.args[1]
+    assert signed["token"] == "tok"
+    assert signed["body"] == {"commit": "abc", "model_id": "m1", "default_branch": "trunk",
+                              "spans": [{"span_id": "sp-1", "status": "changed"}]}
+    assert body == {**signed["body"], "sigstore_bundle": "bundle", "content_hash": "sha256:h"}
+    assert out["decisions_to_reconfirm"] == ["d1"]
+    assert out["decisions_would_change"] == ["d2", "d3"]
+
+
+def test_a_report_that_cannot_be_signed_is_sent_unsigned(tmp_path, monkeypatch):
+    def sign(*_, **__):
+        raise RuntimeError("no transparency log")
+    runner, root = _signing_runner(tmp_path, monkeypatch, sign)
+    runner.client.report_cited_spans.return_value = {"unconfirmed": []}
+    out = runner._report_cited_spans("m1", root, {"commit_sha": "abc"})
+    body = runner.client.report_cited_spans.call_args.args[1]
+    assert "sigstore_bundle" not in body and body["spans"]
+    assert "decisions_to_reconfirm" not in out
 
 
 def test_a_model_with_no_spans_or_no_such_read_reports_nothing(tmp_path):

@@ -46,6 +46,8 @@ API keys are workspace-scoped — `--all` verifies every model accessible by the
 
 An answer with a `changed`, `missing` or `refused` span is shown on the model as unconfirmed, and what it established credits nothing until the answer is re-confirmed against the code as it is now, or corrected. The run's summary counts each status (`cited_spans`) and prints a line when spans changed. Reading or reporting the spans never changes the run's verdicts, and a dry run or a developer key reports none.
 
+**Code a decision cites.** A decision on a model that lowers what is owed (a finding dismissed, a risk accepted, an attestation) may cite the code it rests on, and is followed the same way. While a cited span reads `changed`, `missing` or `refused` the decision is not in force: the model shows it as waiting to be reconfirmed. Code put back restores it. Only a run on the default branch that signs its report with Sigstore moves a decision (in GitHub Actions, `permissions: id-token: write`), so work on a branch never does; such a run prints what merging it would change (`decisions_would_change`). The default branch is read from the CI (`SOURCE_DEFAULT_BRANCH` where the runner is neither GitHub nor GitLab).
+
 What leaves the checkout: a status per span, saying whether the cited code still stands there, and for a moved one its new citation, encrypted. The platform holds a citation it cannot read, and a span this repository's key does not open belongs to another repository and is not reported.
 
 ### Setting a repository up

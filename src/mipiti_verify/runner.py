@@ -1038,11 +1038,12 @@ class Runner:
                   for s in ("unchanged", "moved", "changed", "missing", "refused",
                             "unverifiable", "unchecked")}
         try:
-            out = self.client.report_cited_spans(
-                model_id, report, commit=str(pipeline.get("commit_sha") or ""))
+            out = self.client.report_cited_spans(model_id, self._signed_span_report(
+                model_id, report, str(pipeline.get("commit_sha") or "")))
         except Exception as e:  # noqa: BLE001
             console.print(f"  [yellow]Cited code checked but not reported: {e}[/yellow]")
             return {"checked": len(report), **counts}
+        decisions = _show_decisions(out.get("decisions") or {})
         unconfirmed = list(out.get("unconfirmed") or [])
         stale = counts["changed"] + counts["missing"] + counts["refused"]
         if stale:
@@ -1050,7 +1051,29 @@ class Runner:
                 f"  [yellow]Cited code changed:[/yellow] {stale} "
                 f"of {len(report)} span(s); {len(unconfirmed)} answer(s) to re-confirm or "
                 "correct")
-        return {"checked": len(report), **counts, "unconfirmed": unconfirmed}
+        return {"checked": len(report), **counts, "unconfirmed": unconfirmed, **decisions}
+
+    def _signed_span_report(self, model_id: str, spans: list[dict[str, Any]],
+                            commit: str) -> dict[str, Any]:
+        """The cited-code report, signed where the run has an identity to sign
+        it with. Unsigned, it speaks for the answers and not for the
+        decisions."""
+        from .provenance import resolve_provenance
+        from .sigstore_signer import sign_cited_span_report
+
+        body: dict[str, Any] = {"commit": commit, "model_id": model_id, "spans": spans,
+                                "default_branch": resolve_provenance().default_branch}
+        if not self.oidc_token:
+            return body
+        try:
+            bundle, content_hash = sign_cited_span_report(
+                self._fresh_oidc_token(), body=body, tuf_url=self.sigstore_tuf_url,
+                trust_config_path=self.sigstore_trust_config_path)
+        except Exception as e:  # noqa: BLE001
+            console.print(f"  [yellow]Signing the cited-code report failed ({e}): sent "
+                          "unsigned, so it moves no decision.[/yellow]")
+            return body
+        return {**body, "sigstore_bundle": bundle, "content_hash": content_hash}
 
     def run(self, model_id: str) -> dict[str, Any]:
         """Execute full verification pipeline. Returns summary report."""
@@ -2405,6 +2428,24 @@ def _source_digest(project_root: Path, assertions: list[dict[str, Any]]) -> str:
             h.update(b"<error>")
         h.update(b"\n")
     return "sha256:" + h.hexdigest()
+
+
+def _show_decisions(said: dict[str, Any]) -> dict[str, list[str]]:
+    """Print what the report did to the model's decisions that cite code, and
+    return it for the run's summary. ``said`` is the platform's answer; a run
+    that is not a signed one of the default branch moves none and is told
+    which it would have."""
+    waiting = [str(d) for d in said.get("needs_reconfirming") or []]
+    would = [str(d) for d in said.get("would_change") or []]
+    if waiting:
+        console.print(f"  [yellow]Decisions whose cited code changed:[/yellow] {len(waiting)}, "
+                      "not in force until reconfirmed against the code as it is")
+    if would:
+        console.print(f"  [yellow]Decisions this checkout's code would change:[/yellow] "
+                      f"{len(would)} (this run moves none: "
+                      f"{said.get('why_not') or 'its report does not count'})")
+    return {k: v for k, v in (("decisions_to_reconfirm", waiting),
+                              ("decisions_would_change", would)) if v}
 
 
 def _pipeline_metadata() -> dict[str, str]:

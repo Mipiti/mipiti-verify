@@ -105,6 +105,9 @@ def test_every_field_that_names_a_place_is_encrypted(root):
     assert _seal({"claim": {"path": "src/auth.py", "line": 1, "quote": "x"}}, root)["claim"] == {
         "quote": "x", "cite": KEYS.seal_cite({**code, "lines": "1",
                                               "digest": digest_lines(["a = 1"])})}
+    # One line, its digest given.
+    assert _seal({"claim": {"path": "src/auth.py", "line": 7, "digest": "b" * 64}}, root) == {
+        "claim": KEYS.seal_cite({"path": "src/auth.py", "lines": "7", "digest": "b" * 64})}
     assert _seal({"kind": "code", "path": "src/auth.py"}, root) == {"kind": "code", "path": path}
     assert _seal({"evidence": {"paths": ["src/auth.py"], "note": "ok"}}, root) == {
         "evidence": {"paths": [path], "note": "ok"}}
@@ -173,6 +176,29 @@ def test_a_model_is_protected_whole_and_only_where_something_changes():
     # Approving takes the unapproved one too, though nothing of it is clear.
     more = changes(read_items(_served(), KEYS, "m1", PRIVATE, lambda s: True))
     assert "assertion:a2" in [c["ref"] for c in more]
+
+
+@pytest.mark.parametrize("held,here", [
+    ({"kind": "path", "value": "src"}, True),
+    ({"kind": "path", "value": "src/auth.py"}, True),
+    ({"kind": "path", "value": "lib"}, False),
+    ({"kind": "path", "value": "sr"}, False),
+    ({"kind": "glob", "value": "src/**/*.py"}, True),
+    ({"kind": "glob", "value": "**/*.py"}, False),
+    ({"kind": "cite", "path": "src/auth.py", "lines": [1, 1], "digest": "0" * 64}, True),
+    ({"kind": "cite", "path": "gone.py", "lines": [1, 1], "digest": "0" * 64}, False),
+    ({"kind": "assertion", "type": "file_exists", "params": {"file": "src/auth.py"}}, True),
+    ({"kind": "assertion", "type": "file_exists", "params": {"file": "gone.py"}}, False),
+    # Encrypted with this repository's key: this repository's, file or not.
+    ({"kind": "assertion", "type": "file_exists",
+      "params": {"file": KEYS.seal_path("gone.py")}}, True)])
+def test_what_names_no_repository_is_taken_only_where_it_names_a_file_here(held, here):
+    served = {"ref": "r", "etag": "1", **held}
+    (marked,) = read_items([{**served, "unplaced": True}], KEYS, "m1", PRIVATE, lambda s: True,
+                           lambda: frozenset(FILES))
+    assert bool(marked.now) is here and bool(marked.problem) is not here
+    (placed,) = read_items([served], KEYS, "m1", PRIVATE, lambda s: True)
+    assert placed.now and not placed.problem
 
 
 def test_the_digest_names_the_list_that_was_read():

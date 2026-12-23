@@ -212,7 +212,8 @@ def _apply(model_id: str, project_root: str, repo_name: str, yes: bool, expect: 
         served = client.get_code_references(model_id, repo)
         if only_approve:
             served = [s for s in served if s.get("kind") == "assertion"]
-        items = P.read_items(served, keys, model_id, private, unapproved)
+        items = P.read_items(served, keys, model_id, private, unapproved,
+                             P.repository_at(checkout.root, load_approval_key).files)
         failed = [i for i in items if i.problem]
         todo = P.changes(items)
         _listed(items)

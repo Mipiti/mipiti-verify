@@ -26,7 +26,9 @@ from typing import Any
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .approvals import approve
-from .code_refs import KINDS, PREFIX, TOKEN, PathKeys, RefError, is_token, load_keys
+from .code_refs import (
+    KINDS, PATH_PARAMS, PREFIX, TOKEN, PathKeys, RefError, is_token, load_keys,
+)
 from .file_access import CiteRefused, cite, repository_files, repository_name, repository_root
 
 #: Fields that are one path, by the name they have in a request.
@@ -87,8 +89,9 @@ class _Sealer:
         return self.repository.keys()
 
     def _cite(self, value: dict[str, Any], where: str) -> str:
+        lines = str(value.get("lines") or value.get("line") or "")
+        value = {**value, "lines": lines}
         if not value.get("digest"):
-            lines = value.get("lines") or value.get("line")
             try:
                 value = cite(self.root, f"{value.get('path')}:{lines}")
             except CiteRefused as e:
@@ -230,10 +233,14 @@ def _plain(keys: PathKeys, type_: str, params: dict[str, Any]) -> dict[str, Any]
 
 
 def read_items(served: Iterable[dict[str, Any]], keys: PathKeys, model_id: str,
-               private: Ed25519PrivateKey, unapproved: Any = None) -> list[Item]:
+               private: Ed25519PrivateKey, unapproved: Any = None,
+               files: Callable[[], frozenset[str]] = frozenset) -> list[Item]:
     """What the server holds for this repository, each with what replaces
     it. ``unapproved(item)`` says whether an assertion's approval does not
-    stand; without it, only what holds a clear reference is replaced."""
+    stand; without it, only what holds a clear reference is replaced. One the
+    server marks ``unplaced`` may be another repository's: it is taken for
+    this one's where it names a file of ``files``, and otherwise left with
+    the problem said, since encrypting it here would hide it from its own."""
     out = []
     for s in served:
         item = Item(str(s.get("ref")), str(s.get("etag")), str(s.get("label") or ""),
@@ -262,7 +269,34 @@ def read_items(served: Iterable[dict[str, Any]], keys: PathKeys, model_id: str,
                     item.now = {"value": token}
         except RefError as e:
             item.problem = str(e)
+        if item.now and s.get("unplaced") and _clear(s) and not _here(item, files()):
+            item.now = {}
+            item.problem = ("it names no file of this repository, and the model does not say "
+                            "which repository it is of")
     return out
+
+
+def _clear(held: dict[str, Any]) -> bool:
+    """Whether the item names its place in clear: a reference this
+    repository's key opened is this repository's."""
+    return TOKEN.search(json.dumps(held)) is None
+
+
+def _here(item: Item, files: frozenset[str]) -> bool:
+    """Whether a path the item shows is a file of the repository, or a
+    directory holding one (for a pattern, the directory it starts in)."""
+    params = item.shown.get("params") or {}
+    named = [item.shown.get("path"), *(params.get(k) for k in PATH_PARAMS)]
+    for path in named:
+        if not isinstance(path, str) or not path:
+            continue
+        fixed = re.split(r"[*?\[{]", path, maxsplit=1)[0]
+        if fixed != path:
+            fixed = fixed.rpartition("/")[0]
+        if fixed and (fixed in files or any(f.startswith(fixed.rstrip("/") + "/")
+                                            for f in files)):
+            return True
+    return False
 
 
 def changes(items: Iterable[Item]) -> list[dict[str, Any]]:
