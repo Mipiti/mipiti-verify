@@ -68,6 +68,17 @@ mipiti-verify approve <model_id>                  # approves assertions written 
 
 The private keys stay on the machine: in the operating system's keychain, or in an owner-only file outside the repository where there is none.
 
+**Protect `.mipiti/` as you protect your workflow files.** These files are read at these paths, from the root of the repository at the commit CI runs on; no option or variable moves them. Whoever can change them decides who approves what CI runs and who can open the explanations, so have a change to them reviewed by the people you trust with that. On GitHub, name owners for the directory and for `CODEOWNERS` itself, and turn on "Require review from Code Owners" for the default branch, without which the file only suggests reviewers:
+
+```
+# .github/CODEOWNERS
+/.mipiti/             @your-org/security
+/.github/workflows/   @your-org/security
+/.github/CODEOWNERS   @your-org/security
+```
+
+GitLab has the same in its own `CODEOWNERS`, with "Require approval from code owners" on the protected branch. Review protects the branch a change is merged into: before that, a run on another branch uses the files that branch holds, so keep your keys and the runs you rely on to the protected branch. One list serves the whole repository; a monorepo's teams share it.
+
 - **References.** A path, a glob, a module file's name, a cited range or an expected hash is sent as `mp1.<key id>.<ciphertext>`. The same path always gives the same reference, so Mipiti can tell that two are equal, and nothing more. In a public repository the key is public, as the code is.
 - **Approvals.** `run` and the `attest-*` commands read and run nothing for an assertion no listed key approved exactly as it stands: it is reported `skipped`, with the reason, and proves nothing until it is approved. No option turns this off. An approval also names what the assertion is evidence for: the control, assumption or functional test, and its text at the time. An assertion filed elsewhere since, or whose control was reworded, still runs. `audit` names it, and `approve` lists it to be approved again. Whether evidence is enough for a control is Mipiti's judgement, which you can check by reading the two together. Removing a line from `.mipiti/approvers` stops what that key approved. With `--yes`, `protect` and `approve` need `--expect` and the digest printed beside the list that was read.
 - **What a result says.** Copied code, values, paths and line numbers are removed from a result's text before it is signed and sent, by comparing it with the source the check read. Names of functions and classes stay. Copies are what it removes: a judge's own description of what the code does is sent. Fingerprints of files are keyed.
