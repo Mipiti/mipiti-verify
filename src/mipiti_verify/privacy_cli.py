@@ -2,8 +2,9 @@
 what a model holds, and open what CI encrypted.
 
 Everything the server sends is printed with its unprintable characters
-spelled out: a person approves what they read, so nothing served may hide or
-rewrite it on their screen.
+spelled out and inside its own place on the screen: a person approves what
+they read, so nothing served may hide or rewrite it, or pass for a line of
+the command's own.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import base64
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import webbrowser
@@ -59,13 +61,48 @@ class Refused(Exception):
 
 
 def plain(text: Any) -> str:
-    """``text`` as a terminal may be sent it."""
+    """``text`` as a terminal may be sent it, on one line."""
     return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii")
                    for c in str(text))
 
 
 def say(text: str = "", err: bool = False) -> None:
+    """Print a message of the command's own, whose line breaks are its own:
+    what is not this program's goes into one through :func:`plain`, or is
+    printed by :func:`show`."""
     click.echo("\n".join(plain(line) for line in text.split("\n")), err=err)
+
+
+def show(name: str, value: Any, indent: str = "", err: bool = False) -> None:
+    """Print a value under its name: beside it where it fits on the line, else
+    folded below it, every line behind a bar. A long line is folded here and
+    not by the terminal, so none of the value begins a line."""
+    width = max(shutil.get_terminal_size().columns, 40)
+    lines = [plain(line) for line in str(value).split("\n")]
+    head = f"{indent}{plain(name)}:"
+    if len(lines) == 1 and _columns(head + lines[0]) + 1 < width:
+        click.echo(f"{head} {lines[0]}", err=err)
+        return
+    bar = f"{indent}  | "
+    click.echo("\n".join([head, *(bar + part for line in lines
+                                  for part in _folded(line, width - len(bar) - 1))]), err=err)
+
+
+def _columns(text: str) -> int:
+    """How wide ``text`` can stand: a character that is not ASCII may take
+    two columns."""
+    return sum(1 if c.isascii() else 2 for c in text)
+
+
+def _folded(line: str, width: int) -> list[str]:
+    parts, at = [""], 0
+    for c in line:
+        if at + _columns(c) > width:
+            parts.append("")
+            at = 0
+        parts[-1] += c
+        at += _columns(c)
+    return parts
 
 
 @contextmanager
@@ -75,7 +112,7 @@ def _told() -> Iterator[None]:
         yield
     except (Refused, RefError, ApprovalError, OriginalsError, MachineKeyError, LocationsError,
             SeenError, UnsafePath, httpx.HTTPError) as e:
-        say(f"Error: {e}", err=True)
+        show("Error", e, err=True)
         sys.exit(1)
 
 
@@ -397,11 +434,11 @@ def _free(name: str, taken: list[str]) -> str:
 def _listed(items: list[P.Item]) -> None:
     for item in items:
         if item.now:
-            say(f"\n{item.label or item.ref}")
+            say()
+            show(item.kind, item.label or item.ref)
             for field, value in item.shown.items():
-                shown = value if isinstance(value, str) else \
-                    json.dumps(value, ensure_ascii=False, sort_keys=True)
-                say(f"  {field}: {shown}")
+                show(field, value if isinstance(value, str) else
+                     json.dumps(value, ensure_ascii=False, sort_keys=True), "  ")
 
 
 def _apply(model_id: str, project_root: str, repo_name: str, yes: bool, expect: str,
@@ -432,7 +469,9 @@ def _apply(model_id: str, project_root: str, repo_name: str, yes: bool, expect: 
         todo = P.changes(items)
         _listed(items)
         for item in failed:
-            say(f"\nLeft as it is: {item.label or item.ref}: {item.problem}", err=True)
+            say(err=True)
+            show("Left as it is", item.label or item.ref, err=True)
+            show("because", item.problem, "  ", err=True)
         others = sum(i.elsewhere for i in items)
         if others:
             say(f"\n{others} encrypted with another repository's key: left for it.", err=True)
@@ -708,7 +747,7 @@ class _Opening:
 def _report(done: int, failed: list[str], who: str) -> None:
     say(f"{who} can now open {done} more run(s).")
     for why in failed:
-        say(f"Not opened: {why}", err=True)
+        show("Not opened", why, err=True)
     if failed:
         sys.exit(1)
 

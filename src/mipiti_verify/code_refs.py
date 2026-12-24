@@ -134,11 +134,14 @@ class PathKeys:
         return f"{PREFIX}{key.key_id}." + base64.urlsafe_b64encode(sealed).decode().rstrip("=")
 
     def seal_path(self, path: str, kind: str = "path") -> str:
-        """The token of a path or a glob; the empty path, which names the
-        whole repository, stays empty."""
+        """The token of a path or a glob. The empty path, which names the
+        whole repository, stays empty; a glob over all of it is ``.``, since
+        an empty one names nothing."""
         if is_token(path):
             path = self.open_path(path, kind)
         text = _checked(path, "the path")
+        if not text and kind == "glob" and path.strip():
+            text = "."
         return self._seal(kind, text) if text else ""
 
     def seal_hash(self, value: str) -> str:
@@ -243,7 +246,13 @@ class PathKeys:
         def path(value: Any, kind: str = "path") -> Any:
             if not isinstance(value, str):
                 raise RefError(f"a {kind} is not text")
-            return self.seal_path(value, kind) if seal else self.open_path(value, kind)
+            if not seal:
+                return self.open_path(value, kind)
+            sealed = self.seal_path(value, kind)
+            if not sealed:
+                raise RefError(f"a {kind} of a check names no file" + (
+                    ": write '.' for the whole repository" if kind == "glob" else ""))
+            return sealed
 
         def plain(value: Any, kind: str) -> Any:
             return self._seal_plain(kind, str(value)) if seal else self._open(kind, str(value))

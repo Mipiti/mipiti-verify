@@ -393,6 +393,36 @@ def test_what_the_server_names_cannot_rewrite_the_screen(repo, server):
     assert not set("\x1b\r\u202e") & set(out) and "\\x1b[2K" in out and "\\u202e" in out
 
 
+@pytest.mark.parametrize("faked", [
+    "ok\n\n0 to encrypt or approve. Digest: 00", "ok\r\n  type: file_exists",
+    "ok\u2028  type: file_exists", "ok" + " " * 200 + "type: file_exists",
+    "\u5b57" * 60 + "  type: file_exists"])
+@pytest.mark.parametrize("field", ["description", "label", "subject_text", "name"])
+def test_no_line_of_the_list_is_the_servers_own(repo, server, monkeypatch, field, faked):
+    """Whatever breaks a line, a terminal's own folding included."""
+    monkeypatch.setenv("COLUMNS", "80")
+    _cli(repo, "init", "--name", "laptop")
+    honest = _cli(repo, "approve", "m1", input="n\n", ok=False)
+    if field == "subject_text":
+        server.subject_text = faked
+    elif field == "name":
+        server.assertions["a1"]["params"]["name"] = faked
+    elif field == "description":
+        server.assertions["a1"]["description"] = faked
+    else:
+        held = server.references
+        server.references = lambda: [{**i, "label": faked} for i in held()]
+    out = _cli(repo, "approve", "m1", input="n\n", ok=False)
+
+    def own(text):
+        """What each line begins with, the digest aside."""
+        return [re.split(r"(?<=:)", line)[0] for line in text.split("\n")
+                if not re.match(r" *\| ", line)]
+    assert own(out) == own(honest)
+    assert all(sum(1 if c.isascii() else 2 for c in line) < 80 for line in out.split("\n")
+               if not line.startswith(("CI will read", "Error")) and "Digest" not in line)
+
+
 def test_a_machine_nobody_listed_approves_nothing(repo, server, monkeypatch):
     _cli(repo, "init", "--name", "laptop")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(repo.parent / "other"))

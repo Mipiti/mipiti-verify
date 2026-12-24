@@ -92,6 +92,43 @@ def test_a_quotation_of_the_models_own_text_is_given_back_as_it_is(root):
         _seal({**quote, "source": "src/auth.py"}, root)
 
 
+def test_a_quote_is_the_models_own_only_where_no_place_stands_beside_it(root):
+    said = "Read from src/auth.py."
+    models_own = {"direction": "code_does_more", "quote": said}
+    assert _seal({"items": [models_own]}, root) == {"items": [models_own]}
+    trace = {"edits": [{"trace": [{"quote": said}]}], "unexpressed": [{"quote": said}]}
+    assert _seal(trace, root) == trace
+    for claim in ({"path": "README.md", "line": 1, "quote": said},
+                  {"path": "README.md", "quote": said}, {"quote": said}):
+        (root / "README.md").write_text("x\n")
+        with pytest.raises(RefError, match="claim.quote names a file"):
+            _seal({"claim": claim}, root)
+    for placed in ({"path": "README.md", "quote": said}, {"file_path": "README.md", "quote": said},
+                   {"path": "README.md", "lines": "1", "quote": said},
+                   {"cite": KEYS.seal_path("README.md"), "quote": said}):
+        with pytest.raises(RefError, match="quote names a file"):
+            _seal({"items": [placed]}, root)
+
+
+@pytest.mark.parametrize("field", ["repo", "repo_url"])
+def test_a_repositorys_address_is_sent_as_the_repository_alone(root, field):
+    for link in ("https://github.com/acme/app/tree/main/services/unannounced",
+                 "https://github.com/acme/app/blob/main/src/auth.py#L3",
+                 "https://user:secret@github.com/acme/app?path=src"):
+        assert _seal({field: link}, root) == {field: "https://github.com/acme/app"}
+    for whole in ("acme/app", "github.com/acme/app", "git@github.com:acme/app.git", ""):
+        assert _seal({"components": [{field: whole}]}, root) == {"components": [{field: whole}]}
+    # A host laid out another way: what is left still leads to a file.
+    with pytest.raises(RefError, match="names a file"):
+        _seal({field: "https://git.example.com/acme/app/view/src/auth.py"}, root)
+
+
+@pytest.mark.parametrize("field", ["id", "model_id", "commit", "commit_sha"])
+def test_no_field_is_sent_unread_for_its_name(root, field):
+    with pytest.raises(RefError, match="names a file"):
+        _seal({"item": {field: "HEAD:src/auth.py"}}, root)
+
+
 def _assertion(**more):
     return {"model_id": "m1", "evidence_for": FOR, "assertions": [
         {"type": "file_contains", "params": {"file": "src/auth.py", "pattern": "check"},
@@ -345,6 +382,20 @@ def test_what_names_no_repository_is_taken_only_where_it_names_a_file_here(held,
 def test_the_digest_names_the_list_that_was_read():
     items = read_items(_served(), KEYS, "m1", PRIVATE)
     assert digest(items) == digest(read_items(_served(), KEYS, "m1", PRIVATE))
-    changed = _served()
-    changed[0]["description"] = "elsewhere"
-    assert digest(items) != digest(read_items(changed, KEYS, "m1", PRIVATE))
+    # Whole: the server writes much of the list, and could look for two that a
+    # short one does not tell apart.
+    assert len(digest(items)) == 64
+    for field, value in (("description", "elsewhere"), ("label", "CTRL-9"), ("ref", "assertion:b"),
+                         ("subject_text", "another"), ("type", "function_exists")):
+        changed = _served()
+        changed[0][field] = value
+        assert digest(items) != digest(read_items(changed, KEYS, "m1", PRIVATE)), field
+
+
+def test_one_check_that_cannot_be_encrypted_leaves_the_others():
+    whole = {**_served()[0], "ref": "assertion:w", "type": "sink_default_deny",
+             "params": {"scope": ["."]}}
+    empty = {**whole, "ref": "assertion:e", "params": {"scope": [""]}}
+    items = read_items([_served()[0], whole, empty], KEYS, "m1", PRIVATE)
+    assert [bool(i.now) for i in items] == [True, True, False]
+    assert "names no file" in items[2].problem and items[1].shown["params"] == {"scope": ["."]}

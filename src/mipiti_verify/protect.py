@@ -7,8 +7,8 @@ what a model already holds, listed whole for the person who confirms it.
 
 A text that names one of the repository's files by its path is refused with the
 word named: nothing downstream can encrypt a path inside a sentence. Only the
-text of a quotation of the model, and the fields that say which repository,
-commit or model is meant, are sent unread.
+model's own words, given back, are sent unread. A repository's address is sent
+as the repository alone.
 
 mipiti-mcp carries this file verbatim; it imports the modules beside it that
 mipiti-mcp carries too, the standard library and ``cryptography`` only.
@@ -40,12 +40,39 @@ from .path_key import load_keys
 _PATH_FIELDS = frozenset({"file_path", "path"})
 #: Fields that hold paths only inside the object named.
 _WITHIN = {"evidence": ("paths",)}
-#: Fields whose text is not prose: ids, the repository, a commit, and the
-#: model's own words given back.
-_NOT_PROSE = frozenset({"model_id", "repo", "repo_url", "commit", "commit_sha", "quote", "id"})
+#: Fields that say which repository is meant.
+_ADDRESSES = frozenset({"repo", "repo_url"})
 #: Says what a request's assertions are evidence for, ``{id, text}``: signed
 #: with each and never sent, since the address of the request says it too.
 EVIDENCE_FOR = "evidence_for"
+#: Where a host puts a page inside a repository, after its name.
+_INSIDE = re.compile(r"/(?:-|tree|blob|blame|raw|edit|commits?|browse|src/(?:branch|commit|tag))"
+                     r"(?:/.*)?$", re.IGNORECASE)
+#: Hosts where a repository is always ``owner/name``.
+_TWO_PARTS = ("github.com", "bitbucket.org", "codeberg.org")
+
+
+def repository_of(url: Any) -> str:
+    """The repository a URL names, less anything that names a place in it, or
+    who may read it: a link copied from a browser may point at a directory.
+    The server cuts an address the same way, and is sent it cut."""
+    text = re.split(r"[?#]", str(url or "").strip(), maxsplit=1)[0]
+    scheme, sep, rest = text.rpartition("://")
+    if sep:
+        authority, slash, path = rest.partition("/")
+        rest = authority.rpartition("@")[2] + slash + path
+    host, slash, path = rest.partition("/")
+    if not sep and not re.search(r"[.:@]", host):
+        # Written without its host: what stands first is the owner.
+        host, slash, path = "", "", rest
+    if host.lower().removeprefix("www.") in _TWO_PARTS:
+        path = "/".join([p for p in path.split("/") if p][:2])
+    else:
+        # The name is at least owner/name, which may themselves be such words.
+        owner, more, name = path.partition("/")
+        name, inside, beyond = name.partition("/")
+        path = owner + more + name + (_INSIDE.sub("", inside + beyond) if inside else "")
+    return scheme + sep + host + slash + path
 
 
 class FileNames:
@@ -200,7 +227,9 @@ class _Sealer:
         if isinstance(value, list):
             return [self.walk(v, f"{where}[{i}]", name) for i, v in enumerate(value)]
         if isinstance(value, str):
-            if not is_token(value) and name not in _NOT_PROSE:
+            if name in _ADDRESSES:
+                return self._address(value, where)
+            if not is_token(value):
                 self._prose(value, where or "the text")
             return value
         if not isinstance(value, dict):
@@ -216,12 +245,25 @@ class _Sealer:
             rest = {k: v for k, v in value.items()
                     if k not in ("path", "lines", "line", "digest")}
             # A citation alone is its token; one with more to say keeps it.
-            return {**self.walk(rest, where), "cite": token} if rest else token
+            return {**self._fields(rest, where, placed=True), "cite": token} if rest else token
         if name == "checked_locations":
             return self._location(value, where)
         return self._fields(value, where, name)
 
-    def _fields(self, value: dict[str, Any], where: str, name: str = "") -> dict[str, Any]:
+    def _address(self, value: str, where: str) -> str:
+        """A repository's address as the repository alone; one that still
+        leads to a file of this one, on a host laid out another way, is
+        refused."""
+        address = repository_of(value)
+        self._prose(address if "://" in address else f"https://{address}", where)
+        return address
+
+    def _fields(self, value: dict[str, Any], where: str, name: str = "",
+                placed: bool = False) -> dict[str, Any]:
+        """``value`` field by field. A ``quote`` is the model's own words,
+        unless the object it stands in names a place (``placed``: one taken
+        out of it already), whose words it then is."""
+        placed = placed or name == "claim" or any(value.get(k) for k in (*_PATH_FIELDS, "cite"))
         out: dict[str, Any] = {}
         for key, held in value.items():
             at = f"{where}.{key}" if where else key
@@ -231,6 +273,8 @@ class _Sealer:
                 out[key] = self.keys.seal_path(held) if held else held
             elif key in fields and isinstance(held, list):
                 out[key] = [self.keys.seal_path(p) for p in held]
+            elif key == "quote" and isinstance(held, str) and not placed:
+                out[key] = held
             else:
                 out[key] = self.walk(held, at, key)
         return out
@@ -425,11 +469,13 @@ def changes(items: Iterable[Item]) -> list[dict[str, Any]]:
 
 def digest(items: Iterable[Item]) -> str:
     """The digest of a printed list, which a confirmation given ahead names:
-    a list that changed since it was read is not the one confirmed."""
-    listed = [[i.ref, i.kind, i.shown] for i in items if i.now]
+    a list that changed since it was read is not the one confirmed. It covers
+    all that is printed, and is whole: the server writes much of the list, and
+    could look for two that a short digest does not tell apart."""
+    listed = [[i.ref, i.label, i.kind, i.shown] for i in items if i.now]
     raw = json.dumps(listed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 __all__ = ["EVIDENCE_FOR", "Item", "Repository", "changes", "digest", "named_files",
-           "open_references", "read_items", "repository_at", "seal_request"]
+           "open_references", "read_items", "repository_at", "repository_of", "seal_request"]

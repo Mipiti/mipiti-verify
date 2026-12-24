@@ -123,7 +123,26 @@ PARAMS = [
                                           "callee": "run", "reason": "fixed",
                                           "reviewed_by": "a"}]}, ["src", "admin", "42"]),
     ("sink_default_deny", {"scope": "src"}, ["src"]),
+    # The whole repository.
+    ("sink_default_deny", {"scope": ["."]}, []),
+    ("sink_default_deny", {"scope": "."}, []),
 ]
+
+
+@pytest.mark.parametrize("written", [".", "./", " . ", "./."])
+def test_a_scope_over_the_whole_repository_is_one_reference(written):
+    (sealed,) = KEYS.seal_params("sink_default_deny", {"scope": [written]})["scope"]
+    assert is_token(sealed) and KEYS.open_path(sealed, "glob") == "."
+
+
+@pytest.mark.parametrize("type_,params", [
+    ("sink_default_deny", {"scope": ["src", ""]}), ("sink_default_deny", {"scope": [" "]}),
+    ("file_exists", {"file": "."}), ("file_exists", {"file": "./"}),
+    ("test_attested", {"test": "t", "mechanism": "./::check"}),
+    ("sink_default_deny", {"scope": ["src"], "allowlist": [{"file": ".", "site": "3"}]})])
+def test_a_place_that_names_no_file_is_refused_and_not_dropped(type_, params):
+    with pytest.raises(RefError, match="names no file"):
+        KEYS.seal_params(type_, params)
 
 
 @pytest.mark.parametrize("type_,params,hidden", PARAMS)

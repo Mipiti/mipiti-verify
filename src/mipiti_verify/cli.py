@@ -16,7 +16,7 @@ from rich.table import Table
 from .client import MipitiClient
 from .ecdsa_curves import ecdsa_for
 from .privacy_cli import COMMANDS as PRIVACY_COMMANDS
-from .privacy_cli import say
+from .privacy_cli import plain, say, show
 from .runner import Runner, BINDING_OTHER_REPO, BINDING_UNBOUND, model_binding, repo_slug
 
 # Force unbuffered output so CI and MCP tool runners see progress in real-time.
@@ -2142,14 +2142,13 @@ def _seen_open(root, model_id: str, ref: str | None, allow_unsigned: bool, outpu
                                "units": units}))
         return 0
     if problem:
-        say(f"Not CI's report ({problem}): opened as you asked.")
-    say(f"{ref} at {body.get('commit')}: read each range there "
-        f"(git show {body.get('commit')}:<path>).")
+        say(f"Not CI's report ({plain(problem)}): opened as you asked.")
+    say(f"{plain(ref)}: read each range at the report's commit (git show <commit>:<path>).")
+    show("commit", body.get("commit"))
     if not units:
         say("Nothing left unmarked.")
     for u in units:
-        say(f"  {_seen_label(u['component_id'])}: {u['path']}:{u['lines']} "
-            f"({u['kind']})")
+        show(_seen_label(u["component_id"]), f"{u['path']}:{u['lines']} ({u['kind']})", "  ")
     return 0
 
 
