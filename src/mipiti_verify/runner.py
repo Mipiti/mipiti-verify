@@ -587,11 +587,15 @@ class Runner:
         #: CI does not run it. The served form is what is signed and sent.
         self._opened: dict[str, dict[str, Any] | None] = {}
         self._not_run: dict[str, tuple[str, str]] = {}
+        #: assertion id -> the check this run was first served under it.
+        self._served: dict[str, str] = {}
         #: assertion id -> the keyed fingerprint of the evidence this run's
         #: first tier found, "" where it named none.
         self._found: dict[str, str] = {}
         #: assertion id -> its tier-2 judgment's text as the judge wrote it.
         self._originals: dict[str, dict[str, Any]] = {}
+        #: assertion id -> the hash of the evidence its tier-2 answer is of.
+        self._judged_over: dict[str, str] = {}
         #: The model's components (id and path token). Their paths are compared
         #: with; none decides where a check's files are taken from.
         self._components: list[dict[str, Any]] = []
@@ -1007,6 +1011,7 @@ class Runner:
         # (formal/FiledStatuses.tla).
         began = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         self._found = {}
+        self._served = {}
         self._repo_bound_assertions = 0
         details: list[dict[str, Any]] = []
 
@@ -1175,6 +1180,11 @@ class Runner:
         for row in held:
             if (row["assertion_id"], tier) in named:
                 row["original"] = named[(row["assertion_id"], tier)]
+                if row.get("tier2_evidence_hash"):
+                    # An answer that names a new original restates none before.
+                    row["tier2_evidence_hash"] = self.checkout.keys.fingerprint(
+                        self._answer_digest(row))
+                    row.pop("restates", None)
         return body
 
     def _sign_originals(self, predicate: dict[str, Any]) -> str:
@@ -1284,6 +1294,11 @@ class Runner:
             except Exception as e:
                 console.print(f"  [yellow]Warning: component filter failed ({e}), verifying all[/yellow]")
 
+        # An id names one check for the whole run: every row is answered by id,
+        # so a second check under one would be signed with another's result.
+        controls = {c: kept for c, assertions in controls.items()
+                    if (kept := [a for a in assertions if self._names_one_check(a)])}
+
         # What CI does for each: nothing, for one no listed key approved or
         # whose references do not open here. Decided before anything of it
         # selects a file.
@@ -1383,6 +1398,20 @@ class Runner:
 
         return results, details, all_assertions
 
+    def _names_one_check(self, a: dict[str, Any]) -> bool:
+        """Whether this is the check its id was first served with in this
+        run, in either tier (formal/OriginalsAndApprovals.tla's ``Takes``).
+        Another one is left out and said: the next run takes it, where the
+        assertion was only edited while this one ran."""
+        a_id = str(a.get("id") or "")
+        held = json.dumps([a.get(f) for f in ("type", "params", "description", "approval")],
+                          sort_keys=True)
+        if self._served.setdefault(a_id, held) == held:
+            return True
+        console.print(f"  [yellow]{a_id}: not verified: it changed since this run first "
+                      "read it[/yellow]")
+        return False
+
     def _verify(self, served: dict[str, Any], tier: int) -> dict[str, Any]:
         """One assertion's result, from its opened form; one CI does not run
         reads nothing and says why."""
@@ -1447,13 +1476,18 @@ class Runner:
         held = served.get("tier2_cached")
         original = held.get("original") if isinstance(held, dict) else None
         if row["reviewer"] == "cache" and isinstance(original, dict):
-            row["original"] = {f: str(original.get(f) or "")
-                               for f in ("seal", "commitment", "sha256", "signature_sha256")}
+            row["original"] = {f: str(original.get(f) or "") for f in _ORIGINAL}
         if row.get("tier2_evidence_hash"):
-            row["tier2_evidence_hash"] = _verdict_digest(
-                row["tier2_evidence_hash"], a_id, row["result"],
-                row.get("tier2_consistency_n", 0), row["details"])
+            self._judged_over[a_id] = row["tier2_evidence_hash"]
+            row["tier2_evidence_hash"] = self._answer_digest(row)
         return self._keyed(row, tier, served, opened)
+
+    def _answer_digest(self, row: dict[str, Any]) -> str:
+        """The digest of a second-tier row's answer as it stands."""
+        a_id = row["assertion_id"]
+        return _verdict_digest(self._judged_over[a_id], a_id, row["result"],
+                               row.get("tier2_consistency_n", 0), row["details"],
+                               row.get("original"))
 
     def _keyed(self, row: dict[str, Any], tier: int, served: dict[str, Any],
                opened: dict[str, Any]) -> dict[str, Any]:
@@ -1533,10 +1567,12 @@ class Runner:
         if not isinstance(cached, dict) or cached.get("status") not in _REUSABLE_TIER2_STATUSES:
             return False
         held, n = cached.get("evidence_hash"), cached.get("consistency_n")
-        if not isinstance(held, str) or type(n) is not int:
+        original = cached.get("original") or None
+        if not isinstance(held, str) or type(n) is not int \
+                or not isinstance(original, dict | None):
             return False
         return self.checkout.keys.same_fingerprint(held, _verdict_digest(
-            ev_hash, a_id, cached["status"], n, str(cached.get("reasoning") or "")))
+            ev_hash, a_id, cached["status"], n, str(cached.get("reasoning") or ""), original))
 
     def _verify_tier2(self, assertion: dict,
                       shown: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -2270,11 +2306,19 @@ def _tier2_evidence_hash(a_type, a_params, source_code, subject_kind, provider_n
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _verdict_digest(ev_hash: str, a_id: str, status: str, consistency_n: int, text: str) -> str:
+#: What a row says of the original of its explanation (:mod:`.originals`).
+_ORIGINAL = ("seal", "commitment", "sha256", "signature_sha256")
+
+
+def _verdict_digest(ev_hash: str, a_id: str, status: str, consistency_n: int, text: str,
+                    original: dict[str, Any] | None = None) -> str:
     """What a tier-2 verdict's fingerprint is made over: the evidence, and the
-    whole answer as it is sent."""
+    whole answer as it is sent, the original it names included: a run that
+    reuses the verdict signs that name again."""
     import hashlib
-    said = json.dumps([ev_hash, a_id, status, consistency_n, text], separators=(",", ":"))
+    named = [str(original.get(f) or "") for f in _ORIGINAL] if original else []
+    said = json.dumps([ev_hash, a_id, status, consistency_n, text, named],
+                      separators=(",", ":"))
     return "sha256:" + hashlib.sha256(said.encode("ascii")).hexdigest()
 
 

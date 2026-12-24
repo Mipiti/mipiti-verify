@@ -6,7 +6,7 @@
 (* reader's public key. It holds no signing key of the repository's CI, no *)
 (* reader's private key and no approver's key.                             *)
 (*                                                                         *)
-(* Nine views, each its own specification over one variable:               *)
+(* Ten views, each its own specification over one variable:                *)
 (*                                                                         *)
 (*  - read: one result's original as `reading.open_sealed_run` opens it:   *)
 (*    the outer signature over the run's rows, the run key it commits to   *)
@@ -16,7 +16,9 @@
 (*    (`reading.inner_statement`, `originals.check_text`);                 *)
 (*  - give: who a run key or a shared result is locked to (`Seal`,         *)
 (*    `readers add`, `share`);                                             *)
-(*  - admit: whether CI runs a check it is served (`Checkout.admit`);      *)
+(*  - admit: whether CI runs a check it is served, and what it then does   *)
+(*    (`Checkout.admit`);                                                  *)
+(*  - answer: which check a signed row's result is of (`Runner._run_tier`);*)
 (*  - file: whether an audit says evidence is filed as it was approved     *)
 (*    (`evidence_ties.check`, `approvals.tie_problem`);                    *)
 (*  - reuse: whether CI takes a verdict the server kept instead of judging *)
@@ -142,12 +144,15 @@ Gives(g) ==
 (* description, and what its approval says it is evidence for: a subject   *)
 (* and that subject's text. `added` is what the server fills in: the text  *)
 (* a target names. A check that names none reads the repository's own      *)
-(* files, and a text added to it would be judged in their place.           *)
+(* files, and a text added to it would be judged in their place. `beside`  *)
+(* is whatever else is served with it: its id, its repository, an earlier  *)
+(* fingerprint, a component's path. None of it is approved, so none of it  *)
+(* may be part of what CI then does.                                       *)
 (***************************************************************************)
 Fields == {"model", "type", "params", "description", "subject", "text"}
 Work == [Fields -> Values]
-Checks == [work : Work, added : Values, by : Approvers \cup {NoOne}, over : Work,
-           listed : SUBSET Approvers]
+Checks == [work : Work, added : Values, beside : Values, by : Approvers \cup {NoOne},
+           over : Work, listed : SUBSET Approvers]
 
 NotSigned == [model |-> "model_not_signed", type |-> "type_not_signed",
               params |-> "params_not_signed", description |-> "description_not_signed",
@@ -158,6 +163,25 @@ Runs_(c) ==
        /\ \A f \in Fields : c.work[f] = c.over[f] \/ M(NotSigned[f])
        /\ c.added = Unset \/ c.work.params \in Targets \/ M("added_anywhere")
        /\ M("added_is_signed") => c.added = Unset
+\* What CI does for a check it runs: its work, with the text of its target.
+Does(c) == [work |-> c.work, added |-> c.added,
+            beside |-> IF M("beside_read") THEN c.beside ELSE Unset]
+
+(***************************************************************************)
+(* Answering what was asked. A run is served checks one after another, in  *)
+(* one tier and then the other, each with an id, and signs a row for each  *)
+(* it takes: the check as it was served, and how it ended. It keeps the    *)
+(* check an id names, and answers by id: `Answered` is the work a row's    *)
+(* result is of. A second check under an id already served is not taken.   *)
+(***************************************************************************)
+Places == {"first", "second"}
+PullSpace == [Places -> [id : Values, work : Values]]
+Takes(p, i) ==
+    \/ i = "first" \/ p["second"].id # p["first"].id
+    \/ p["second"].work = p["first"].work
+    \/ M("id_twice")
+Answered(p, i) == IF p["second"].id = p[i].id /\ Takes(p, "second")
+                  THEN p["second"].work ELSE p[i].work
 
 (***************************************************************************)
 (* Filing evidence. A package files a check, whose own fields are `held`,  *)
@@ -184,7 +208,9 @@ Confirms(f) ==
 (* Reusing a verdict. CI asks about a check over the evidence it has now.  *)
 (* The server serves an answer it says CI reached, with a fingerprint `by` *)
 (* made over `over`: CI alone holds the key that makes one, and makes one  *)
-(* only over an answer it reached. `reached` is the ground truth.          *)
+(* only over an answer it reached. `said` is the whole answer: how it      *)
+(* ended, over how many judgments, its words, and the original it names,   *)
+(* which CI signs again. `reached` is the ground truth.                    *)
 (***************************************************************************)
 Answers == [evidence : Values, check : Values, said : Values]
 VerdictSpace ==
@@ -255,16 +281,16 @@ Certifies(c) ==
 (***************************************************************************)
 (* The specifications: no step changes what was received.                  *)
 (***************************************************************************)
-VARIABLES served, inner, text, grant, check, filing, verdict, report, package, cert
-vars == <<served, inner, text, grant, check, filing, verdict, report, package, cert>>
+VARIABLES served, inner, text, grant, check, filing, verdict, report, package, cert, pull
+vars == <<served, inner, text, grant, check, filing, verdict, report, package, cert, pull>>
 
 GenuineServed == [outBy |-> Own, outRun |-> Asked, commit |-> [by |-> Own, run |-> Asked],
                   named |-> Genuine, via |-> "run", key |-> [by |-> Own, run |-> Asked],
                   cipher |-> Genuine]
 GenuineInner == [by |-> Own, run |-> Asked, res |-> Wanted, text |-> Genuine]
 DefaultGrant == [act |-> "seal", reviewed |-> "whole", working |-> "whole"]
-DefaultCheck == [work |-> [f \in Fields |-> Unset], added |-> Unset, by |-> NoOne,
-                 over |-> [f \in Fields |-> Unset], listed |-> {}]
+DefaultCheck == [work |-> [f \in Fields |-> Unset], added |-> Unset, beside |-> Unset,
+                 by |-> NoOne, over |-> [f \in Fields |-> Unset], listed |-> {}]
 UnsetTie == [subject |-> Unset, text |-> Unset]
 DefaultFiling == [at |-> UnsetTie, held |-> Unset, by |-> Own, ran |-> TRUE, row |-> Unset,
                   said |-> UnsetTie, given |-> UnsetTie, approved |-> Unset]
@@ -278,7 +304,8 @@ DefaultPackage == [model |-> Unset, rows |-> NoRows, ofModel |-> Unset, signed |
 OwnRepo == [host |-> Unset, name |-> Unset]
 DefaultCert == [issuer |-> Unset, repo |-> OwnRepo, commit |-> Unset, by |-> OwnRepo,
                 at |-> Unset, asked |-> OwnRepo, said |-> Unset]
-NothingShown == package = DefaultPackage /\ cert = DefaultCert
+DefaultPull == [i \in Places |-> [id |-> Unset, work |-> Unset]]
+NothingShown == package = DefaultPackage /\ cert = DefaultCert /\ pull = DefaultPull
 NoVerdictNorReport == verdict = DefaultVerdict /\ report = DefaultReport /\ NothingShown
 NothingRead == served = GenuineServed /\ inner = GenuineInner /\ text = Genuine
 
@@ -308,11 +335,15 @@ Init_report ==
 Init_show ==
     /\ NothingRead /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing = DefaultFiling
     /\ verdict = DefaultVerdict /\ report = DefaultReport
-    /\ package \in ShowSpace /\ cert = DefaultCert
+    /\ package \in ShowSpace /\ cert = DefaultCert /\ pull = DefaultPull
 Init_certify ==
     /\ NothingRead /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing = DefaultFiling
     /\ verdict = DefaultVerdict /\ report = DefaultReport
-    /\ package = DefaultPackage /\ cert \in CertSpace
+    /\ package = DefaultPackage /\ cert \in CertSpace /\ pull = DefaultPull
+Init_answer ==
+    /\ NothingRead /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing = DefaultFiling
+    /\ verdict = DefaultVerdict /\ report = DefaultReport
+    /\ package = DefaultPackage /\ cert = DefaultCert /\ pull \in PullSpace
 Next == UNCHANGED vars
 
 Spec_read  == Init_read  /\ [][Next]_vars
@@ -324,12 +355,13 @@ Spec_reuse == Init_reuse /\ [][Next]_vars
 Spec_report == Init_report /\ [][Next]_vars
 Spec_show == Init_show /\ [][Next]_vars
 Spec_certify == Init_certify /\ [][Next]_vars
+Spec_answer == Init_answer /\ [][Next]_vars
 
 TypeOK ==
     /\ served \in ServedSpace /\ inner \in StatementSpace /\ text \in Texts
     /\ grant \in Grants /\ check \in Checks /\ filing \in FilingSpace
     /\ verdict \in VerdictSpace /\ report \in ReportSpace
-    /\ package \in ShowSpace /\ cert \in CertSpace
+    /\ package \in ShowSpace /\ cert \in CertSpace /\ pull \in PullSpace
 
 (***************************************************************************)
 (* Properties.                                                             *)
@@ -360,6 +392,11 @@ OnlyListedGiven ==
 \* CI runs only the work a key the repository lists approved, all of it.
 OnlyApprovedRuns ==
     Runs_(check) => check.by \in check.listed /\ check.over = check.work
+\* What it then does is that work and no more: nothing served beside it.
+OnlyApprovedDone ==
+    Runs_(check) => Does(check) = [work |-> check.over, added |-> check.added, beside |-> Unset]
+\* A row's result is of the check the row names, whatever else was served.
+AnsweredAsAsked == \A i \in Places : Takes(pull, i) => Answered(pull, i) = pull[i].work
 \* The server adds a text only to a check whose approver named that text.
 AddedOnlyToTargets ==
     Runs_(check) /\ check.added # Unset => check.over.params \in Targets
@@ -418,6 +455,9 @@ WitRuns == ~Runs_(check)
 WitFilledIn == ~(Runs_(check) /\ check.added # Unset)
 \* A check approved by a key since removed does not run.
 WitRemoved == ~(check.by \in Approvers /\ check.over = check.work /\ ~Runs_(check))
+\* Two checks of two ids are both taken; and one served twice is.
+WitBothTaken == ~(Takes(pull, "second") /\ pull["second"].work # pull["first"].work)
+WitTwiceTaken == ~(Takes(pull, "second") /\ pull["second"] = pull["first"])
 \* Evidence is confirmed; and evidence that ran as approved, moved to another
 \* subject since, is not.
 WitConfirmed == ~Confirms(filing)

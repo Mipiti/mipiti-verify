@@ -257,7 +257,7 @@ jobs:
         run: python formal/check_repo_containment.py
 
       - name: Formal verification (originals and approvals are OriginalsAndApprovals.tla)
-        # Every state of the module's five views through the shipped code,
+        # Every state of each of the module's views through the shipped code,
         # with real keys and signatures, and the regressions it must catch.
         if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
         run: python formal/check_originals_and_approvals.py
@@ -376,7 +376,8 @@ jobs:
             "originals_read signer_unchecked:OnlyAskedDecrypted run_unchecked:OnlyAskedDecrypted hash_unchecked:OnlyAskedDecrypted commitment_unchecked:OnlyRunKeyPassedOn no_signature_binds:ShownIsSigned first_lock_only:GenuineShown none:WitSharedShown none:WitForgedOpens" \
             "originals_prove inner_unchecked:ProvenAlone inner_signer_unchecked:ProvenAlone inner_run_unchecked:ProvenAlone inner_result_unchecked:ProvenAlone inner_text_unchecked:ProvenAlone" \
             "originals_give seal_results_only:OnlyListedGiven add_results_only:OnlyListedGiven list_from_working_tree:OnlyListedGiven share_unlisted:OnlyListedGiven none:WitResultsOnly" \
-            "approvals_admit unapproved_runs:OnlyApprovedRuns approver_unlisted:OnlyApprovedRuns model_not_signed:OnlyApprovedRuns type_not_signed:OnlyApprovedRuns params_not_signed:OnlyApprovedRuns description_not_signed:OnlyApprovedRuns subject_not_signed:OnlyApprovedRuns text_not_signed:OnlyApprovedRuns added_anywhere:AddedOnlyToTargets added_is_signed:AddedDecidesNothing none:WitRuns none:WitFilledIn none:WitRemoved" \
+            "approvals_admit unapproved_runs:OnlyApprovedRuns approver_unlisted:OnlyApprovedRuns model_not_signed:OnlyApprovedRuns type_not_signed:OnlyApprovedRuns params_not_signed:OnlyApprovedRuns description_not_signed:OnlyApprovedRuns subject_not_signed:OnlyApprovedRuns text_not_signed:OnlyApprovedRuns beside_read:OnlyApprovedDone added_anywhere:AddedOnlyToTargets added_is_signed:AddedDecidesNothing none:WitRuns none:WitFilledIn none:WitRemoved" \
+            "checks_answered id_twice:AnsweredAsAsked none:WitBothTaken none:WitTwiceTaken" \
             "approvals_file row_signer_unchecked:ConfirmedAsApproved not_run_counts:ConfirmedAsApproved another_check_counts:ConfirmedAsApproved subject_not_compared:ConfirmedAsApproved text_not_compared:ConfirmedAsApproved none:WitConfirmed none:WitMoved" \
             "verdict_reuse print_unkeyed:OnlyReachedReused evidence_not_in_print:OnlyReachedReused check_not_in_print:OnlyReachedReused answer_not_in_print:OnlyReachedReused none:WitReused none:WitJudgedAgain" \
             "report_open report_signer_unchecked:OnlyAskedReportOpened report_ref_uncertified:OnlyAskedReportOpened report_repo_not_asked:OnlyAskedReportOpened report_ref_not_asked:OnlyAskedReportOpened report_model_not_asked:OnlyAskedReportOpened none:WitOpened" \

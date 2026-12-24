@@ -11,7 +11,7 @@ KEYS = PathKeys((PathKey(b"k" * KEY_BYTES),))
 
 def stored(evidence_hash, *, status="pass", reasoning="prior", n=3, assertion_id="asrt_x",
            keys=KEYS):
-    digest = _verdict_digest(evidence_hash, assertion_id, status, n, reasoning)
+    digest = _verdict_digest(evidence_hash, assertion_id, status, n, reasoning, None)
     return {"evidence_hash": keys.fingerprint(digest), "status": status,
             "reasoning": reasoning, "consistency_n": n}
 

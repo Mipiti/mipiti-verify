@@ -56,6 +56,15 @@ LEMMA AdmitLemma ==
 <1>3. c.work \in [Fields -> Values] /\ c.over \in [Fields -> Values] BY DEF Checks, Work
 <1> QED BY <1>1, <1>2, <1>3
 
+LEMMA DoesLemma ==
+    \A c \in Checks : Runs_(c) =>
+        Does(c) = [work |-> c.over, added |-> c.added, beside |-> Unset]
+BY AdmitLemma DEF Does
+
+LEMMA AnswerLemma ==
+    \A p \in PullSpace : \A i \in Places : Takes(p, i) => Answered(p, i) = p[i].work
+BY DEF PullSpace, Places, Takes, Answered
+
 LEMMA AddedLemma ==
     \A c \in Checks : c.work.params \in Targets =>
         \A v \in Values : Runs_(c) = Runs_([c EXCEPT !.added = v])
@@ -103,7 +112,10 @@ LEMMA CertifyLemma ==
     \A c \in CertSpace : Certifies(c) => c.by = c.asked /\ c.at = c.said
 BY DEF CertSpace, Certifies
 
-LEMMA DefaultShownLemma == DefaultPackage \in ShowSpace /\ DefaultCert \in CertSpace
+LEMMA DefaultShownLemma ==
+    DefaultPackage \in ShowSpace /\ DefaultCert \in CertSpace /\ DefaultPull \in PullSpace
+<1>0. DefaultPull \in PullSpace
+  BY Domain DEF DefaultPull, PullSpace
 <1>1. NoRows \in [{} -> RowOf]
   BY DEF NoRows
 <1>2. NoRows \in RowLists
@@ -112,7 +124,7 @@ LEMMA DefaultShownLemma == DefaultPackage \in ShowSpace /\ DefaultCert \in CertS
   BY <1>2, Domain DEF DefaultPackage, ShowSpace
 <1>4. DefaultCert \in CertSpace
   BY Domain DEF DefaultCert, OwnRepo, CertSpace, Repos
-<1> QED BY <1>3, <1>4
+<1> QED BY <1>0, <1>3, <1>4
 
 LEMMA DefaultServedLemma == DefaultVerdict \in VerdictSpace /\ DefaultReport \in ReportSpace
 <1>1. DefaultVerdict \in VerdictSpace
@@ -134,10 +146,12 @@ Inv ==
     /\ OnlyAskedDecrypted /\ OnlyRunKeyPassedOn /\ ProvenAlone /\ ShownIsSigned
     /\ GenuineShown /\ OnlyListedGiven /\ OnlyApprovedRuns /\ AddedOnlyToTargets
     /\ AddedDecidesNothing /\ ConfirmedAsApproved /\ OnlyReachedReused /\ OnlyAskedReportOpened
-    /\ ShownAsSigned /\ HostSpeaks
+    /\ ShownAsSigned /\ HostSpeaks /\ OnlyApprovedDone /\ AnsweredAsAsked
 
-LEMMA ShownGives == TypeOK => ShownAsSigned /\ HostSpeaks
-BY ShowLemma, CertifyLemma DEF TypeOK, ShownAsSigned, HostSpeaks
+LEMMA ShownGives ==
+    TypeOK => ShownAsSigned /\ HostSpeaks /\ OnlyApprovedDone /\ AnsweredAsAsked
+BY ShowLemma, CertifyLemma, DoesLemma, AnswerLemma
+   DEF TypeOK, ShownAsSigned, HostSpeaks, OnlyApprovedDone, AnsweredAsAsked
 
 LEMMA TypeGives == TypeOK => Inv
 BY DecryptsLemma, PassesOnLemma, ProvesLemma, GenuineShownLemma, GivesLemma, AdmitLemma,
@@ -176,6 +190,9 @@ BY DefaultLemma, DefaultServedLemma, DefaultShownLemma, GenuineLemma
 LEMMA CertifyInit == Init_certify => TypeOK
 BY DefaultLemma, DefaultServedLemma, DefaultShownLemma, GenuineLemma
    DEF Init_certify, NothingRead, TypeOK
+LEMMA AnswerInit == Init_answer => TypeOK
+BY DefaultLemma, DefaultServedLemma, DefaultShownLemma, GenuineLemma
+   DEF Init_answer, NothingRead, TypeOK
 
 THEOREM ReadSafety == Spec_read => []Inv
 BY ReadInit, StepLemma, TypeGives, PTL DEF Spec_read
@@ -195,4 +212,6 @@ THEOREM ShowSafety == Spec_show => []Inv
 BY ShowInit, StepLemma, TypeGives, PTL DEF Spec_show
 THEOREM CertifySafety == Spec_certify => []Inv
 BY CertifyInit, StepLemma, TypeGives, PTL DEF Spec_certify
+THEOREM AnswerSafety == Spec_answer => []Inv
+BY AnswerInit, StepLemma, TypeGives, PTL DEF Spec_answer
 =============================================================================

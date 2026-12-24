@@ -95,12 +95,16 @@ class Checkout:
         """``(the assertion to verify, "", "")``, its references opened, or
         ``(None, why, in words)`` for one CI does not run. The approval is
         checked over the assertion as it was served, before anything of it is
-        opened. A repository with no path key stops the run
+        opened. What is verified holds what was approved, the id it is
+        answered under and the verdict stored for it, which has a check of its
+        own (``Runner._own_verdict``): nothing else served with it reaches a
+        verifier. A repository with no path key stops the run
         (:class:`RefError`)."""
         type_ = str(served.get("type") or "")
         params = served.get("params") or {}
+        description = str(served.get("description") or "")
         refused = problem(served.get("approval"), self.approvers, model_id, type_, params,
-                          str(served.get("description") or ""))
+                          description)
         if refused:
             return None, NOT_APPROVED, f"Not run: {refused}."
         keys = self.keys
@@ -108,7 +112,8 @@ class Checkout:
             opened = keys.open_params(type_, params)
         except RefError as e:
             return None, UNREADABLE, f"Not run: {e}."
-        return {**served, "params": opened}, "", ""
+        return {"id": served.get("id", ""), "type": type_, "params": opened,
+                "description": description, "tier2_cached": served.get("tier2_cached")}, "", ""
 
     # -- what CI says
 

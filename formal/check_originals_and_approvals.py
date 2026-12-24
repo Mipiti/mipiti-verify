@@ -16,8 +16,11 @@ ciphertexts and signatures, and the code's answer must be the module's:
 - **give**: ``Seal``, and the lock ``readers add`` and ``share`` make once the
   reader's line is read from a real repository's default branch;
 - **admit**: ``Checkout.admit`` over every field of a check, what its approval
-  says it is evidence for, what the server adds and where it files it, who
-  approved what, and who is listed;
+  says it is evidence for, what the server adds, serves beside it and where it
+  files it, who approved what, and who is listed: whether it is run, and that
+  what is handed to a verifier is what was approved;
+- **answer**: ``Runner._run_tier`` over two checks served in one tier or in
+  two, of one id or of two: the checks a run signs and the result of each;
 - **file**: ``evidence_ties.check`` over what a run signed, whether the check
   ran, and where the package files it. A signature that is not the reader's
   own CI's gives it no statement to read, as in ``mipiti-verify audit``;
@@ -84,7 +87,8 @@ REPO = {OWN: "https://github.com/acme/app", EVE: "https://github.com/eve/app"}
 HOSTS = ("github.com", "gitlab.example.com")
 ISSUERS = ("https://token.actions.githubusercontent.com", "https://gitlab.example.com")
 #: TLC's distinct states at each view's constants.
-STATES = {"read": 273_312, "prove": 1200, "give": 27, "admit": 98_304, "file": 2624,
+STATES = {"read": 273_312, "prove": 1200, "give": 27, "admit": 196_608, "answer": 16,
+          "file": 2624,
           "reuse": 24_576, "report": 192, "show": 21_316, "certify": 608}
 
 
@@ -143,11 +147,11 @@ def gives(act, reviewed):
 def check_space():
     works = tuple(itertools.product((0, 1), repeat=6))
     listed = ((), ("k1",), ("k2",), ("k1", "k2"))
-    return itertools.product(works, (0, 1), ("k1", "k2", NO_ONE), works, listed)
+    return itertools.product(works, (0, 1), (0, 1), ("k1", "k2", NO_ONE), works, listed)
 
 
 def runs(c):
-    work, added, by, over, listed = c
+    work, added, _beside, by, over, listed = c
     # Parameters 1 name a target, a text the server holds.
     return by in listed and over == work and (not added or work[2] == 1)
 
@@ -510,10 +514,16 @@ def _served_approval(by, over, said, key_id):
     return ".".join(["v1", key_id, *named, _approval(by, over).split(".")[4]])
 
 
+#: What else the server may serve with a check: none of it approved.
+BESIDE = {"evidence_hash": "hk1:served", "repo": "eve/app", "component_id": "CMP1",
+          "path": "src", "project_root": "/", "tier2_cached": {"status": "pass"},
+          "a_field_added_later": "x"}
+
+
 def check_admit():
-    keys = types.SimpleNamespace(open_params=lambda type_, params: params)
+    keys = types.SimpleNamespace(open_params=lambda type_, params: {**params, "opened": True})
     for c in check_space():
-        work, added, by, over, listed = c
+        work, added, beside, by, over, listed = c
         model, type_, params, description = _work(work[:4], added)
         # Approved by nobody: with no approval, or a signature under a listed
         # key's name that it did not make.
@@ -522,11 +532,65 @@ def check_admit():
         for approval in offered:
             here = object.__new__(C.Checkout)
             here.__dict__.update(approvers=[LISTED[k] for k in listed], keys=keys)
-            got = here.admit(model, {"type": type_, "params": params, "approval": approval,
-                                     "description": description,
-                                     "control_id": f"CTRL-{added}"})[0] is not None
-            if got != runs(c):
-                yield f"admit {c}: run={got}, the module {runs(c)}"
+            more = BESIDE if beside else {}
+            got = here.admit(model, {"id": "a1", "type": type_, "params": params,
+                                     "approval": approval, "description": description,
+                                     "control_id": f"CTRL-{added}", **more})[0]
+            if (got is not None) != runs(c):
+                yield f"admit {c}: run={got is not None}, the module {runs(c)}"
+            elif got is not None:
+                # What it does is the work approved, with its target's text.
+                _, type_, params_, description_ = _work(over[:4], added)
+                want = {"id": "a1", "type": type_, "params": {**params_, "opened": True},
+                        "description": description_, "tier2_cached": more.get("tier2_cached")}
+                if got != want:
+                    yield f"admit {c}: does {got}, the module {want}"
+
+
+def pull_space():
+    """``((id, work), (id, work))``: two checks served one after the other."""
+    one = tuple(itertools.product((0, 1), repeat=2))
+    return itertools.product(one, one)
+
+
+def check_answer():
+    """Two checks served in one tier, in either order of their groups, and in
+    one tier each: the rows a run makes, with a check that passes and one
+    that does not."""
+    def served(row):
+        a_id, work = row
+        return {"id": f"a{a_id}", "type": "function_exists", "description": "",
+                "params": {"file": "f.py", "name": ("held", "missing")[work]}}
+
+    with tempfile.TemporaryDirectory() as top:
+        (Path(top) / "f.py").write_text("def held(): ...\n")
+        for (first, second), way in itertools.product(
+                pull_space(), ("one_group", "two_groups", "assumption", "two_tiers")):
+            takes = first[0] != second[0] or first == second
+            runner = N.Runner(client=types.SimpleNamespace(key_scope="verifier"),
+                              project_root=top, repo="acme/app", dry_run=True)
+            runner.checkout.keys = PATH_KEYS[OWN]
+            runner.checkout.admit = lambda model_id, a: (dict(a), "", "")
+            a, b = served(first), served(second)
+            pulls = {"one_group": [{"controls": {"C1": [a, b]}}],
+                     "two_groups": [{"controls": {"C1": [a], "C2": [b]}}],
+                     "assumption": [{"controls": {"C1": [a]}, "assumptions": {"AS1": [b]}}],
+                     "two_tiers": [{"controls": {"C1": [a]}}, {"controls": {"C1": [b]}}]}[way]
+            rows, records = [], []
+            for tier, pulled in enumerate(pulls, 1):
+                runner.client = types.SimpleNamespace(
+                    get_all_assertions=lambda model_id, repo, pulled=pulled: pulled)
+                runner._verify_tier2 = lambda opened, shown=None: runner._verify_tier1(opened)
+                with patch.object(N.console, "print"):
+                    made, _, taken = runner._run_tier("m1", tier=tier)
+                rows += made
+                records += taken
+            want = [first, *([second] if takes else [])]
+            if records != [served(w) for w in want]:
+                yield f"answer {first} {second} ({way}): took {records}"
+            elif [r["result"] for r in rows] != [("pass", "fail")[w[1]] for w in want]:
+                yield (f"answer {first} {second} ({way}): "
+                       f"{[(r['assertion_id'], r['result']) for r in rows]}")
 
 
 def _row(fields, **more):
@@ -565,8 +629,12 @@ def check_among():
 
 PATH_KEYS = {OWN: PathKeys((PathKey(b"\x01" * 64),)), NO_ONE: PathKeys((PathKey(b"\x02" * 64),))}
 #: The answer 0 and, for each part of one, the answer 1 that differs in it.
-SAID = [(("pass", 3, "why"), other) for other in
-        (("fail", 3, "why"), ("pass", 5, "why"), ("pass", 3, "why not"))]
+SEALED = {f: "a" * 64 for f in ("seal", "commitment", "sha256", "signature_sha256")}
+SAID = [(("pass", 3, "why", None), other) for other in
+        (("fail", 3, "why", None), ("pass", 5, "why", None), ("pass", 3, "why not", None),
+         ("pass", 3, "why", SEALED))] \
+    + [(("pass", 3, "why", SEALED), ("pass", 3, "why", {**SEALED, f: "b" * 64}))
+       for f in SEALED]
 
 
 def check_reuse():
@@ -580,10 +648,11 @@ def check_reuse():
         if by == NO_ONE:
             # Whoever has no key can still hash what is served.
             prints += [digest, ""]
-        status, n, text = said[now[2]]
+        status, n, text, original = said[now[2]]
         for held in prints:
             got = runner._own_verdict(
-                {"status": status, "consistency_n": n, "reasoning": text, "evidence_hash": held},
+                {"status": status, "consistency_n": n, "reasoning": text, "evidence_hash": held,
+                 **({"original": original} if original else {})},
                 f"a{now[1]}", f"sha256:{now[0]}")
             if got != reuses(by, over, now):
                 yield (f"reuse {by} over={over} now={now} {said[1]}: reused={got}, the module "
@@ -656,6 +725,7 @@ def problems():
     yield from check_among()
     yield from check_give()
     yield from check_admit()
+    yield from check_answer()
     yield from check_file()
     yield from check_reuse()
     yield from check_report()
@@ -726,6 +796,22 @@ def _anyone(approval, approvers, *work, _real=A.problem):
 
 def _first_only(locks, private, scope, *, _real=O._mine):
     return _real(locks, private, scope)[:1]
+
+
+def _with_all(admit):
+    """Hands a verifier everything that was served."""
+    def whole(self, model_id, served):
+        got, why, words = admit(self, model_id, served)
+        return {**served, **got} if got else got, why, words
+    return whole
+
+
+def _as_plain(admit):
+    """Admits an approved check and then does another."""
+    def other(self, model_id, served):
+        got, why, words = admit(self, model_id, served)
+        return {**got, "type": "function_exists"} if got else got, why, words
+    return other
 
 
 def _less(part):
@@ -815,6 +901,9 @@ REGRESSIONS = {
     "description_not_signed": (A, "signed_bytes", _without(3), check_admit),
     "subject_not_signed": (A, "signed_bytes", _without(4), check_admit),
     "text_not_signed": (A, "signed_bytes", _without(5), check_admit),
+    "beside_read": (C.Checkout, "admit", _with_all(C.Checkout.admit), check_admit),
+    "another_work_done": (C.Checkout, "admit", _as_plain(C.Checkout.admit), check_admit),
+    "id_twice": (N.Runner, "_names_one_check", lambda self, a: True, check_answer),
     "added_anywhere": (A, "approved_params", _unfilled, check_admit),
     "added_is_signed": (A, "SERVER_PARAMS", frozenset(), check_admit),
     "not_run_counts": (E, "_RAN", frozenset({"pass", "fail", "skipped"}), check_file),
@@ -829,6 +918,7 @@ REGRESSIONS = {
     "status_not_in_print": (N, "_verdict_digest", _less(2), check_reuse),
     "count_not_in_print": (N, "_verdict_digest", _less(3), check_reuse),
     "words_not_in_print": (N, "_verdict_digest", _less(4), check_reuse),
+    "original_not_in_print": (N, "_verdict_digest", _less(5), check_reuse),
     "report_signer_unchecked": (S, "_repo_of", _Any, check_report),
     "report_ref_uncertified": (S, "same_ref", lambda signed, said: True, check_report),
     "report_repo_not_asked": (S, "as_reported", _unasked("repo"), check_report),
@@ -854,6 +944,7 @@ def main() -> int:
         "prove": sum(1 for _ in statement_space(("a", "b"))) * len(texts(("a", "b"))),
         "give": 3 * len(STANDINGS) ** 2,
         "admit": sum(1 for _ in check_space()),
+        "answer": sum(1 for _ in pull_space()),
         "file": sum(1 for _ in filing_space()),
         "reuse": verdict_states(), "report": sum(1 for _ in report_space()),
         "show": sum(1 for _ in show_space()), "certify": sum(1 for _ in cert_space())}

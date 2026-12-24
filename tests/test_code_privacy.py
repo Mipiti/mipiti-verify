@@ -626,6 +626,33 @@ def test_a_rotated_key_restates_the_fingerprint_and_asks_the_judge_nothing(repo,
     assert third[field] == again[field] and "restates" not in third
 
 
+@pytest.mark.parametrize("change", ["genuine", "another", "one_field", "left_out", "no_object"])
+def test_a_reused_verdict_names_only_the_original_ci_made(repo, server, change):
+    """CI signs the name again: one of the server's own making would then be
+    the run key a new reader is given."""
+    _protected(repo)
+    judge = Judge("YES\nThe comparison is constant time.")
+    _ci(repo, judge)
+    first = _rows(server, 2)["a1"]
+    held = {"genuine": first["original"], "another": {f: "0" * 64 for f in first["original"]},
+            "one_field": {**first["original"], "commitment": "0" * 64}, "left_out": None,
+            "no_object": "0" * 64}[change]
+    server.assertions["a1"]["tier2_cached"] = {
+        "evidence_hash": first["tier2_evidence_hash"], "status": first["result"],
+        "reasoning": first["details"], "consistency_n": first["tier2_consistency_n"],
+        **({"original": held} if held else {})}
+    server.runs.clear()
+    asked = len(judge.shown)
+    del server.assertions["a2"]
+    _ci(repo, judge)
+    row = _rows(server, 2)["a1"]
+    if change == "genuine":
+        assert len(judge.shown) == asked and row["original"] == first["original"]
+    else:
+        assert len(judge.shown) > asked and row["reviewer"] != "cache"
+        assert row["original"] not in (first["original"], held)
+
+
 def test_every_row_says_when_and_at_which_commit_it_was_signed(repo, server, monkeypatch):
     _protected(repo)
     monkeypatch.setenv("SOURCE_REVISION", "r77")
