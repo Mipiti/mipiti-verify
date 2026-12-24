@@ -673,19 +673,19 @@ class _Opening:
                ) -> tuple[int, list[str]]:
         """Lock each run's key, or the keys of the ``chosen`` results, to
         ``reader``: how many were locked, and why others were not."""
-        from .reading import run_key_of, signed_rows  # noqa: PLC0415
+        from .reading import as_served, run_key_of, signed_rows  # noqa: PLC0415
 
         done, failed = 0, []
         scope = "results" if chosen else "run"
-        for sealed in self.client.sealed_runs(model_id, self.repo, bodies=False):
-            ctx = sealed.get("context") or {}
+        for sealed in map(as_served, self.client.sealed_runs(model_id, self.repo, bodies=False)):
+            ctx = sealed["context"]
             if not chosen and any(e.get("key_id") == reader.key_id and e.get("scope") == scope
-                                  for e in sealed.get("locks") or []):
+                                  for e in sealed["locks"]):
                 continue
             try:
-                rows = signed_rows(sealed.get("run") or {}, ctx, repo=self.repo,
+                rows = signed_rows(sealed["run"], ctx, repo=self.repo,
                                    pinned=self.pinned, verifier=self.verifier(sealed))
-                held = {(str(r.get("assertion_id")), int(r.get("tier") or 0)) for r in rows
+                held = {(r["assertion_id"], r["tier"]) for r in rows
                         if isinstance(r.get("original"), dict)
                         and r["original"].get("seal") == ctx.get("seal")}
                 here = sorted(held & set(chosen)) if chosen else []
@@ -866,7 +866,8 @@ def open_originals(model_id: str, results: tuple[str, ...], output_format: str,
         opening = _Opening(**options)
         found: list[reading.Opened] = []
         with opening.client:
-            for sealed in opening.client.sealed_runs(model_id, opening.repo, list(results)):
+            for sealed in map(reading.as_served, opening.client.sealed_runs(
+                    model_id, opening.repo, list(results))):
                 found += reading.open_sealed_run(
                     sealed, opening.private, repo=opening.repo, pinned=opening.pinned,
                     verifier=opening.verifier(sealed))

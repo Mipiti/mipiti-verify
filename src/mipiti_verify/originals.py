@@ -143,8 +143,18 @@ def _bytes(ctx: dict[str, Any], *more: str) -> bytes:
     """The context and what follows it, unambiguously."""
     if any(not isinstance(ctx.get(k), str) for k in CONTEXT_FIELDS):
         raise OriginalsError("a seal's context is incomplete")
-    return json.dumps([*(ctx[k] for k in CONTEXT_FIELDS), *more], separators=(",", ":"),
-                      ensure_ascii=False).encode("utf-8")
+    try:
+        return json.dumps([*(ctx[k] for k in CONTEXT_FIELDS), *more], separators=(",", ":"),
+                          ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise OriginalsError("a seal's context cannot be read") from e
+
+
+def _same(ours: str, named: Any) -> bool:
+    """Whether what a row names is the hash computed here; a value of any
+    other kind or alphabet is not."""
+    return isinstance(named, str) and hmac.compare_digest(
+        ours.encode("ascii"), named.encode("utf-8", "surrogatepass"))
 
 
 def _derive(key: bytes, info: bytes) -> bytes:
@@ -203,7 +213,8 @@ def _unlock(entry: dict[str, Any], private: mlkem.MLKEM1024PrivateKey, ctx: dict
 def _mine(locks: Iterable[dict[str, Any]], private: mlkem.MLKEM1024PrivateKey,
           scope: str) -> list[dict[str, Any]]:
     mine = hashlib.sha256(private.public_key().public_bytes_raw()).hexdigest()[:32]
-    return [e for e in locks if isinstance(e, dict) and e.get("key_id") == mine
+    return [e for e in (locks if isinstance(locks, list) else [])
+            if isinstance(e, dict) and e.get("key_id") == mine
             and e.get("scope", "run") == scope]
 
 
@@ -216,7 +227,7 @@ def open_run_key(locks: Iterable[dict[str, Any]], private: mlkem.MLKEM1024Privat
         raise OriginalsError("this key is not among the run's readers: ask someone who can "
                              "open it to run 'mipiti-verify readers add'")
     run_key = _unlock(entries[0], private, ctx, "run")
-    if len(run_key) != 32 or not hmac.compare_digest(commitment(run_key, ctx), str(committed)):
+    if len(run_key) != 32 or not _same(commitment(run_key, ctx), committed):
         raise OriginalsError("the run's key is not the one its signed results name")
     return run_key
 
@@ -346,7 +357,7 @@ def _decrypt(key: bytes, aad: bytes, ciphertext: Any, sha256: Any, what: str) ->
     """A ciphertext, held to the hash a signed row names before it is
     decrypted."""
     body = _unb64(ciphertext, what)
-    if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), str(sha256)):
+    if not _same(hashlib.sha256(body).hexdigest(), sha256):
         raise OriginalsError(f"altered: {what} is not the one the signed result names")
     try:
         return AESGCM(key).decrypt(body[:12], body[12:], aad).rpartition(b"\x80")[0]
@@ -364,9 +375,10 @@ def open_text(key: bytes, ctx: dict[str, Any], row: dict[str, Any], ciphertext: 
     try:
         held = json.loads(data)
         text = Text(_unb64(held["salt"], "a salt"), held["text"])
+        text.text.encode("utf-8")
         if len(text.salt) == 32 and isinstance(text.original, dict):
             return text
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         pass
     raise OriginalsError("altered: the original cannot be read")
 
@@ -410,7 +422,7 @@ def shared_keys(locks: Iterable[dict[str, Any]], private: mlkem.MLKEM1024Private
             for aid, tier, key in held["results"]:
                 found.setdefault((str(aid), int(tier)), _unb64(key, "a key"))
             signature = signature or _unb64(held["signature"], "a key")
-        except (ValueError, KeyError, TypeError) as e:
+        except (ValueError, KeyError, TypeError, RecursionError) as e:
             raise OriginalsError("altered: the shared keys cannot be read") from e
     return found, signature
 

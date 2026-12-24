@@ -128,6 +128,24 @@ def roster_line(name: str, public: bytes) -> str:
 # --- sealing and opening ---------------------------------------------------------
 
 
+def as_reported(got: Any) -> tuple[dict[str, Any], str, set[str]]:
+    """A standing report as the server sent it: its body, its signature and
+    the units marked since. One of another shape is refused whole, since what
+    it lists could not be told."""
+    got = got if isinstance(got, dict) else {"report": got}
+    body = got.get("report")
+    body = {} if body is None else body
+    unseen = body.get("unseen") or {} if isinstance(body, dict) else None
+    version = body.get("chunker_version") or 0 if isinstance(body, dict) else None
+    if not isinstance(unseen, dict) or type(version) is not int or not all(
+            isinstance(units, list) and all(isinstance(u, dict) and str(
+                u.get("unit_token", "")).isascii() for u in units) for units in unseen.values()):
+        raise LocationsError("the server's answer is not a report this version reads")
+    marked = got.get("marked")
+    return body, str(got.get("sigstore_bundle") or ""), {
+        m for m in (marked if isinstance(marked, list) else []) if isinstance(m, str)}
+
+
 def unit_order(unseen: dict[str, list[dict[str, Any]]]) -> list[str]:
     """The report's unit tokens in the order its locations are sealed: its
     components by id, each one's units as listed."""
@@ -231,7 +249,8 @@ def open_sealed(locations: dict[str, Any], private: mlkem.MLKEM1024PrivateKey,
     if not isinstance(locations, dict) or locations.get("scheme") != SCHEME:
         raise LocationsError("the report's locations are not in a scheme this version reads")
     mine = hashlib.sha256(private.public_key().public_bytes_raw()).hexdigest()[:32]
-    entry = next((r for r in locations.get("recipients") or []
+    recipients = locations.get("recipients")
+    entry = next((r for r in (recipients if isinstance(recipients, list) else [])
                   if isinstance(r, dict) and r.get("key_id") == mine), None)
     if entry is None:
         raise LocationsError("this machine's key is not among the report's recipients: add "
@@ -327,11 +346,13 @@ def signature_problem(bundle_json: str, body: dict[str, Any], verifier: Any = No
         statement = json.loads(payload)
     except Exception as e:
         return f"the signature does not verify: {e}"
-    if statement.get("predicateType") != SEEN_PREDICATE_TYPE:
+    if not isinstance(statement, dict) or statement.get("predicateType") != SEEN_PREDICATE_TYPE:
         return "the signature is not over a seen report"
     digest = seen_content_hash(body).split(":", 1)[1]
-    if digest not in [((s or {}).get("digest") or {}).get("sha256", "")
-                      for s in statement.get("subject") or []]:
+    subjects = statement.get("subject")
+    digests = [s["digest"].get("sha256") for s in (subjects if isinstance(subjects, list) else [])
+               if isinstance(s, dict) and isinstance(s.get("digest"), dict)]
+    if digest not in digests:
         return "the signature is over another body"
     cert = bundle.signing_certificate
     if _extension(cert, _OID_SOURCE_REPO_DIGEST).lower() != str(body.get("commit", "")).lower():
@@ -341,6 +362,7 @@ def signature_problem(bundle_json: str, body: dict[str, Any], verifier: Any = No
     return ""
 
 
-__all__ = ["AGENTS_FILE", "Agent", "LocationsError", "agent_line", "associated_data",
+__all__ = ["AGENTS_FILE", "Agent", "LocationsError", "agent_line", "as_reported",
+           "associated_data",
            "load_agent_key", "open_sealed", "padded_size", "parse_roster", "roster_line", "seal",
            "signature_problem", "unit_order"]

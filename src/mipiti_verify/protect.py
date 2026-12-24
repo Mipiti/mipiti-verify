@@ -27,7 +27,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from .approvals import Tie, approve, text_hash
+from .approvals import ApprovalError, Tie, approve, text_hash
 from .code_refs import (
     KINDS, PATH_PARAMS, PREFIX, TOKEN, PathKeys, RefError, is_token,
 )
@@ -149,8 +149,11 @@ class _Sealer:
         if self.tie is None:
             raise RefError(f"{where}: an assertion is approved as evidence for one control, "
                            f"assumption or test: name it in {EVIDENCE_FOR}, as id and text")
-        out["approval"] = approve(self.repository.approval_key(), self.model_id, type_, params,
-                                  description, self.tie)
+        try:
+            out["approval"] = approve(self.repository.approval_key(), self.model_id, type_,
+                                      params, description, self.tie)
+        except ApprovalError as e:
+            raise RefError(f"{where}: {e}") from e
         return out
 
     @cached_property
@@ -313,7 +316,7 @@ class Item:
 
 def _span(held: dict[str, Any]) -> dict[str, str]:
     lines = held.get("lines")
-    if isinstance(lines, list):
+    if isinstance(lines, list) and lines:
         lines = str(lines[0]) if lines[0] == lines[-1] else f"{lines[0]}-{lines[-1]}"
     return {"path": str(held.get("path") or ""), "lines": str(lines or ""),
             "digest": str(held.get("digest") or "")}
@@ -339,6 +342,9 @@ def read_items(served: Iterable[dict[str, Any]], keys: PathKeys, model_id: str,
     one whose references are all under keys not held here is another's."""
     out = []
     for s in served:
+        if not isinstance(s, dict):
+            out.append(Item("", "", "one item", "", {}, problem="the server sent it garbled"))
+            continue
         item = Item(str(s.get("ref")), str(s.get("etag")), str(s.get("label") or ""),
                     str(s.get("kind")), s)
         out.append(item)
@@ -369,13 +375,15 @@ def read_items(served: Iterable[dict[str, Any]], keys: PathKeys, model_id: str,
                 item.shown = {"path": keys.open_place(token)}
                 if token != held:
                     item.now = {"value": token}
+            elif item.kind not in KINDS:
+                raise RefError("this version does not know what it is")
             else:
                 held = str(s.get("value") or "")
                 token = keys.seal_path(held, item.kind)
                 item.shown = {"path": keys.open_path(token, item.kind)}
                 if token != held:
                     item.now = {"value": token}
-        except RefError as e:
+        except (RefError, ApprovalError) as e:
             item.problem = str(e)
             held_ids = {t.split(".")[1] for t in TOKEN.findall(json.dumps(s))}
             item.elsewhere = bool(s.get("unplaced")) and bool(held_ids) and \
@@ -420,7 +428,7 @@ def digest(items: Iterable[Item]) -> str:
     a list that changed since it was read is not the one confirmed."""
     listed = [[i.ref, i.kind, i.shown] for i in items if i.now]
     raw = json.dumps(listed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
 __all__ = ["EVIDENCE_FOR", "Item", "Repository", "changes", "digest", "named_files",

@@ -126,8 +126,11 @@ class PathKeys:
 
     def _seal(self, kind: str, value: str) -> str:
         key = self.keys[0]
-        sealed = AESSIV(key.raw).encrypt(_pad(value.encode("utf-8")),
-                                         [b"mipiti", kind.encode("ascii")])
+        try:
+            data = value.encode("utf-8")
+        except UnicodeEncodeError as e:
+            raise RefError(f"a {kind} holds a character no encoding has") from e
+        sealed = AESSIV(key.raw).encrypt(_pad(data), [b"mipiti", kind.encode("ascii")])
         return f"{PREFIX}{key.key_id}." + base64.urlsafe_b64encode(sealed).decode().rstrip("=")
 
     def seal_path(self, path: str, kind: str = "path") -> str:
@@ -206,11 +209,14 @@ class PathKeys:
 
     def open_cite(self, token: str) -> dict[str, str]:
         try:
-            path, lines, digest = json.loads(self._open("cite", token))
-        except (ValueError, TypeError) as e:
+            held = json.loads(self._open("cite", token))
+            path, lines, digest = held if isinstance(held, list) else ()
+        except (ValueError, TypeError, RecursionError) as e:
             if isinstance(e, RefError):
                 raise
             raise RefError("a citation is malformed") from e
+        if not all(isinstance(v, str) for v in (path, lines, digest)):
+            raise RefError("a citation is malformed")
         _check(path, "the cited path")
         return {"path": path, "lines": lines, "digest": digest}
 
@@ -253,6 +259,8 @@ class PathKeys:
                 return value
             return (path(place) if kind == "path" else plain(place, kind)) + sep + name
 
+        if not isinstance(params, dict):
+            raise RefError("an assertion's parameters are not an object")
         out = dict(params)
         for field in PATH_PARAMS:
             if out.get(field):

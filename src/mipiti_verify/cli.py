@@ -16,6 +16,7 @@ from rich.table import Table
 from .client import MipitiClient
 from .ecdsa_curves import ecdsa_for
 from .privacy_cli import COMMANDS as PRIVACY_COMMANDS
+from .privacy_cli import say
 from .runner import Runner, BINDING_OTHER_REPO, BINDING_UNBOUND, model_binding, repo_slug
 
 # Force unbuffered output so CI and MCP tool runners see progress in real-time.
@@ -2078,7 +2079,7 @@ def _seen_open(root, model_id: str, ref: str | None, allow_unsigned: bool, outpu
     since, opened with this machine's agent key: the exit status."""
     from .seen_check import SeenError, _git, repo_identity
     from .seen_locations import LocationsError, associated_data, load_agent_key, open_sealed
-    from .seen_locations import signature_problem, unit_order
+    from .seen_locations import as_reported, signature_problem, unit_order
 
     try:
         repo = repo_identity(root)
@@ -2100,8 +2101,12 @@ def _seen_open(root, model_id: str, ref: str | None, allow_unsigned: bool, outpu
         click.echo(f"No report stands on {ref} for {repo}: CI has not reported on it, or "
                    "this server does not track the code a model has seen.", err=True)
         return 1
-    body = got.get("report") or {}
-    problem = signature_problem(got.get("sigstore_bundle") or "", body)
+    try:
+        body, signature, marked = as_reported(got)
+    except LocationsError as e:
+        click.echo(f"Error: {e}", err=True)
+        return 1
+    problem = signature_problem(signature, body)
     if problem and not allow_unsigned:
         click.echo(f"Error: {problem}. The platform could have written this report; open it "
                    "only with --allow-unsigned, answering yourself for what it lists.",
@@ -2124,7 +2129,6 @@ def _seen_open(root, model_id: str, ref: str | None, allow_unsigned: bool, outpu
     except LocationsError as e:
         click.echo(f"Error: {e}", err=True)
         return 1
-    marked = set(got.get("marked") or [])
     listed = [(comp, u) for comp in sorted(unseen) for u in unseen[comp]]
     units = []
     for (comp, u), (path, lines) in zip(listed, where):
@@ -2142,14 +2146,14 @@ def _seen_open(root, model_id: str, ref: str | None, allow_unsigned: bool, outpu
                                "units": units}))
         return 0
     if problem:
-        console.print(f"[red]Not CI's report ({problem}): opened as you asked.[/red]")
-    console.print(f"{ref} at {body.get('commit')}: read each range there "
-                  f"(git show {body.get('commit')}:<path>).")
+        say(f"Not CI's report ({problem}): opened as you asked.")
+    say(f"{ref} at {body.get('commit')}: read each range there "
+        f"(git show {body.get('commit')}:<path>).")
     if not units:
-        console.print("[green]Nothing left unmarked.[/green]")
+        say("Nothing left unmarked.")
     for u in units:
-        console.print(f"  {_seen_label(u['component_id'])}: {u['path']}:{u['lines']} "
-                      f"({u['kind']})")
+        say(f"  {_seen_label(u['component_id'])}: {u['path']}:{u['lines']} "
+            f"({u['kind']})")
     return 0
 
 

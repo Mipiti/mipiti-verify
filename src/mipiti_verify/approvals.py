@@ -73,9 +73,10 @@ class Tie:
 
 
 def text_hash(text: str) -> str:
-    """The hash of a subject's text, whatever its spacing."""
+    """The hash of a subject's text, whatever its spacing. Half a surrogate
+    pair, which JSON can carry and no encoding holds, is hashed as it is."""
     words = " ".join(unicodedata.normalize("NFC", text).split())
-    return _b64(hashlib.sha256(words.encode("utf-8")).digest()) if words else ""
+    return _b64(hashlib.sha256(words.encode("utf-8", "surrogatepass")).digest()) if words else ""
 
 
 def _b64(raw: bytes) -> str:
@@ -143,9 +144,12 @@ def approve(private: Ed25519PrivateKey, model_id: str, type_: str,
     if not tie.subject:
         raise ApprovalError("an approval names what the assertion is evidence for")
     public = private.public_key().public_bytes_raw()
-    signature = private.sign(signed_bytes(model_id, type_, params, description, tie))
-    return ".".join(("v1", Approver("", public).key_id, _b64(tie.subject.encode("utf-8")),
-                     tie.text, _b64(signature)))
+    try:
+        signature = private.sign(signed_bytes(model_id, type_, params, description, tie))
+        subject = _b64(tie.subject.encode("utf-8"))
+    except (ValueError, TypeError, RecursionError) as e:
+        raise ApprovalError("the assertion holds a value no approval can cover") from e
+    return ".".join(("v1", Approver("", public).key_id, subject, tie.text, _b64(signature)))
 
 
 def tie_of(approval: Any) -> Tie | None:
@@ -180,7 +184,7 @@ def problem(approval: Any, approvers: list[Approver], model_id: str, type_: str,
     try:
         Ed25519PublicKey.from_public_bytes(signer.public).verify(
             _unb64(parts[4]), signed_bytes(model_id, type_, params, description, tie))
-    except (InvalidSignature, ValueError, TypeError):
+    except (InvalidSignature, ValueError, TypeError, RecursionError):
         return "changed since it was approved"
     return ""
 

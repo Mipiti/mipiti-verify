@@ -44,15 +44,48 @@ from .sigstore_signer import PREDICATE_TYPE
 MAX_ROWS_BYTES = 64 * 1024 * 1024
 
 
+def _object(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _result(row: Any) -> tuple[str, int] | None:
+    """Which result a row or a served original is of, or None where it names
+    none."""
+    aid, tier = _object(row).get("assertion_id"), _object(row).get("tier")
+    return (aid, tier) if isinstance(aid, str) and type(tier) is int else None
+
+
+def as_served(sealed: Any) -> dict[str, Any]:
+    """A sealed run as the server sent it, each part an object or a list of
+    objects as it should be, and empty where it is not: what is missing is
+    refused where it is needed, and one run the server garbled stops no
+    other."""
+    held = _object(sealed)
+    lists = {k: [e for e in held[k] if isinstance(e, dict)] if isinstance(held.get(k), list)
+             else [] for k in ("originals", "locks")}
+    return {**held, "context": _object(held.get("context")), "run": _object(held.get("run")),
+            "locks": lists["locks"], "originals": [o for o in lists["originals"] if _result(o)]}
+
+
+def _readable(rows: Any) -> list[dict[str, Any]]:
+    """The signed rows; one naming an original of no result is refused."""
+    if not isinstance(rows, list):
+        raise OriginalsError("altered: the signed run cannot be read")
+    held = [r for r in rows if isinstance(r, dict)]
+    if any(isinstance(r.get("original"), dict) and _result(r) is None for r in held):
+        raise OriginalsError("altered: the signed run cannot be read")
+    return held
+
+
 def _rows(statement: dict[str, Any], ctx: dict[str, Any]) -> list[dict[str, Any]]:
     """The result rows a verification statement signs, for the seal's own
     model."""
-    predicate = statement.get("predicate") or {}
+    predicate = _object(statement.get("predicate"))
     if statement.get("predicateType") != PREDICATE_TYPE:
         raise OriginalsError("altered: the signature is not over a verification run")
     if predicate.get("model_id") != ctx.get("model_id"):
         raise OriginalsError("altered: the signature is over another model's run")
-    commit = str((predicate.get("pipeline") or {}).get("commit_sha") or "")
+    commit = str(_object(predicate.get("pipeline")).get("commit_sha") or "")
     if commit != str(ctx.get("commit") or ""):
         raise OriginalsError("altered: the signature is over a run of another commit")
     try:
@@ -61,7 +94,7 @@ def _rows(statement: dict[str, Any], ctx: dict[str, Any]) -> list[dict[str, Any]
             raw = fh.read(MAX_ROWS_BYTES + 1)
         if len(raw) > MAX_ROWS_BYTES:
             raise OriginalsError("the signed run is too large to read")
-        return [r for r in json.loads(raw)["results"] if isinstance(r, dict)]
+        return _readable(json.loads(raw)["results"])
     except OriginalsError:
         raise
     except Exception as e:
@@ -89,6 +122,8 @@ def _sigstore_statement(bundle_json: str, ctx: dict[str, Any], repo: str,
         statement = json.loads(payload)
     except Exception as e:
         raise OriginalsError(f"altered: the run's signature does not verify: {e}") from e
+    if not isinstance(statement, dict):
+        raise OriginalsError("altered: the signature is over no statement")
     cert = bundle.signing_certificate
     signer = _repo_of(_extension(cert, _OID_SOURCE_REPO_URI))
     if signer != _repo_of(repo):
@@ -153,7 +188,7 @@ def _workspace_rows(run: dict[str, Any], pinned: str) -> list[dict[str, Any]]:
         key = serialization.load_pem_public_key(pem.encode("utf-8"))
         key.verify(base64.b64decode(str(run["signature"])), signed.encode("utf-8"),
                    ecdsa_for(key))
-        return [r for r in json.loads(text) if isinstance(r, dict)]
+        return _readable(json.loads(text))
     except OriginalsError:
         raise
     except Exception as e:
@@ -168,7 +203,7 @@ def inner_statement(bundle_json: str, ctx: dict[str, Any], *, repo: str, pinned:
     try:
         bundle = json.loads(bundle_json)
         own = bundle.get("kind") == "customer-dsse"
-    except (ValueError, AttributeError) as e:
+    except (ValueError, AttributeError, RecursionError) as e:
         raise OriginalsError("altered: the inner signature cannot be read") from e
     if not own:
         return _sigstore_statement(bundle_json, ctx, repo, verifier)
@@ -187,7 +222,7 @@ def inner_statement(bundle_json: str, ctx: dict[str, Any], *, repo: str, pinned:
             predicate_type=originals.PREDICATE_TYPE, require_post_quantum=False).statement
     except CustomerDsseVerificationError as e:
         raise OriginalsError(f"altered: the inner signature: {e}") from e
-    except (ValueError, KeyError, TypeError) as e:
+    except (ValueError, KeyError, TypeError, RecursionError) as e:
         raise OriginalsError("altered: the inner signature cannot be read") from e
 
 
@@ -211,22 +246,24 @@ def run_key_of(sealed: dict[str, Any], rows: list[dict[str, Any]], private: Any)
                   and r["original"].get("seal") == ctx.get("seal")), None)
     if named is None:
         raise OriginalsError("altered: no signed result names this seal")
-    return open_run_key(sealed.get("locks") or [], private, ctx, str(named.get("commitment")))
+    return open_run_key(sealed.get("locks") or [], private, ctx, named.get("commitment"))
 
 
 def open_sealed_run(sealed: dict[str, Any], private: Any, *, repo: str, pinned: str = "",
                     verifier: Any = None) -> list[Opened]:
     """Every result of one sealed run, opened with ``private``; a failure is
     told beside the result it concerns."""
-    ctx = sealed.get("context") or {}
-    held = {(str(o.get("assertion_id")), int(o.get("tier") or 0)): o.get("ciphertext")
-            for o in sealed.get("originals") or []}
+    sealed = as_served(sealed)
+    ctx = sealed["context"]
+    held = {(o["assertion_id"], o["tier"]): o.get("ciphertext") for o in sealed["originals"]}
     commit = str(ctx.get("commit") or "")
     try:
-        rows = signed_rows(sealed.get("run") or {}, ctx, repo=repo, pinned=pinned,
-                           verifier=verifier)
+        rows = signed_rows(sealed["run"], ctx, repo=repo, pinned=pinned, verifier=verifier)
     except OriginalsError as e:
-        return [Opened(aid, tier, commit, problem=str(e)) for aid, tier in sorted(held)]
+        # A run that cannot be read is told even where it holds no original
+        # that names its result.
+        return [Opened(aid, tier, commit, problem=str(e))
+                for aid, tier in sorted(held) or [("", 0)]]
     run_key: bytes | None = None
     shared: dict[tuple[str, int], bytes] = {}
     signed_with = b""
@@ -236,7 +273,7 @@ def open_sealed_run(sealed: dict[str, Any], private: Any, *, repo: str, pinned: 
     except OriginalsError as e:
         why = str(e)
         try:
-            shared, signed_with = shared_keys(sealed.get("locks") or [], private, ctx)
+            shared, signed_with = shared_keys(sealed["locks"], private, ctx)
             why = "this result was not shared with this key"
         except OriginalsError as e2:
             why = why if "nothing of this run" in str(e2) else str(e2)
@@ -246,7 +283,7 @@ def open_sealed_run(sealed: dict[str, Any], private: Any, *, repo: str, pinned: 
         named = row.get("original")
         if not isinstance(named, dict) or named.get("seal") != ctx.get("seal"):
             continue
-        aid, tier = str(row.get("assertion_id")), int(row.get("tier") or 0)
+        aid, tier = row["assertion_id"], row["tier"]
         got = Opened(aid, tier, commit, sent=row)
         out.append(got)
         ciphertext = held.pop((aid, tier), None)
@@ -355,5 +392,5 @@ def pinned_fingerprint(path: str) -> str:
     return key_fingerprint(Path(path).read_text(encoding="utf-8")) if path else ""
 
 
-__all__ = ["Opened", "inner_statement", "open_sealed_run", "page", "pinned_fingerprint",
-           "run_key_of", "serve", "signed_rows"]
+__all__ = ["Opened", "as_served", "inner_statement", "open_sealed_run", "page",
+           "pinned_fingerprint", "run_key_of", "serve", "signed_rows"]
