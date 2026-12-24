@@ -151,7 +151,7 @@ def code_submissions(sizes) -> list:
 
     def attest(**kw):
         attested.append([a["id"] for a in kw["assertions"]])
-        return "", "", "", ""
+        return "", ""
     runner._choose_attestation = attest
     with _bound(BOUND * SCALE):
         runner._submit_tier("m1", 1, assertions, results, {"run_id": "1"})

@@ -674,9 +674,9 @@ class Runner:
 
         # The workspace's ML-DSA-87 companion. Where the workspace registered
         # one, the platform accepts every run of it only with this signature:
-        # beside the workspace key's ECDSA one over the same bytes (a bare
-        # signature, or the PAE of a customer DSSE bundle), and beside a
-        # keyless (Sigstore) attestation over the run's results-hash string.
+        # beside the workspace key's ECDSA one, over the same bytes (the PAE
+        # of its bundle), and beside a keyless (Sigstore) attestation, over
+        # the run's results-hash string.
         # It accompanies an attestation and is never one by itself: a run
         # with no way to attest (no workspace key, no customer key, no OIDC
         # token) is refused here rather than submitted with the companion's
@@ -718,25 +718,21 @@ class Runner:
         self.changed_files = changed_files
         self.concurrency = max(1, concurrency)
 
-    def _sign_with_workspace_key(self, results: list[dict[str, Any]]) -> tuple[str, str]:
-        """Sign the results hash of ``results`` (the rows submitted, as they
-        are sent) with the workspace ECDSA key.
-
-        Returns ``(signature_b64, signed_hash)`` for the submission's
-        ``signature`` + ``signed_hash`` body fields, or ``("", "")`` if no
-        workspace key is configured. Failures are logged and also return
-        empty strings: the run still submits unsigned, mirroring the
-        Sigstore fallback path.
+    def _sign_with_workspace_key(self, **run: Any) -> str:
+        """This tier's run signed with the workspace ECDSA key: the bundle a
+        customer key's is, or ``""`` where no workspace key is configured.
+        Failures are logged and also return ``""``: the run still submits
+        unsigned, mirroring the Sigstore fallback path.
         """
         if self.workspace_signer is None:
-            return "", ""
+            return ""
         try:
-            return self.workspace_signer.sign(workspace_results_hash(results))
+            return self.workspace_signer.sign_run(self.pq_signer, **run)
         except Exception as e:
             console.print(
                 f"  [yellow]Workspace-key signing failed: {e} — submitting without attestation[/yellow]"
             )
-            return "", ""
+            return ""
 
     def _sign_with_customer_key(
         self,
@@ -773,25 +769,18 @@ class Runner:
         except ValueError as e:
             raise ValueError(f"--customer-key signing failed: {e}") from e
 
-    def _pq_fields(self, signature: str, signed_hash: str, *, bundle: str = "",
-                   results: list[dict[str, Any]] | None = None) -> dict[str, str]:
-        """The post-quantum fields a submission carries beside its
-        attestation: the companion's ML-DSA-87 signature over the run's
-        results-hash string. A bare workspace signature already names that
-        string (``signed_hash``); a keyless (Sigstore) run names it here, the
-        results hash of the rows it submits, sent as ``signed_hash`` with the
-        signature. Empty without a companion key, for a customer DSSE bundle
-        (which carries its own, over its PAE) and for a run with no
-        attestation."""
-        if self.pq_signer is None:
+    def _pq_fields(self, bundle: str, results: list[dict[str, Any]]) -> dict[str, str]:
+        """The post-quantum fields a keyless (Sigstore) submission carries
+        beside its bundle: the results hash of the rows it submits
+        (``signed_hash``) and the companion's ML-DSA-87 signature over that
+        string. Empty without a companion key, and without a keyless bundle:
+        a run signed with a key carries the companion's signature in its own
+        bundle, over its PAE."""
+        if self.pq_signer is None or not bundle:
             return {}
-        if signature and signed_hash:
-            return self.pq_signer.fields(signed_hash.encode("utf-8"))
-        if bundle and results is not None:
-            keyless_hash = workspace_results_hash(results)
-            return {"signed_hash": keyless_hash,
-                    **self.pq_signer.fields(keyless_hash.encode("utf-8"))}
-        return {}
+        keyless_hash = workspace_results_hash(results)
+        return {"signed_hash": keyless_hash,
+                **self.pq_signer.fields(keyless_hash.encode("utf-8"))}
 
     def _choose_attestation(
         self,
@@ -802,13 +791,13 @@ class Runner:
         pipeline: dict[str, Any],
         assertions: list[dict[str, Any]],
         results: list[dict[str, Any]],
-    ) -> tuple[str, str, str, str]:
+    ) -> tuple[str, str]:
         """Pick the attestation path per precedence.
 
-        Returns ``(bundle, signature, signed_hash, dsse_bundle)`` — exactly
-        one of ``dsse_bundle``, ``bundle``, or (``signature`` +
-        ``signed_hash``) is populated when signing succeeds; all empty when
-        no signer is available or every signer fails.
+        Returns ``(bundle, dsse_bundle)``: the keyless one, or the one a key
+        of the customer's own signed. Exactly one is populated when signing
+        succeeds; both are empty when no signer is available or every signer
+        fails. Each is over the same statement.
 
         Precedence: when a customer key is supplied, the customer-keyed
         offline DSSE path wins (the operator explicitly opted into the
@@ -816,8 +805,6 @@ class Runner:
         Sigstore wins by default; ``signing_prefer="workspace"`` forces the
         workspace-ECDSA path even when an OIDC token is present.
         """
-        bundle, signature, signed_hash, dsse_bundle = "", "", "", ""
-
         if self.customer_key_path:
             dsse_bundle = self._sign_with_customer_key(
                 model_id=model_id,
@@ -832,7 +819,7 @@ class Runner:
                     console.print(
                         f"  [dim]Tier {tier} attestation: customer-dsse (offline)[/dim]"
                     )
-                return "", "", "", dsse_bundle
+                return "", dsse_bundle
 
         if self.oidc_token and self.signing_prefer != "workspace":
             bundle = self._sign_with_sigstore(
@@ -846,15 +833,17 @@ class Runner:
             if bundle:
                 if self.verbose:
                     console.print(f"  [dim]Tier {tier} attestation: sigstore[/dim]")
-                return bundle, "", "", ""
+                return bundle, ""
             # Sigstore failed — fall through to workspace key if available.
 
         if self.workspace_signer is not None:
-            signature, signed_hash = self._sign_with_workspace_key(results)
-            if signature:
+            dsse_bundle = self._sign_with_workspace_key(
+                model_id=model_id, tier=tier, content_hash=content_hash, pipeline=pipeline,
+                assertions=assertions, results=results)
+            if dsse_bundle:
                 if self.verbose:
                     console.print(f"  [dim]Tier {tier} attestation: workspace-ecdsa[/dim]")
-                return "", signature, signed_hash, ""
+                return "", dsse_bundle
 
         if self.require_attestation:
             raise AttestationRequiredError(
@@ -872,7 +861,7 @@ class Runner:
 
         if self.verbose:
             console.print(f"  [dim]Tier {tier} attestation: none (submitting unsigned)[/dim]")
-        return "", "", "", ""
+        return "", ""
 
     def _fresh_oidc_token(self) -> str:
         """A token minted now, rather than the one detected at construction.
@@ -1182,10 +1171,10 @@ class Runner:
         the results already submitted stand, and the next run submits every
         result again.
 
-        Every row says when it was signed and at which commit. A workspace
-        key's signature covers the rows alone, and an earlier run's rows are
-        as genuine as this one's: by these the platform takes neither an
-        older run after a newer one nor a run said to be of another commit."""
+        Every row says when it was signed and at which commit. An earlier
+        run's rows are as genuine as this one's: by these the platform takes
+        neither an older run after a newer one nor a run said to be of
+        another commit."""
         signed_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         for row in results:
             row.update(signed_at=signed_at, commit=str(pipeline.get("commit_sha") or ""))
@@ -1198,7 +1187,7 @@ class Runner:
             # Before the rows are signed: each names its original.
             originals = self._seal_originals(model_id, tier, chunk_results, pipeline)
             content_hash = compute_content_hash(chunk_assertions, chunk_results)
-            bundle, signature, signed_hash, dsse_bundle = self._choose_attestation(
+            bundle, dsse_bundle = self._choose_attestation(
                 model_id=model_id,
                 tier=tier,
                 content_hash=content_hash,
@@ -1206,18 +1195,14 @@ class Runner:
                 assertions=attestation_assertion_records(chunk_assertions),
                 results=chunk_results,
             )
-            submission = {"signed_hash": signed_hash,
-                          **self._pq_fields(signature, signed_hash, bundle=bundle,
-                                            results=chunk_results)}
             resp = self.client.submit_results(
                 model_id,
                 pipeline=pipeline,
                 results=chunk_results,
                 bundle=bundle,
-                signature=signature,
                 content_hash=content_hash,
                 dsse_bundle=dsse_bundle,
-                **submission,
+                **self._pq_fields(bundle, chunk_results),
                 **({"originals": originals} if originals else {}),
             )
             run_ids.append(resp.get("run_id", ""))

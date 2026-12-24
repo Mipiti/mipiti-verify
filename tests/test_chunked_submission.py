@@ -64,7 +64,7 @@ def test_each_submission_carries_its_own_hash_and_attestation(monkeypatch):
 
     def attest(**kw):
         signed.append(kw)
-        return "", "", "", ""
+        return "", ""
     monkeypatch.setattr(runner, "_choose_attestation", attest)
     run_ids = runner._submit_tier("m1", 1, assertions, results, {"run_id": "1"})
     calls = client.submit_results.call_args_list

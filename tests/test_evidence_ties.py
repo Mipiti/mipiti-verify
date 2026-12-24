@@ -129,12 +129,15 @@ def test_the_audit_says_which_evidence_is_filed_elsewhere_and_does_not_fail(
         serialization.NoEncryption()))
     public.write_bytes(key.public_key().public_bytes(
         serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
-    stored = "sha256:" + hashlib.sha256(b"[]").hexdigest()
     signed = _signed()
+    stored = "sha256:" + hashlib.sha256(json.dumps(
+        signed["results"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     pkg = {
         **_pkg(subject=subject), "control_objectives": [], "assertions_by_control": {},
         "sufficiency": {}, "generated_at": "", "provenance": None,
-        "verification_run": {"id": "r1", "pipeline": {}, "results": [], "submitted_at": ""},
+        "verification_run": {
+            "id": "r1", "pipeline": {"provider": "jenkins", "commit_sha": "abc123"},
+            "results": signed["results"], "submitted_at": ""},
         "content_integrity": {
             "key_source": "customer_dsse", "results_hash": stored, "bundle_bind_hash": stored,
             "public_key_pem": "", "dsse_bundle": sign_verification_statement(

@@ -199,7 +199,6 @@ class MipitiClient:
         pipeline: dict[str, Any],
         results: list[dict[str, Any]],
         bundle: str = "",
-        signature: str = "",
         signed_hash: str = "",
         content_hash: str = "",
         dsse_bundle: str = "",
@@ -215,18 +214,16 @@ class MipitiClient:
         The raw token never leaves the runner; the backend verifies the bundle
         against the Sigstore transparency log.
 
-        Self-hosted deployments without OIDC supply `signature` + `signed_hash`
-        produced with a workspace ECDSA key instead.
+        CI without OIDC supplies `dsse_bundle` — the same statement as a
+        self-contained DSSE attestation (standard DSSE / in-toto) signed
+        offline with the ECDSA P-256 key the workspace registered. The backend
+        verifies it against that key and stores it opaquely in the audit
+        envelope; no network at sign or verify time.
 
-        Air-gapped / non-Sigstore CI supplies `dsse_bundle` — a self-contained
-        customer-keyed DSSE attestation (standard DSSE / in-toto, signed
-        offline with the customer's ECDSA P-256 key). The backend verifies it
-        against the customer's registered workspace public key and stores it
-        opaquely in the audit envelope; no network at sign or verify time.
-
-        ``pq_*`` carry the workspace key's ML-DSA-87 companion signature over
-        the same ``signed_hash`` string, required by a workspace that
-        registered a post-quantum key beside its ECDSA one.
+        ``signed_hash`` and ``pq_*`` go with `bundle` alone: the run's results
+        hash and the workspace's ML-DSA-87 companion signature over it,
+        required by a workspace that registered one. A `dsse_bundle` carries
+        the companion's signature itself.
 
         ``originals`` are the unfiltered explanations, encrypted for the
         readers the repository lists; the server holds no key to them. Each
@@ -241,8 +238,6 @@ class MipitiClient:
             body["originals"] = originals
         if bundle:
             body["bundle"] = bundle
-        if signature:
-            body["signature"] = signature
         if signed_hash:
             body["signed_hash"] = signed_hash
         if dsse_bundle:

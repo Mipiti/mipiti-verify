@@ -394,6 +394,7 @@ def test_a_reports_signature(monkeypatch):
     monkeypatch.setattr(Bundle, "from_json", lambda text: types.SimpleNamespace(
         text=text, signing_certificate=None))
     monkeypatch.setattr(seen_locations, "_extension", lambda cert, oid: {
+        ".8": "https://token.actions.githubusercontent.com",
         "12": "https://github.com/a/b", "13": "c", "14": "refs/heads/x"}[oid[-2:]])
     verifier = types.SimpleNamespace(verify_dsse=lambda bundle, policy: ("", bundle.text.encode()))
 

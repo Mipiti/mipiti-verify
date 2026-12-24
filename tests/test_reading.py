@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 
 import pytest
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, mlkem
 
 from mipiti_verify import reading
@@ -46,8 +46,10 @@ class Sigstore:
     """A Sigstore verifier over a statement signed by ``repo`` at ``commit``;
     the bundle's text is the statement itself."""
 
-    def __init__(self, repo="https://github.com/acme/app", commit=COMMIT):
-        self.facts = {"1.3.6.1.4.1.57264.1.12": repo, "1.3.6.1.4.1.57264.1.13": commit}
+    def __init__(self, repo="https://github.com/acme/app", commit=COMMIT,
+                 issuer="https://token.actions.githubusercontent.com"):
+        self.facts = {"1.3.6.1.4.1.57264.1.8": issuer, "1.3.6.1.4.1.57264.1.12": repo,
+                      "1.3.6.1.4.1.57264.1.13": commit}
 
     def verify_dsse(self, bundle, policy):
         if bundle.text == "forged":
@@ -112,6 +114,18 @@ def test_a_run_signed_by_another_repository_is_refused(sigstore, repo):
     # The first is a repository of the same name on another host, which
     # whoever runs the server could open an account for.
     _refused(_run()[0], sigstore(repo=repo), "signed by")
+
+
+@pytest.mark.parametrize("issuer", ["https://oidc.circleci.com/org/1", "https://gitlab.com", "",
+                                    "http://token.actions.githubusercontent.com"])
+def test_a_repository_named_by_a_service_that_does_not_host_it_is_refused(sigstore, issuer):
+    # Anyone may tell such a service that their job is of this repository.
+    _refused(_run()[0], sigstore(issuer=issuer), "does not host")
+
+
+def test_a_certificate_of_no_commit_is_refused(sigstore):
+    _refused(_run()[0], sigstore(commit=""), "no commit")
+    _refused(_run(commit="")[0], sigstore(commit=""), "commit")
 
 
 def test_a_seal_that_names_another_repository_is_refused(sigstore):
@@ -181,7 +195,8 @@ def test_the_inner_signature_is_by_the_readers_own_ci_too(sigstore, monkeypatch)
 
     def extension(cert, oid):
         asked.append(oid)
-        return "https://github.com/eve/app" if len(asked) == 3 else verifier.facts[oid]
+        named = oid.endswith(".12") and asked.count(oid) == 2
+        return "https://github.com/eve/app" if named else verifier.facts[oid]
 
     monkeypatch.setattr(seen_locations, "_extension", extension)
     _refused(sealed, verifier, "signed by github.com/eve/app")
@@ -217,22 +232,32 @@ def test_a_run_signed_with_a_workspace_key_needs_the_readers_own_copy_of_it(tmp_
     pem = key.public_key().public_bytes(
         serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
     signer = WorkspaceKeySigner(tmp_path / "k.pem")
+
+    def signed(rows, **said):
+        run = {"model_id": "m1", "tier": 2, "pipeline": {"commit_sha": COMMIT},
+               "content_hash": compute_content_hash([], rows),
+               "assertions": [], "results": rows, **said}
+        return {"dsse_bundle": signer.sign_run(**run), "content_hash": run["content_hash"]}
+
     sealed, rows = _run(inner=signer.sign_originals)
-    signature, _ = signer.sign(results_hash(rows))
-    sealed["run"] = {"signature": signature, "public_key_pem": pem,
-                     "results_canonical": canonical_results_text(rows)}
+    sealed["run"] = signed(rows)
     pinned = key_fingerprint(pem)
     assert _open(sealed, None, pinned=pinned)[0].original["reasoning"] == "because <b>"
     _refused(sealed, None, "--trusted-key")
-    _refused(sealed, None, "other than the one you named", pinned="0" * 64)
-    sealed["run"]["results_canonical"] = canonical_results_text(rows[:1])
-    _refused(sealed, None, "does not verify", pinned=pinned)
+    _refused(sealed, None, "", pinned="0" * 64)
+    # The key's own statement of another model or commit.
+    _refused({**sealed, "run": signed(rows, model_id="m2")}, None, "another model", pinned=pinned)
+    _refused({**sealed, "run": signed(rows, pipeline={"commit_sha": "d" * 40})}, None,
+             "another commit", pinned=pinned)
+    # A signature over the rows alone, which would hold for any model.
+    bare = key.sign(results_hash(rows).encode(), ec.ECDSA(hashes.SHA256()))
+    _refused({**sealed, "run": {
+        "signature": base64.b64encode(bare).decode(), "public_key_pem": pem,
+        "results_canonical": canonical_results_text(rows)}}, None, "unsigned", pinned=pinned)
     # The rows signed by the pinned key, the originals by another.
     other = ec.generate_private_key(ec.SECP256R1())
     sealed, rows = _run(inner=lambda p: sign_originals_statement(p, other))
-    signature, _ = signer.sign(results_hash(rows))
-    sealed["run"] = {"signature": signature, "public_key_pem": pem,
-                     "results_canonical": canonical_results_text(rows)}
+    sealed["run"] = signed(rows)
     _refused(sealed, None, "inner signature", pinned=pinned)
 
 

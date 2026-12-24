@@ -306,9 +306,12 @@ def agent_line(name: str, env: dict[str, str] | None = None) -> tuple[str, str]:
 
 # --- the report's signature ------------------------------------------------------
 
+_OID_ISSUER = "1.3.6.1.4.1.57264.1.8"
 _OID_SOURCE_REPO_URI = "1.3.6.1.4.1.57264.1.12"
 _OID_SOURCE_REPO_DIGEST = "1.3.6.1.4.1.57264.1.13"
 _OID_SOURCE_REPO_REF = "1.3.6.1.4.1.57264.1.14"
+#: The one issuer that hosts repositories under another name than its own.
+_GITHUB_ISSUER_HOST = "token.actions.githubusercontent.com"
 
 
 def same_ref(signed: str, said: str) -> bool:
@@ -335,6 +338,39 @@ def _extension(cert: Any, oid: str) -> str:
 def _repo_of(uri: str) -> str:
     text = uri.split("://", 1)[-1].strip("/")
     return text[:-4].lower() if text.endswith(".git") else text.lower()
+
+
+def issuer_hosts(issuer: str, repo_uri: str) -> bool:
+    """Whether the service that vouched for a CI identity is the one that
+    hosts the repository it names. Any other service only repeats what its
+    own user told it about a repository."""
+    scheme, _, rest = issuer.partition("://")
+    host = rest.split("/", 1)[0].lower()
+    named = _repo_of(repo_uri).split("/", 1)[0]
+    if scheme.lower() != "https" or not host or not named:
+        return False
+    return named == ("github.com" if host == _GITHUB_ISSUER_HOST else host)
+
+
+def certified_repo(cert: Any) -> str:
+    """The repository a certificate names, host and all."""
+    return _repo_of(_extension(cert, _OID_SOURCE_REPO_URI))
+
+
+def certificate_problem(cert: Any, *, commit: str, repo: str | None = None) -> str:
+    """Why a certificate does not show that ``repo``'s own CI (host and all;
+    any repository's, where ``None``) signed at ``commit``, or ``""``."""
+    uri = _extension(cert, _OID_SOURCE_REPO_URI)
+    signer = _repo_of(uri)
+    wanted = signer if repo is None else _repo_of(repo)
+    if not signer or signer != wanted:
+        return f"signed by {signer or 'no repository'}, not by {wanted or 'a named repository'}"
+    if not issuer_hosts(_extension(cert, _OID_ISSUER), uri):
+        return "signed through a CI service that does not host the repository it names"
+    at = _extension(cert, _OID_SOURCE_REPO_DIGEST).lower()
+    if not at or at != commit.lower():
+        return "signed at another commit" if at else "signed at no commit"
+    return ""
 
 
 def signature_problem(bundle_json: str, body: dict[str, Any], verifier: Any = None) -> str:
@@ -368,17 +404,16 @@ def signature_problem(bundle_json: str, body: dict[str, Any], verifier: Any = No
     if digest not in digests:
         return "the signature is over another body"
     cert = bundle.signing_certificate
-    if _extension(cert, _OID_SOURCE_REPO_DIGEST).lower() != str(body.get("commit", "")).lower():
-        return "signed at another commit"
-    if _repo_of(_extension(cert, _OID_SOURCE_REPO_URI)) != str(body.get("repo", "")).lower():
-        return "signed by another repository"
+    problem = certificate_problem(cert, repo=str(body.get("repo") or ""),
+                                  commit=str(body.get("commit") or ""))
+    if problem:
+        return problem
     if not same_ref(_extension(cert, _OID_SOURCE_REPO_REF), str(body.get("ref", ""))):
         return "signed on another branch"
     return ""
 
 
 __all__ = ["AGENTS_FILE", "Agent", "LocationsError", "agent_line", "as_reported",
-           "associated_data",
+           "associated_data", "certificate_problem", "certified_repo", "issuer_hosts",
            "load_agent_key", "open_sealed", "padded_size", "parse_roster", "roster_line",
-           "same_ref", "seal",
-           "signature_problem", "unit_order"]
+           "same_ref", "seal", "signature_problem", "unit_order"]

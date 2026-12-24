@@ -880,7 +880,8 @@ def test_signature_problem_refuses_what_is_not_cis_report():
 
 
 @pytest.mark.parametrize("part, said, why", [
-    ("commit", "d" * 40, "another commit"), ("repo", "github.com/a/c", "another repository"),
+    ("commit", "d" * 40, "another commit"),
+    ("repo", "github.com/a/c", "signed by github.com/a/b, not by github.com/a/c"),
     ("ref", "refs/heads/main", "another branch"), ("ref", "", "another branch"),
     ("ref", "y", "another branch"), ("ref", "x", ""), ("ref", "refs/heads/x", "")])
 def test_a_report_is_cis_only_for_the_commit_repository_and_ref_certified(
@@ -897,9 +898,42 @@ def test_a_report_is_cis_only_for_the_commit_repository_and_ref_certified(
     monkeypatch.setattr(Bundle, "from_json", lambda text: SimpleNamespace(
         signing_certificate=None))
     monkeypatch.setattr(L, "_extension", lambda cert, oid: {
+        ".8": "https://token.actions.githubusercontent.com",
         "12": "https://github.com/a/b", "13": "c" * 40, "14": "refs/heads/x"}[oid[-2:]])
     verifier = SimpleNamespace(verify_dsse=lambda bundle, policy: ("", payload))
     got = L.signature_problem("signed", body, verifier)
+    assert (why in got) if why else got == ""
+
+
+@pytest.mark.parametrize("cert, said, why", [
+    ({}, {}, ""),
+    ({"issuer": "https://gitlab.example.org", "repo": "https://gitlab.example.org/a/b"},
+     {"repo": "https://gitlab.example.org/a/b.git"}, ""),
+    ({"repo": "https://github.com/ACME/app"}, {}, ""),
+    # A service that hosts no repository names one its own user typed.
+    ({"issuer": "https://oidc.circleci.com/org/1"}, {}, "does not host"),
+    ({"issuer": "https://gitlab.com"}, {}, "does not host"),
+    ({"repo": "https://token.actions.githubusercontent.com/acme/app"},
+     {"repo": "token.actions.githubusercontent.com/acme/app"}, "does not host"),
+    ({"issuer": "http://token.actions.githubusercontent.com"}, {}, "does not host"),
+    ({"issuer": "https://github.com"}, {}, ""),
+    ({"issuer": "https://github.com.evil.test"}, {}, "does not host"),
+    ({"issuer": "https://github.com@evil.test"}, {}, "does not host"),
+    ({"issuer": ""}, {}, "does not host"),
+    ({"repo": ""}, {}, "signed by no repository"),
+    ({"repo": "https://github.com/eve/app"}, {}, "signed by github.com/eve/app"),
+    ({"commit": "d" * 40}, {}, "another commit"),
+    ({"commit": ""}, {}, "no commit"),
+    ({"commit": ""}, {"commit": ""}, "no commit"),
+    ({}, {"commit": ""}, "another commit"),
+    ({}, {"repo": None}, ""),
+    ({"issuer": "https://oidc.circleci.com/org/1"}, {"repo": None}, "does not host"),
+])
+def test_a_certificate_speaks_for_a_repository_its_issuer_hosts_at_a_commit(cert, said, why):
+    from ._ci_signing import COMMIT, REPO, ci_certificate
+
+    got = L.certificate_problem(ci_certificate(**cert), **{
+        "repo": REPO, "commit": COMMIT, **said})
     assert (why in got) if why else got == ""
 
 

@@ -9,6 +9,10 @@ evidence for the subject its approval names, with the text it had then.
 the package files the assertion under, and that subject's text in the
 package. A difference is not a failure of the evidence: controls are merged
 and refined. It is said, so that nobody reads the filing as the customer's.
+
+:func:`shown_problem` compares what a package shows of a run with what that
+run signed. There a difference is a failure: the copy is the server's word,
+and only the statement is the customer's.
 """
 
 from __future__ import annotations
@@ -70,6 +74,69 @@ def rows(predicate: Any) -> tuple[list, list]:
                  if isinstance(held.get(k), list) else [] for k in ("assertions", "results"))
 
 
+#: What a shown row must say exactly as signed: which check it is of, how it
+#: ended, and whether it ran.
+_EXACT = ("assertion_id", "tier", "result", "not_run")
+#: What a shown row may leave out, never change.
+_TEXT = ("details", "reasoning", "reviewer", "provenance", "original")
+_PIPELINE = ("provider", "run_id", "run_url", "commit_sha", "branch", "source_digest")
+
+
+def _same(shown: Any, signed: Any) -> bool:
+    """Equal, an empty value and an absent one alike; ``True`` is not 1."""
+    return (not shown and not signed) or (type(shown) is type(signed) and shown == signed)
+
+
+def shown_problem(predicate: Any, *, model_id: Any, results: Any, pipeline: Any = None) -> str:
+    """How a run a package shows differs from the one its verified statement
+    signs, or ``""``: another model's, a row changed, added, left out or
+    moved, or another pipeline (compared where one is given)."""
+    if not isinstance(predicate, dict) or not model_id or predicate.get("model_id") != model_id:
+        return "it signs a run of another model"
+    signed = rows(predicate)[1]
+    if not isinstance(results, list) or len(results) != len(signed):
+        shown = len(results) if isinstance(results, list) else 0
+        return f"it signs {len(signed)} result(s), and {shown} are shown"
+    for said, held in zip(results, signed):
+        if not isinstance(said, dict) or not all(
+                _same(said.get(k), held.get(k)) for k in _EXACT):
+            return f"the result shown for {held.get('assertion_id')} is not the one it signs"
+        for k in _TEXT:
+            if said.get(k) and not _same(said.get(k), held.get(k)):
+                return f"the {k} shown for {held.get('assertion_id')} is not what it signs"
+    if pipeline is not None:
+        ran = predicate.get("pipeline")
+        ran = ran if isinstance(ran, dict) else {}
+        for k in _PIPELINE:
+            if not isinstance(pipeline, dict) or not _same(pipeline.get(k), ran.get(k)):
+                return f"the pipeline's {k} shown is not the one it signs"
+    return ""
+
+
+_FLAT = ("assertions_by_control", "assertions_by_assumption", "assertions_by_functional_test")
+
+
+def copies_problem(pkg: dict, results: Any) -> str:
+    """Where a package repeats a run's result beside an assertion, whether
+    the copy is another than the ``results`` it shows, or ``""``."""
+    held: dict[str, list] = {}
+    for r in (r for r in (results if isinstance(results, list) else []) if isinstance(r, dict)):
+        held.setdefault(str(r.get("assertion_id")), []).append(r)
+    filed = [s.get("assertions") for k in _SECTIONS if isinstance(pkg.get(k), list)
+             for s in pkg[k] if isinstance(s, dict)]
+    filed += [v for k in _FLAT if isinstance(pkg.get(k), dict) for v in pkg[k].values()]
+    for a in (a for some in filed if isinstance(some, list) for a in some):
+        copies = a.get("results") if isinstance(a, dict) else None
+        if not isinstance(copies, list):
+            continue
+        own = held.get(str(a.get("id")), [])
+        if len(copies) != len(own) or not all(
+                isinstance(c, dict) and all(_same(v, o.get(k)) for k, v in c.items())
+                for c, o in zip(copies, own)):
+            return f"the result filed beside {a.get('id')} is not its run's"
+    return ""
+
+
 def _content(a: dict) -> tuple:
     params = a.get("params") if isinstance(a.get("params"), dict) else {}
     return (a.get("type"), a.get("description") or "",
@@ -117,4 +184,4 @@ def check(pkg: Any, predicates: Iterable[Any]) -> Optional[Report]:
     return report
 
 
-__all__ = ["Filed", "Report", "check", "rows"]
+__all__ = ["Filed", "Report", "check", "copies_problem", "rows", "shown_problem"]

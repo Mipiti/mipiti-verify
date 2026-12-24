@@ -269,9 +269,9 @@ A signed audit package (PDF or JSON) carries the following per-row evidence:
 | `content_integrity.results_hash` | SHA-256 over the canonical `verification_run.results` payload | Bound to the bundle's in-toto Subject digest via `bundle_bind_hash` |
 | `content_integrity.bundle_bind_hash` | Explicit hash the verifier compares to the bundle's Subject digest (no rehashing on either side) | Pinned by `bundle_bind_signature` (platform key) |
 | `content_integrity.bundle_bind_signature` | Platform ECDSA signature over `bundle_bind_hash` | Platform JWKS key (verifies independently of bundle) |
-| `content_integrity.signature` + `public_key_pem` | Workspace-ECDSA signature over the row's content (when key_source is `workspace`) | Customer's workspace ECDSA key |
-| `content_integrity.dsse_bundle` | Self-contained customer-keyed DSSE / in-toto attestation, signed offline with the customer's own ECDSA P-256 key (when key_source is `customer_dsse`) | Customer's own key, pinned out-of-band by fingerprint |
-| `content_integrity.key_source` | One of `sigstore` / `platform` / `workspace` / `customer_dsse` / `unverifiable_orphan` / `legacy` | Tells the verifier which trust anchor to use for this row |
+| `content_integrity.signature` + `public_key_pem` | Mipiti's own signature over `results_hash` (when key_source is `platform`) | Platform key: it says the row is as Mipiti stored it, not whose run it is |
+| `content_integrity.dsse_bundle` | Self-contained customer-keyed DSSE / in-toto attestation, signed offline with the customer's own ECDSA P-256 key (`--customer-key` or `--workspace-signing-key`; when key_source is `customer_dsse`) | Customer's own key, pinned out-of-band |
+| `content_integrity.key_source` | One of `sigstore` / `platform` / `customer_dsse` / `workspace` / `unverifiable_orphan` / `legacy` | Tells the verifier which trust anchor to use for this row. `workspace` is a signature over the results alone, which names neither the model nor the pipeline: the audit refuses it, and the run is made again |
 
 ### Run-level provenance (`contributing_runs` + `provenance_health`)
 
@@ -281,6 +281,8 @@ Verification state in a report accumulates across (often partial) CI runs — ea
 - `provenance_health` — the producer's own coverage disclosure (assertions run-covered vs. manifest-only, per-run key/serialization limitations, warnings). Rendered as a panel in `--full` output; the default summary surfaces its warnings in the Caveats section and reports the agreement/disagreement outcome of the auditor-side cross-check. The per-run verification is the independent auditor-side check in both modes.
 
 The verifier checks each run independently: SHA-256 recomputed over the exact `results_canonical` bytes against `results_hash`, the signature over the hash with the run's key (embedded PEM or JWKS lookup by fingerprint), and the per-run Sigstore bundle when present. Each run is reported as `VERIFIED`, `UNRESOLVED KEY`, `UNVERIFIABLE SERIALIZATION`, `TAMPER-MISMATCH`, or `UNSIGNED`. A run whose `content_integrity` declares `unverifiable_serialization` (signed material exists but the signed bytes can no longer be re-derived; the serialization predates canonical freezing) is a coverage limitation — reported distinctly from a hash mismatch and never treated as tampering. A genuine mismatch over present `results_canonical` fails the audit.
+
+Where the customer's side signed a run (a Sigstore bundle, or a customer-signed statement), the model, the pipeline and the results the package shows for it are held to what that statement says, for the latest run and for each contributing one: a result changed, added, left out or moved fails the audit, whatever hashes and signatures of its own the platform made over the change. A `verified` package therefore shows what the customer's CI signed.
 
 ### Group decisions and what each rests on (`objective_judgements`)
 
@@ -321,18 +323,20 @@ A record that disagrees with itself, or with the status its control was served, 
 | **Rekor inclusion proof** | Rekor public log Merkle root | Inclusion proof can't be reconstructed | Off-log signing (impersonation outside the public transparency log) |
 | **Bundle bind** | `bundle_bind_hash` ↔ bundle in-toto Subject digest (compared directly, no rehashing) | Subject digest doesn't equal `bundle_bind_hash` | Bundle/envelope swap (a real bundle paired with a different envelope's content) |
 | **Bundle-bind signature** | Platform JWKS key (resolved via PDF outer-sig pubkey, `--platform-pubkey`, or envelope `public_key_pem`) | Signature invalid or no key resolvable | Tampering with `bundle_bind_hash` after the platform signed it |
-| **Content-integrity signature** | Workspace ECDSA key embedded in envelope `public_key_pem` | Signature doesn't verify against embedded key | Tampering with `verification_run.results` for workspace-keyed rows |
-| **Customer-keyed DSSE** (when key_source is `customer_dsse`) | The DSSE PAE over the customer-signed in-toto Statement, verified against the auditor-pinned customer public key (`--expected-customer-key`) | DSSE signature invalid, subject digest doesn't bind to the report content hash, or the signing key's fingerprint doesn't match the pinned key | Forgery of the customer-CI-side evidence in air-gapped / non-Sigstore CI; vendor substitution of the signing key |
+| **Content-integrity signature** | Platform key (envelope `public_key_pem`, or JWKS) | Signature doesn't verify | Tampering with `verification_run.results` after Mipiti stored them |
+| **Shown as signed** | The customer-signed statement of each run (Sigstore bundle or customer DSSE) | The model, pipeline or a result shown for a run is not the one its statement signs | A compromised Mipiti showing a pass where the customer's CI signed a fail, or one model's run as another's |
+| **Certificate's host** (Sigstore) | The issuer and the source repository and commit in the Fulcio certificate | The CI service that issued the token does not host the repository the certificate names, or the certificate names no commit or another one than the run | Another CI service's certificate naming a repository it does not host |
+| **Customer-keyed DSSE** (when key_source is `customer_dsse`) | The DSSE PAE over the customer-signed in-toto Statement, verified against the auditor-pinned customer public key (`--expected-customer-key` or `--expected-workspace-key`) | DSSE signature invalid, subject digest doesn't bind to the report content hash, or the signing key's fingerprint doesn't match the pinned key | Forgery of the customer-CI-side evidence in air-gapped / non-Sigstore CI; vendor substitution of the signing key |
 | **Identity policy** (when pinned via `--expected-ci-identity`) | Auditor's out-of-band knowledge of the customer's CI workflow | Bundle's Fulcio SAN doesn't equal the pin (or issuer doesn't equal `--expected-issuer`) | Compromised-Mipiti forgery: a real bundle minted under an attacker's CI identity passes Sigstore but fails the pin |
-| **Workspace key pin** (when `--expected-workspace-key`) | Auditor's out-of-band knowledge of the customer's workspace key | Recomputed fingerprint of the public key actually used for verification doesn't match the pin | Forged-key attack: an attacker-held key with `claimed_fp` set to the customer's known fp |
-| **Workspace post-quantum pin** (when `--expected-workspace-pq-key`) | Auditor's out-of-band knowledge of the workspace's ML-DSA-87 companion | A run in the package (workspace-signed, keyless or notarized) carries no ML-DSA-87 signature by the pinned companion over its results hash (over its PAE for a DSSE bundle), or one that does not verify | A forgery needing only a break of ECDSA, keyless runs included; a removed ML-DSA-87 signature |
+| **Customer key pin** (when `--expected-customer-key` or `--expected-workspace-key`) | Auditor's out-of-band knowledge of the key the customer registered | A run in the package is signed by another key, or by none the auditor pinned | Forged-key attack: a run signed with an attacker-held key, or one only Mipiti vouches for |
+| **Workspace post-quantum pin** (when `--expected-workspace-pq-key`) | Auditor's out-of-band knowledge of the workspace's ML-DSA-87 companion | A run in the package (keyless, customer-signed or notarized) carries no ML-DSA-87 signature by the pinned companion over its results hash (over its PAE for a DSSE bundle), or one that does not verify | A forgery needing only a break of ECDSA, keyless runs included; a removed ML-DSA-87 signature |
 | **Predicate pins** (when `--expected-model-id` / `--expected-commit-sha`) | Bundle's signed in-toto predicate | Predicate fields don't equal the pins | Replay of an older verification run; cross-model substitution |
 
 ### What's signed vs. what's only present
 
 - **Signed by Fulcio** (provable identity): bundle DSSE payload (per-tier verification statement, including assertion specs and verdicts).
 - **Signed by platform JWKS key**: `bundle_bind_signature` (platform's attestation that this `bundle_bind_hash` came out of an authorized Mipiti instance).
-- **Signed by workspace key**: `content_integrity.signature` over `results_hash` for workspace-keyed rows (ECDSA P-256 with SHA-256 over the `sha256:<hex>` string itself), and, where the workspace has a post-quantum companion, `content_integrity.post_quantum.signature`: ML-DSA-87 over the same string.
+- **Signed by the customer's own key** (`customer_dsse` rows): the same per-tier verification statement, in `content_integrity.dsse_bundle` (ECDSA P-256 over its DSSE PAE), and, where the workspace has a post-quantum companion, ML-DSA-87 by the companion over the same PAE.
 - **Recorded in Rekor**: every Sigstore bundle (publicly auditable, immutable transparency log): its signature, hashes and certificate, not its payload. The certificate names the repository, workflow, ref, commit and run; see [What the public log shows](#attestation-sigstore).
 - **Not signed**: the package's outer JSON metadata (`generated_at`, `model.title`, etc.) — those are unsigned and forgeable. The verifier never reads pin-relevant values from outer metadata.
 
@@ -343,10 +347,12 @@ Pins are **out-of-band knowledge** the auditor brings to the verification: they'
 - `--expected-ci-identity '<SAN>'` — pin the workflow identity. SAN format: `https://github.com/Org/Repo/.github/workflows/<file>.yml@<git-ref>`. Source the value from the customer's release docs / security policy, never from the bundle itself.
 - `--ci-identity-from-env` — auto-derive from `GITHUB_WORKFLOW_REF` when running `audit` inside CI for the same workflow that generated the report.
 - `--expected-issuer` — pin the OIDC issuer. Required for self-hosted GitHub Enterprise / GitLab; auto-derived from SAN prefix for github.com / gitlab.com.
-- `--expected-workspace-key '<fp>'` — pin the workspace ECDSA key fingerprint (SHA-256 hex of DER SubjectPublicKeyInfo).
+- `--expected-workspace-key '<fp>'` — pin the customer's registered ECDSA key by its fingerprint (SHA-256 hex of DER SubjectPublicKeyInfo), what `--expected-customer-key` pins by its file. Either is enough; two that name different keys are a usage error.
 - `--expected-workspace-pq-key '<fp>'`: pin the fingerprint of the workspace's ML-DSA-87 companion (SHA-256 hex of the raw public key). With it, every run in the package must carry a verifying ML-DSA-87 signature by that companion over its results hash (over the PAE for a customer DSSE bundle), keyless runs included; a stripped one fails. The signature, not the package's unsigned workspace fields, is what ties a run to the pinned workspace.
-- `--expected-customer-key '<path-to-pubkey.pem>'` — pin the customer's public key (PEM) for the customer-keyed offline DSSE path. The verifier requires the SHA-256 fingerprint of this key's DER SubjectPublicKeyInfo to equal the key that actually signed the bundle. Source the public key from the customer out-of-band, never from the envelope. Required whenever the package carries a `customer_dsse` envelope — without it, the audit fails closed.
-- `--expected-model-id`, `--expected-commit-sha` — pin predicate fields signed inside the bundle. For `customer_dsse`, `--expected-customer-key` is the analogue of a SAN pin: it makes the predicate pins meaningful (the predicate is signed by the customer's own key), so predicate pins may be used together with it without `--expected-ci-identity`.
+- `--expected-customer-key '<path-to-pubkey.pem>'` — pin the customer's public key (PEM) for the customer-keyed offline DSSE path. The verifier requires the SHA-256 fingerprint of this key's DER SubjectPublicKeyInfo to equal the key that actually signed the bundle. Source the public key from the customer out-of-band, never from the envelope. This or `--expected-workspace-key` is required whenever the package carries a `customer_dsse` run: without the key pinned, the audit fails closed.
+- `--expected-model-id`, `--expected-commit-sha` — pin predicate fields signed inside the bundle. They need `--expected-ci-identity` or the key pinned beside them, which says whose statement counts.
+
+Once an identity is pinned, **every** run the package shows, the latest and each contributing one, must be signed by a pinned identity: a keyless run by the pinned CI identity, a run signed with the customer's key by the pinned key. A run only Mipiti vouches for fails. A package holding both kinds of run is audited with both pins.
 
 The verifier emits a "Trust contract" summary block in every audit — immediately after the verdict in the default summary, at the end of the `--full` listing — naming which pins were enforced and which were skipped, so an auditor can see at a glance what their command actually checked.
 
@@ -356,7 +362,10 @@ The verifier exits non-zero on any of:
 
 - Cryptographic check fails (bundle signature, Rekor proof, bundle-bind, content-integrity sig).
 - Identity pin set but bundle's SAN/issuer doesn't match.
-- Workspace key pin set but the recomputed fingerprint doesn't match.
+- An identity pinned and a run in the package, latest or contributing, signed by no pinned one.
+- A run's model, pipeline or results shown otherwise than its statement signs them.
+- A certificate whose issuer does not host the repository it names, or that names no commit.
+- A run signed over its results alone (`key_source` `workspace`).
 - Predicate pin set but the bundle's predicate field doesn't match.
 - Bundle-bind signature present but no platform key resolvable (would be silent skip otherwise).
 - Document signature on the PDF/HTML body is missing or invalid.
@@ -373,9 +382,8 @@ Every published audit can be re-checked offline using only:
 
 - The Sigstore TUF root (cacheable; pinnable via `--sigstore-trust-config <path>`).
 - The Mipiti instance's JWKS (`/.well-known/jwks`; pinnable via `--platform-pubkey <pem>` for fully offline runs, with `--platform-pq-pubkey <key>` for its ML-DSA-87 companion).
-- The customer's workspace key fingerprint (auditor's out-of-band knowledge).
 - The customer's CI workflow identity (auditor's out-of-band knowledge).
-- For the customer-keyed offline DSSE path: the customer's public key, pinned out-of-band by the auditor via `--expected-customer-key`.
+- For runs signed with the customer's own key: that key, pinned out-of-band by the auditor as a file (`--expected-customer-key`) or a fingerprint (`--expected-workspace-key`).
 - For the certificates and proofs of analysis decisions: Apalache 0.62.4 (on Java 21) and `tlapm` 3edc73c with Z3 5.3.0, installed or in the pinned tools image, run on the texts the package carries.
 
 No live Mipiti API access is required at audit time. The verifier produces the same verdict on the same input regardless of network reachability to api.mipiti.io.
@@ -393,7 +401,7 @@ mipiti-verify run tm-abc123 \
   --customer-key-passphrase "$KEY_PASSPHRASE"   # omit for an unencrypted key
 ```
 
-`--customer-key` (env: `MIPITI_CUSTOMER_SIGNING_KEY`; passphrase env: `MIPITI_CUSTOMER_SIGNING_KEY_PASSPHRASE`) builds a standard in-toto Statement (same shape as the Sigstore path — assertion specs + verdicts in the predicate), computes the DSSE Pre-Authentication Encoding, and signs it with the customer's key. No Fulcio, no Rekor, no network at sign time. When supplied, this path is preferred over Sigstore. Combine with `--require-attestation` to fail the run if signing did not occur.
+`--customer-key` (env: `MIPITI_CUSTOMER_SIGNING_KEY`; passphrase env: `MIPITI_CUSTOMER_SIGNING_KEY_PASSPHRASE`) builds a standard in-toto Statement (same shape as the Sigstore path — assertion specs + verdicts in the predicate), computes the DSSE Pre-Authentication Encoding, and signs it with the customer's key. No Fulcio, no Rekor, no network at sign time. When supplied, this path is preferred over Sigstore. `--workspace-signing-key` (env: `MIPITI_WORKSPACE_SIGNING_KEY`) signs the same statement in the same form with the same registered key, and is used only where there is no OIDC token, or with `--signing-prefer workspace`. Combine with `--require-attestation` to fail the run if signing did not occur.
 
 **Auditor side (`mipiti-verify audit`).** Obtain the customer's public key out-of-band (release docs / security policy) and pin it:
 
@@ -403,7 +411,7 @@ mipiti-verify audit report.json \
   --expected-model-id tm-abc123        # optional predicate pins, now meaningful
 ```
 
-The verifier reconstructs the DSSE PAE from the embedded payload, checks the signature, requires the SHA-256 fingerprint of the pinned key's DER SubjectPublicKeyInfo to equal the key that actually signed the bundle (the vendor-independence gate — a swapped key fails here), and binds the Statement subject digest to the report's content hash. Entirely offline. If the package carries a `customer_dsse` envelope but `--expected-customer-key` is not supplied, the audit fails closed and says so — the embedded PEM is never silently trusted.
+The verifier reconstructs the DSSE PAE from the embedded payload, checks the signature, requires the SHA-256 fingerprint of the pinned key's DER SubjectPublicKeyInfo to equal the key that actually signed the bundle (the vendor-independence gate — a swapped key fails here), and binds the Statement subject digest to the report's content hash. Entirely offline. If the package carries a `customer_dsse` envelope and neither `--expected-customer-key` nor `--expected-workspace-key` is supplied, the audit fails closed and says so — the embedded PEM is never silently trusted.
 
 For this path the vendor-independence property holds without caveat: the auditor verifies the chain from the envelope bytes plus a fingerprint pinned **from the customer**. Mipiti is pure transport — it holds no customer private key and cannot substitute the key without failing the fingerprint gate. Revocation is out-of-band (the customer tells auditors to stop trusting a fingerprint), the same as any pinned key.
 
@@ -416,7 +424,7 @@ openssl genpkey -algorithm ML-DSA-87 -out workspace-pq.pem
 openssl pkey -in workspace-pq.pem -pubout -out workspace-pq.pub.pem
 ```
 
-Pass the private half with `--workspace-pq-signing-key` (env: `MIPITI_WORKSPACE_PQ_SIGNING_KEY`; action input `workspace-pq-signing-key`): the PEM file's path, or the PEM text itself (see "A private key held as a CI secret"). Every submission then also carries an ML-DSA-87 signature by the companion: over the results-hash string for a workspace signature, over the DSSE PAE for a customer bundle, and over the run's results-hash string (`sha256:<hex>` of the rows as submitted) for a keyless (Sigstore) run. Once a workspace registers a companion, it accepts **every** run only with that signature, keyless runs included, so a break of ECDSA alone forges no run's contents. The companion accompanies an attestation and is never one by itself: with no workspace key, customer key or OIDC token, `mipiti-verify run` refuses it.
+Pass the private half with `--workspace-pq-signing-key` (env: `MIPITI_WORKSPACE_PQ_SIGNING_KEY`; action input `workspace-pq-signing-key`): the PEM file's path, or the PEM text itself (see "A private key held as a CI secret"). Every submission then also carries an ML-DSA-87 signature by the companion: over the DSSE PAE for a run signed with the workspace's or the customer's key, and over the run's results-hash string (`sha256:<hex>` of the rows as submitted) for a keyless (Sigstore) run. Once a workspace registers a companion, it accepts **every** run only with that signature, keyless runs included, so a break of ECDSA alone forges no run's contents. The companion accompanies an attestation and is never one by itself: with no workspace key, customer key or OIDC token, `mipiti-verify run` refuses it.
 
 Sigstore still proves the CI identity of a keyless run, and that proof is classical: the public Sigstore instance certifies ECDSA P-256 keys only (its ML-DSA support is still experimental). The companion is what makes the run's contents survive a break of ECDSA.
 
@@ -1038,7 +1046,7 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 | `base-url` | No | `https://api.mipiti.io` | API base URL |
 | `sigstore-tuf-url` | No | `""` | Custom Sigstore TUF root URL for private deployments (default public `sigstore.dev`) |
 | `sigstore-trust-config` | No | `""` | Path to a pre-downloaded Sigstore ClientTrustConfig JSON for fully air-gapped CI (skips all TUF fetches) |
-| `workspace-signing-key` | No | `""` | PEM ECDSA P-256 private key for workspace-attested submission, its text (a secret as held) or a file's path. Used when no OIDC token is available (Jenkins, Buildkite, self-managed GitLab without ID tokens) or when `signing-prefer=workspace` |
+| `workspace-signing-key` | No | `""` | The workspace's PEM ECDSA P-256 private key, its text (a secret as held) or a file's path: it signs the run's statement offline. Used when no OIDC token is available (Jenkins, Buildkite, self-managed GitLab without ID tokens) or when `signing-prefer=workspace` |
 | `workspace-pq-signing-key` | No | `""` | The workspace's post-quantum companion, a PEM ML-DSA-87 private key (its text or a file's path), or a key held in a key service (`awskms:`, `gcpkms:`, `vault-transit:`; see "Holding the companion in a key service"): every attested submission (workspace key, customer key or keyless) also carries an ML-DSA-87 signature by it |
 | `signing-prefer` | No | `sigstore` | When both an OIDC token and a workspace key are available, prefer this signer (`sigstore` or `workspace`) |
 | `require-attestation` | No | `false` | Fail the run when no attestation is produced. Default behaviour is to log a warning and submit unsigned when both Sigstore and workspace-ECDSA signing are unavailable; set to `true` for security-sensitive CI gates that should fail-close on missing attestation |

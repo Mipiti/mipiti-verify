@@ -6,7 +6,7 @@
 (* reader's public key. It holds no signing key of the repository's CI, no *)
 (* reader's private key and no approver's key.                             *)
 (*                                                                         *)
-(* Seven views, each its own specification over one variable:              *)
+(* Nine views, each its own specification over one variable:               *)
 (*                                                                         *)
 (*  - read: one result's original as `reading.open_sealed_run` opens it:   *)
 (*    the outer signature over the run's rows, the run key it commits to   *)
@@ -22,7 +22,11 @@
 (*  - reuse: whether CI takes a verdict the server kept instead of judging *)
 (*    again (`Runner._own_verdict`);                                       *)
 (*  - report: whether a report of the code a model has not seen is opened  *)
-(*    as CI's (`seen_locations.as_reported`, `signature_problem`).         *)
+(*    as CI's (`seen_locations.as_reported`, `signature_problem`);         *)
+(*  - show: whether what an audit package shows of a run is taken for what *)
+(*    the run signed (`evidence_ties.shown_problem`);                      *)
+(*  - certify: whether a certificate shows that a repository's own CI      *)
+(*    signed at a commit (`seen_locations.certificate_problem`).           *)
 (*                                                                         *)
 (* Who made a thing is the ground truth (`by`); what it says it is of (a   *)
 (* run, a result) is written by its maker. A signature verifies under a    *)
@@ -209,10 +213,49 @@ Opens(r) ==
     /\ r.model = r.wantModel \/ M("report_model_not_asked")
 
 (***************************************************************************)
+(* Showing a run. A package carries the statement a run signed, verified,  *)
+(* and beside it the server's own copy: whose model the run is of, and its *)
+(* rows in order. A row says which check it is of, how that ended, and the *)
+(* words of the answer, which a package may leave out (Unset).             *)
+(***************************************************************************)
+RowOf == [check : Values, result : Values, words : Values]
+RowLists == UNION {[S -> RowOf] : S \in {{}, {"first"}, {"first", "second"}}}
+ShowSpace == [model : Values, rows : RowLists, ofModel : Values, signed : RowLists]
+
+TakenAsSigned(p) ==
+    /\ p.model = p.ofModel \/ M("shown_model_unchecked")
+    /\ DOMAIN p.rows = DOMAIN p.signed \/ M("shown_count_unchecked")
+    /\ \A i \in DOMAIN p.rows \cap DOMAIN p.signed :
+        /\ p.rows[i].check = p.signed[i].check \/ M("shown_check_unchecked")
+        /\ p.rows[i].result = p.signed[i].result \/ M("shown_result_unchecked")
+        /\ p.rows[i].words \in {Unset, p.signed[i].words} \/ M("shown_words_unchecked")
+
+(***************************************************************************)
+(* Reading a certificate. A certificate authority copies what a CI service *)
+(* says of a job: the repository and the commit. A service speaks the      *)
+(* truth of the repositories it hosts, and repeats whatever its own user   *)
+(* told it of any other. `by` and `at` are the ground truth: the           *)
+(* repository whose job signed, and its commit. `asked` and `said` are the *)
+(* repository the reader asks about and the commit the statement gives.    *)
+(***************************************************************************)
+Repos == [host : Values, name : Values]
+CertSpace ==
+    {c \in [issuer : Values, repo : Repos, commit : Values, by : Repos, at : Values,
+            asked : Repos, said : Values] :
+        c.issuer = c.repo.host =>
+            c.by = c.repo /\ (c.commit # Unset => c.at = c.commit)}
+
+Certifies(c) ==
+    /\ c.repo = c.asked \/ M("cert_repo_not_asked")
+    /\ c.issuer = c.repo.host \/ M("cert_issuer_unchecked")
+    /\ c.commit # Unset \/ M("cert_commit_absent")
+    /\ c.commit = c.said \/ M("cert_commit_not_said")
+
+(***************************************************************************)
 (* The specifications: no step changes what was received.                  *)
 (***************************************************************************)
-VARIABLES served, inner, text, grant, check, filing, verdict, report
-vars == <<served, inner, text, grant, check, filing, verdict, report>>
+VARIABLES served, inner, text, grant, check, filing, verdict, report, package, cert
+vars == <<served, inner, text, grant, check, filing, verdict, report, package, cert>>
 
 GenuineServed == [outBy |-> Own, outRun |-> Asked, commit |-> [by |-> Own, run |-> Asked],
                   named |-> Genuine, via |-> "run", key |-> [by |-> Own, run |-> Asked],
@@ -229,7 +272,13 @@ UnsetAnswer == [evidence |-> Unset, check |-> Unset, said |-> Unset]
 DefaultVerdict == [by |-> NoOne, over |-> UnsetAnswer, now |-> UnsetAnswer, reached |-> {}]
 DefaultReport == [by |-> Own, on |-> Unset, repo |-> Own, ref |-> Unset, model |-> Unset,
                   wantRef |-> Unset, wantModel |-> Unset]
-NoVerdictNorReport == verdict = DefaultVerdict /\ report = DefaultReport
+NoRows == [i \in {} |-> [check |-> Unset, result |-> Unset, words |-> Unset]]
+DefaultPackage == [model |-> Unset, rows |-> NoRows, ofModel |-> Unset, signed |-> NoRows]
+OwnRepo == [host |-> Unset, name |-> Unset]
+DefaultCert == [issuer |-> Unset, repo |-> OwnRepo, commit |-> Unset, by |-> OwnRepo,
+                at |-> Unset, asked |-> OwnRepo, said |-> Unset]
+NothingShown == package = DefaultPackage /\ cert = DefaultCert
+NoVerdictNorReport == verdict = DefaultVerdict /\ report = DefaultReport /\ NothingShown
 NothingRead == served = GenuineServed /\ inner = GenuineInner /\ text = Genuine
 
 Init_read ==
@@ -251,10 +300,18 @@ Init_file ==
     /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing \in FilingSpace
 Init_reuse ==
     /\ NothingRead /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing = DefaultFiling
-    /\ verdict \in VerdictSpace /\ report = DefaultReport
+    /\ verdict \in VerdictSpace /\ report = DefaultReport /\ NothingShown
 Init_report ==
     /\ NothingRead /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing = DefaultFiling
-    /\ verdict = DefaultVerdict /\ report \in ReportSpace
+    /\ verdict = DefaultVerdict /\ report \in ReportSpace /\ NothingShown
+Init_show ==
+    /\ NothingRead /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing = DefaultFiling
+    /\ verdict = DefaultVerdict /\ report = DefaultReport
+    /\ package \in ShowSpace /\ cert = DefaultCert
+Init_certify ==
+    /\ NothingRead /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing = DefaultFiling
+    /\ verdict = DefaultVerdict /\ report = DefaultReport
+    /\ package = DefaultPackage /\ cert \in CertSpace
 Next == UNCHANGED vars
 
 Spec_read  == Init_read  /\ [][Next]_vars
@@ -264,11 +321,14 @@ Spec_admit == Init_admit /\ [][Next]_vars
 Spec_file  == Init_file  /\ [][Next]_vars
 Spec_reuse == Init_reuse /\ [][Next]_vars
 Spec_report == Init_report /\ [][Next]_vars
+Spec_show == Init_show /\ [][Next]_vars
+Spec_certify == Init_certify /\ [][Next]_vars
 
 TypeOK ==
     /\ served \in ServedSpace /\ inner \in StatementSpace /\ text \in Texts
     /\ grant \in Grants /\ check \in Checks /\ filing \in FilingSpace
     /\ verdict \in VerdictSpace /\ report \in ReportSpace
+    /\ package \in ShowSpace /\ cert \in CertSpace
 
 (***************************************************************************)
 (* Properties.                                                             *)
@@ -322,6 +382,25 @@ OnlyAskedReportOpened ==
     Opens(report) => /\ report.by = Own /\ report.on = report.wantRef
                      /\ report.model = report.wantModel
 
+\* What a reader takes from a package is the run its signer performed: every
+\* result signed is there as it ended, nothing else is, and no words are put
+\* in its mouth.
+ShownAsSigned ==
+    TakenAsSigned(package) =>
+        /\ package.model = package.ofModel
+        /\ \A i \in DOMAIN package.signed :
+            /\ i \in DOMAIN package.rows
+            /\ package.rows[i].check = package.signed[i].check
+            /\ package.rows[i].result = package.signed[i].result
+        /\ \A i \in DOMAIN package.rows :
+            /\ i \in DOMAIN package.signed
+            /\ package.rows[i].words # Unset =>
+                package.rows[i].words = package.signed[i].words
+
+\* A certificate taken for a repository's is of a job of that repository, at
+\* the commit its statement gives.
+HostSpeaks == Certifies(cert) => cert.by = cert.asked /\ cert.at = cert.said
+
 (***************************************************************************)
 (* Witnesses: each must be reachable (TLC finds it violated).              *)
 (***************************************************************************)
@@ -349,4 +428,13 @@ WitReused == ~Reuses(verdict)
 WitJudgedAgain == ~(verdict.by = Own /\ verdict.over.evidence # verdict.now.evidence)
 \* A report is opened.
 WitOpened == ~Opens(report)
+\* A run is taken with its rows; and one whose words the package left out.
+WitTaken == ~(TakenAsSigned(package) /\ DOMAIN package.rows = {"first", "second"})
+WitWordless ==
+    ~(TakenAsSigned(package) /\ \E i \in DOMAIN package.rows :
+        package.rows[i].words # package.signed[i].words)
+\* A certificate is taken; and one whose issuer is told of another's
+\* repository exists, naming the repository asked about.
+WitCertified == ~Certifies(cert)
+WitClaimed == ~(cert.repo = cert.asked /\ cert.by # cert.asked)
 =============================================================================

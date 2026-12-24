@@ -87,6 +87,33 @@ LEMMA ReportLemma ==
         Opens(r) => r.by = Own /\ r.on = r.wantRef /\ r.model = r.wantModel
 BY DEF ReportSpace, Opens
 
+LEMMA ShowLemma ==
+    \A p \in ShowSpace : TakenAsSigned(p) =>
+        /\ p.model = p.ofModel
+        /\ \A i \in DOMAIN p.signed :
+            /\ i \in DOMAIN p.rows
+            /\ p.rows[i].check = p.signed[i].check
+            /\ p.rows[i].result = p.signed[i].result
+        /\ \A i \in DOMAIN p.rows :
+            /\ i \in DOMAIN p.signed
+            /\ p.rows[i].words # Unset => p.rows[i].words = p.signed[i].words
+BY DEF TakenAsSigned
+
+LEMMA CertifyLemma ==
+    \A c \in CertSpace : Certifies(c) => c.by = c.asked /\ c.at = c.said
+BY DEF CertSpace, Certifies
+
+LEMMA DefaultShownLemma == DefaultPackage \in ShowSpace /\ DefaultCert \in CertSpace
+<1>1. NoRows \in [{} -> RowOf]
+  BY DEF NoRows
+<1>2. NoRows \in RowLists
+  BY <1>1 DEF RowLists
+<1>3. DefaultPackage \in ShowSpace
+  BY <1>2, Domain DEF DefaultPackage, ShowSpace
+<1>4. DefaultCert \in CertSpace
+  BY Domain DEF DefaultCert, OwnRepo, CertSpace, Repos
+<1> QED BY <1>3, <1>4
+
 LEMMA DefaultServedLemma == DefaultVerdict \in VerdictSpace /\ DefaultReport \in ReportSpace
 <1>1. DefaultVerdict \in VerdictSpace
   BY Domain DEF DefaultVerdict, UnsetAnswer, VerdictSpace, Answers
@@ -107,10 +134,14 @@ Inv ==
     /\ OnlyAskedDecrypted /\ OnlyRunKeyPassedOn /\ ProvenAlone /\ ShownIsSigned
     /\ GenuineShown /\ OnlyListedGiven /\ OnlyApprovedRuns /\ AddedOnlyToTargets
     /\ AddedDecidesNothing /\ ConfirmedAsApproved /\ OnlyReachedReused /\ OnlyAskedReportOpened
+    /\ ShownAsSigned /\ HostSpeaks
+
+LEMMA ShownGives == TypeOK => ShownAsSigned /\ HostSpeaks
+BY ShowLemma, CertifyLemma DEF TypeOK, ShownAsSigned, HostSpeaks
 
 LEMMA TypeGives == TypeOK => Inv
 BY DecryptsLemma, PassesOnLemma, ProvesLemma, GenuineShownLemma, GivesLemma, AdmitLemma,
-   AddedLemma, AddedToLemma, FilingLemma, ReuseLemma, ReportLemma
+   AddedLemma, AddedToLemma, FilingLemma, ReuseLemma, ReportLemma, ShownGives
    DEF Inv, TypeOK, OnlyAskedDecrypted, OnlyRunKeyPassedOn, ProvenAlone, ShownIsSigned,
        Shows, OnlyListedGiven, OnlyApprovedRuns, AddedOnlyToTargets,
        AddedDecidesNothing, ConfirmedAsApproved, OnlyReachedReused, OnlyAskedReportOpened
@@ -119,22 +150,32 @@ LEMMA StepLemma == TypeOK /\ [Next]_vars => TypeOK'
 BY DEF TypeOK, Next, vars
 
 LEMMA ReadInit == Init_read => TypeOK
-BY DefaultLemma, DefaultServedLemma DEF Init_read, NoVerdictNorReport, TypeOK, ServedSpace, Served
+BY DefaultLemma, DefaultServedLemma, DefaultShownLemma
+   DEF Init_read, NoVerdictNorReport, NothingShown, TypeOK, ServedSpace, Served
 LEMMA ProveInit == Init_prove => TypeOK
-BY DefaultLemma, DefaultServedLemma, GenuineLemma DEF Init_prove, NoVerdictNorReport, TypeOK
+BY DefaultLemma, DefaultServedLemma, DefaultShownLemma, GenuineLemma
+   DEF Init_prove, NoVerdictNorReport, NothingShown, TypeOK
 LEMMA GiveInit == Init_give => TypeOK
-BY DefaultLemma, DefaultServedLemma, GenuineLemma
-   DEF Init_give, NothingRead, NoVerdictNorReport, TypeOK
+BY DefaultLemma, DefaultServedLemma, DefaultShownLemma, GenuineLemma
+   DEF Init_give, NothingRead, NoVerdictNorReport, NothingShown, TypeOK
 LEMMA AdmitInit == Init_admit => TypeOK
-BY DefaultLemma, DefaultServedLemma, GenuineLemma
-   DEF Init_admit, NothingRead, NoVerdictNorReport, TypeOK
+BY DefaultLemma, DefaultServedLemma, DefaultShownLemma, GenuineLemma
+   DEF Init_admit, NothingRead, NoVerdictNorReport, NothingShown, TypeOK
 LEMMA FileInit == Init_file => TypeOK
-BY DefaultLemma, DefaultServedLemma, GenuineLemma
-   DEF Init_file, NothingRead, NoVerdictNorReport, TypeOK
+BY DefaultLemma, DefaultServedLemma, DefaultShownLemma, GenuineLemma
+   DEF Init_file, NothingRead, NoVerdictNorReport, NothingShown, TypeOK
 LEMMA ReuseInit == Init_reuse => TypeOK
-BY DefaultLemma, DefaultServedLemma, GenuineLemma DEF Init_reuse, NothingRead, TypeOK
+BY DefaultLemma, DefaultServedLemma, DefaultShownLemma, GenuineLemma
+   DEF Init_reuse, NothingRead, NothingShown, TypeOK
 LEMMA ReportInit == Init_report => TypeOK
-BY DefaultLemma, DefaultServedLemma, GenuineLemma DEF Init_report, NothingRead, TypeOK
+BY DefaultLemma, DefaultServedLemma, DefaultShownLemma, GenuineLemma
+   DEF Init_report, NothingRead, NothingShown, TypeOK
+LEMMA ShowInit == Init_show => TypeOK
+BY DefaultLemma, DefaultServedLemma, DefaultShownLemma, GenuineLemma
+   DEF Init_show, NothingRead, TypeOK
+LEMMA CertifyInit == Init_certify => TypeOK
+BY DefaultLemma, DefaultServedLemma, DefaultShownLemma, GenuineLemma
+   DEF Init_certify, NothingRead, TypeOK
 
 THEOREM ReadSafety == Spec_read => []Inv
 BY ReadInit, StepLemma, TypeGives, PTL DEF Spec_read
@@ -150,4 +191,8 @@ THEOREM ReuseSafety == Spec_reuse => []Inv
 BY ReuseInit, StepLemma, TypeGives, PTL DEF Spec_reuse
 THEOREM ReportSafety == Spec_report => []Inv
 BY ReportInit, StepLemma, TypeGives, PTL DEF Spec_report
+THEOREM ShowSafety == Spec_show => []Inv
+BY ShowInit, StepLemma, TypeGives, PTL DEF Spec_show
+THEOREM CertifySafety == Spec_certify => []Inv
+BY CertifyInit, StepLemma, TypeGives, PTL DEF Spec_certify
 =============================================================================

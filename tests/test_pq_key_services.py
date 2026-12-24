@@ -335,9 +335,9 @@ def test_the_runner_signs_with_the_key_service_the_option_names(monkeypatch):
     runner = Runner(client=client, oidc_token="token",
                     workspace_pq_signing_key_path="awskms:" + ARN)
     assert isinstance(runner.pq_signer, real)
-    signed = "sha256:" + "12" * 32
-    fields = runner._pq_fields("sig", signed)
-    kms.key.public_key().verify(base64.b64decode(fields["pq_signature"]), signed.encode())
+    fields = runner._pq_fields("bundle", [{"assertion_id": "a1", "result": "pass"}])
+    kms.key.public_key().verify(base64.b64decode(fields["pq_signature"]),
+                                fields["signed_hash"].encode())
 
 
 def test_an_ecdsa_key_is_never_taken_for_the_companion():

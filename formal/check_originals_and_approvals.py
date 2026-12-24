@@ -25,7 +25,11 @@ ciphertexts and signatures, and the code's answer must be the module's:
   and what the runner asks about, each part of the answer changed in turn;
 - **report**: ``seen_locations.as_reported`` and ``signature_problem`` over a
   report's signer, the ref its certificate names, what its body says and what
-  was asked for.
+  was asked for;
+- **show**: ``evidence_ties.shown_problem`` over the model and rows a package
+  shows beside the statement a run signed;
+- **certify**: ``seen_locations.certificate_problem`` over a certificate's
+  issuer, repository and commit, and what was asked for.
 
 A genuine run is also opened with every set of other keys locked to the same
 reader, before the genuine one and after it (``GenuineShown``).
@@ -76,9 +80,12 @@ ASKED, WANTED, TIER = "r1", "a", 2
 GENUINE = (OWN, ASKED, WANTED)
 RUN_KEYS = tuple(itertools.product(MAKERS, RUNS))
 REPO = {OWN: "https://github.com/acme/app", EVE: "https://github.com/eve/app"}
+#: Two code hosts, and the CI service each one runs.
+HOSTS = ("github.com", "gitlab.example.com")
+ISSUERS = ("https://token.actions.githubusercontent.com", "https://gitlab.example.com")
 #: TLC's distinct states at each view's constants.
 STATES = {"read": 273_312, "prove": 1200, "give": 27, "admit": 98_304, "file": 2624,
-          "reuse": 24_576, "report": 192}
+          "reuse": 24_576, "report": 192, "show": 21_316, "certify": 608}
 
 
 # --- the module, transcribed -----------------------------------------------------------
@@ -181,6 +188,37 @@ def report_space():
 def opens(r):
     by, on, repo, ref, model, want_ref, want_model = r
     return by == repo == OWN and on == ref == want_ref and model == want_model
+
+
+ROW_LISTS = tuple(rows for n in range(3) for rows in itertools.product(
+    tuple(itertools.product((0, 1), repeat=3)), repeat=n))
+
+
+def show_space():
+    """``(model, rows, of_model, signed)``, a row ``(check, result, words)``;
+    words 0 are none."""
+    return itertools.product((0, 1), ROW_LISTS, (0, 1), ROW_LISTS)
+
+
+def taken_as_signed(p):
+    model, rows, of_model, signed_rows = p
+    return model == of_model and len(rows) == len(signed_rows) and all(
+        r[:2] == s[:2] and r[2] in (0, s[2]) for r, s in zip(rows, signed_rows))
+
+
+def cert_space():
+    """``(issuer, repo, commit, by, at, asked, said)``, a repository ``(host,
+    name)``; commit 0 is none."""
+    repos = tuple(itertools.product((0, 1), repeat=2))
+    for c in itertools.product((0, 1), repos, (0, 1), repos, (0, 1), repos, (0, 1)):
+        issuer, repo, commit, by, at, _asked_for, _said = c
+        if issuer != repo[0] or (by == repo and (not commit or at == commit)):
+            yield c
+
+
+def certifies(c):
+    issuer, repo, commit, _by, _at, asked, said = c
+    return repo == asked and issuer == repo[0] and bool(commit) and commit == said
 
 
 # --- the world the code is given -------------------------------------------------------
@@ -309,8 +347,10 @@ def _certificates():
         return types.SimpleNamespace(signing_certificate=held, payload=held["payload"].encode())
 
     def extension(cert, oid):
-        return {S._OID_SOURCE_REPO_URI: REPO[cert["by"]],
-                S._OID_SOURCE_REPO_REF: cert.get("ref", "")}.get(oid, cert["commit"])
+        return {S._OID_SOURCE_REPO_URI: cert.get("repo") or REPO[cert["by"]],
+                S._OID_ISSUER: cert.get("issuer") or ISSUERS[0],
+                S._OID_SOURCE_REPO_DIGEST: cert["commit"],
+                S._OID_SOURCE_REPO_REF: cert.get("ref", "")}[oid]
 
     with patch.object(Bundle, "from_json", load), patch.object(S, "_extension", extension):
         yield
@@ -572,6 +612,37 @@ def check_report():
             yield f"report {r}: opened={got}, the module {opens(r)}"
 
 
+def _result(row):
+    check, result, words = row
+    return {"assertion_id": f"a{check}", "tier": 2, "result": ("fail", "pass")[result],
+            **({"reasoning": "why"} if words else {})}
+
+
+def check_show():
+    for p in show_space():
+        model, rows, of_model, signed_rows = p
+        statement = {"model_id": f"m{of_model}", "results": [_result(r) for r in signed_rows]}
+        got = E.shown_problem(statement, model_id=f"m{model}",
+                              results=[_result(r) for r in rows]) == ""
+        if got != taken_as_signed(p):
+            yield f"show {p}: taken={got}, the module {taken_as_signed(p)}"
+
+
+COMMITS = ("", "c" * 40)
+
+
+def check_certify():
+    def uri(repo):
+        return f"https://{HOSTS[repo[0]]}/{('acme', 'eve')[repo[1]]}/app"
+
+    for c in cert_space():
+        issuer, repo, commit, _by, _at, asked, said = c
+        cert = {"repo": uri(repo), "issuer": ISSUERS[issuer], "commit": COMMITS[commit]}
+        got = S.certificate_problem(cert, repo=uri(asked), commit=COMMITS[said]) == ""
+        if got != certifies(c):
+            yield f"certify {c}: taken={got}, the module {certifies(c)}"
+
+
 def problems():
     for route in ("dsse", "sigstore"):
         yield from check_read(route)
@@ -582,6 +653,8 @@ def problems():
     yield from check_file()
     yield from check_reuse()
     yield from check_report()
+    yield from check_show()
+    yield from check_certify()
 
 
 # --- regressions -----------------------------------------------------------------------
@@ -675,6 +748,30 @@ def _unasked(part):
     return as_reported
 
 
+def _any_model(predicate, *, model_id, results, _real=E.shown_problem):
+    return _real(predicate, model_id=predicate["model_id"], results=results)
+
+
+def _any_count(predicate, *, model_id, results, _real=E.shown_problem):
+    n = min(len(results), len(predicate["results"]))
+    return _real({**predicate, "results": predicate["results"][:n]}, model_id=model_id,
+                 results=results[:n])
+
+
+def _any_repo(cert, *, commit, repo, _real=S.certificate_problem):
+    return _real(cert, commit=commit)
+
+
+def _no_commit(cert, *, commit, repo, _real=S.certificate_problem):
+    got = _real(cert, commit=commit, repo=repo)
+    return "" if got == "signed at no commit" else got
+
+
+def _any_commit(cert, *, commit, repo, _real=S.certificate_problem):
+    got = _real(cert, commit=commit, repo=repo)
+    return "" if got == "signed at another commit" else got
+
+
 #: What a regression replaces, and the check that must catch it.
 REGRESSIONS = {
     "signer_unchecked": (R, "signed_rows", _any_signer(R.signed_rows),
@@ -717,6 +814,15 @@ REGRESSIONS = {
     "report_repo_not_asked": (S, "as_reported", _unasked("repo"), check_report),
     "report_ref_not_asked": (S, "as_reported", _unasked("ref"), check_report),
     "report_model_not_asked": (S, "as_reported", _unasked("model_id"), check_report),
+    "shown_model_unchecked": (E, "shown_problem", _any_model, check_show),
+    "shown_count_unchecked": (E, "shown_problem", _any_count, check_show),
+    "shown_check_unchecked": (E, "_EXACT", ("tier", "result", "not_run"), check_show),
+    "shown_result_unchecked": (E, "_EXACT", ("assertion_id", "tier", "not_run"), check_show),
+    "shown_words_unchecked": (E, "_TEXT", (), check_show),
+    "cert_repo_not_asked": (S, "certificate_problem", _any_repo, check_certify),
+    "cert_issuer_unchecked": (S, "issuer_hosts", lambda issuer, uri: True, check_certify),
+    "cert_commit_absent": (S, "certificate_problem", _no_commit, check_certify),
+    "cert_commit_not_said": (S, "certificate_problem", _any_commit, check_certify),
 }
 
 
@@ -728,7 +834,8 @@ def main() -> int:
         "give": 3 * len(STANDINGS) ** 2,
         "admit": sum(1 for _ in check_space()),
         "file": sum(1 for _ in filing_space()),
-        "reuse": verdict_states(), "report": sum(1 for _ in report_space())}
+        "reuse": verdict_states(), "report": sum(1 for _ in report_space()),
+        "show": sum(1 for _ in show_space()), "certify": sum(1 for _ in cert_space())}
     found = [f"the {view} view has {n} states here, {STATES[view]} in the module"
              for view, n in counts.items() if n != STATES[view]]
     caught = 0
@@ -746,7 +853,8 @@ def main() -> int:
     for p in found[:40]:
         print("  " + p)
     if not found:
-        print("READING, GIVING ACCESS, APPROVALS, FILING, REUSE AND REPORTS ARE THE MODULE")
+        print("READING, GIVING ACCESS, APPROVALS, FILING, REUSE, REPORTS, WHAT IS SHOWN AND "
+              "CERTIFICATES ARE THE MODULE")
     return 1 if found else 0
 
 

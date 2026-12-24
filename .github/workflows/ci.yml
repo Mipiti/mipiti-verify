@@ -373,7 +373,9 @@ jobs:
             "approvals_admit unapproved_runs:OnlyApprovedRuns approver_unlisted:OnlyApprovedRuns model_not_signed:OnlyApprovedRuns type_not_signed:OnlyApprovedRuns params_not_signed:OnlyApprovedRuns description_not_signed:OnlyApprovedRuns subject_not_signed:OnlyApprovedRuns text_not_signed:OnlyApprovedRuns added_anywhere:AddedOnlyToTargets added_is_signed:AddedDecidesNothing none:WitRuns none:WitFilledIn none:WitRemoved" \
             "approvals_file row_signer_unchecked:ConfirmedAsApproved not_run_counts:ConfirmedAsApproved another_check_counts:ConfirmedAsApproved subject_not_compared:ConfirmedAsApproved text_not_compared:ConfirmedAsApproved none:WitConfirmed none:WitMoved" \
             "verdict_reuse print_unkeyed:OnlyReachedReused evidence_not_in_print:OnlyReachedReused check_not_in_print:OnlyReachedReused answer_not_in_print:OnlyReachedReused none:WitReused none:WitJudgedAgain" \
-            "report_open report_signer_unchecked:OnlyAskedReportOpened report_ref_uncertified:OnlyAskedReportOpened report_repo_not_asked:OnlyAskedReportOpened report_ref_not_asked:OnlyAskedReportOpened report_model_not_asked:OnlyAskedReportOpened none:WitOpened"; do
+            "report_open report_signer_unchecked:OnlyAskedReportOpened report_ref_uncertified:OnlyAskedReportOpened report_repo_not_asked:OnlyAskedReportOpened report_ref_not_asked:OnlyAskedReportOpened report_model_not_asked:OnlyAskedReportOpened none:WitOpened" \
+            "run_shown shown_model_unchecked:ShownAsSigned shown_count_unchecked:ShownAsSigned shown_check_unchecked:ShownAsSigned shown_result_unchecked:ShownAsSigned shown_words_unchecked:ShownAsSigned none:WitTaken none:WitWordless" \
+            "certificate_read cert_repo_not_asked:HostSpeaks cert_issuer_unchecked:HostSpeaks cert_commit_absent:HostSpeaks cert_commit_not_said:HostSpeaks none:WitCertified none:WitClaimed"; do
             cfg=${view%% *}
             tlc -config "$cfg.cfg" OriginalsAndApprovals.tla
             for pair in ${view#* }; do
@@ -494,6 +496,10 @@ jobs:
           - audit_main_orphan_results_allowed
           - audit_main_model_only
           - audit_main_sufficiency
+          # What the package shows of its runs against what was signed, and
+          # every run under the auditor's pins (V13..V17), with a mutant
+          # per guard.
+          - audit_main_shown
           # Post-quantum acceptance (formal/AuditPostQuantum.tla): one
           # artifact under the trusted pairing, the key it names and the
           # requirement, and a package of a latest and a contributing run
@@ -586,7 +592,7 @@ jobs:
           # keeps, and each witness must be reached.
           case "$CFG" in
             audit_pq_artifact) CHECKS="pairing_ignored:PairingRefusesStrip require_ignored:RequireMeansCompanion require_unanchored:RequireMeansCompanion none:WitDual none:WitClassical" ;;
-            audit_pq_package)  CHECKS="pin_latest_only:PinEveryRow pin_reads_metadata:PinReadsNoMetadata pin_not_paired:GenuinePinnedAccepted contrib_dsse_unchecked:DsseRowVerified none:WitPackagePass" ;;
+            audit_pq_package)  CHECKS="pin_latest_only:PinEveryRow pin_reads_metadata:PinReadsNoMetadata pin_not_paired:GenuinePinnedAccepted contrib_dsse_unchecked:DsseRowVerified key_pin_not_everywhere:PinnedKeyOnEveryRow none:WitPackagePass" ;;
             *)                 CHECKS="" ;;
           esac
           for pair in $CHECKS; do
@@ -595,6 +601,29 @@ jobs:
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> pq_check.cfg
             expect_violation pq_check.cfg "$TLA_MODULE" "$p" "$m" || exit 1
           done
+          # Each guard on what a package shows of its runs, replaced by one
+          # that never fails, must break its property; each witness must be
+          # reached.
+          if [ "$CFG" = audit_main_shown ]; then
+            for check in \
+                LatestAltered:Never2:V14_ShownAsSigned \
+                OtherAltered:Never1:V14_ShownAsSigned \
+                LatestUnnamed:Never2:V15_CertificateNamesItsHost \
+                OtherUnnamed:Never1:V15_CertificateNamesItsHost \
+                OtherUnpinned:Never2:V13_EveryRunByAPinnedIdentity \
+                KeyPinUnmet:Never2:V13_EveryRunByAPinnedIdentity \
+                OtherRowsOnly:Never1:V16_RowsOnlyNeverPasses \
+                IsRowsOnly:Never1:V16_RowsOnlyNeverPasses \
+                none:none:WitBothKindsPass none:none:WitUnpinnedPlatformPasses; do
+              IFS=: read -r guard never property <<< "$check"
+              sed -e '/^INVARIANTS/,$d' "$CFG.cfg" > shown_check.cfg
+              if [ "$guard" != none ]; then
+                printf 'CONSTANTS\n    %s <- %s\n' "$guard" "$never" >> shown_check.cfg
+              fi
+              printf 'INVARIANTS\n    %s\n' "$property" >> shown_check.cfg
+              expect_violation shown_check.cfg audit.tla "$property" "$guard" || exit 1
+            done
+          fi
         working-directory: formal
 
   # One context standing for the whole audit-tlc matrix.

@@ -252,17 +252,15 @@ def sign_verification_statement(
         ValueError if ``tier``/``content_hash`` are invalid or the key
             cannot be loaded.
     """
-    key = load_private_key(key_path, passphrase)
+    return sign_run(load_private_key(key_path, passphrase), pq_signer, model_id=model_id,
+                    tier=tier, content_hash=content_hash, pipeline=pipeline,
+                    assertions=assertions, results=results)
 
-    payload = build_statement_bytes(
-        model_id=model_id,
-        tier=tier,
-        content_hash=content_hash,
-        pipeline=pipeline,
-        assertions=assertions,
-        results=results,
-    )
-    return _bundle(key, payload, pq_signer)
+
+def sign_run(key: ec.EllipticCurvePrivateKey, pq_signer: Any = None, **run: Any) -> str:
+    """A run's statement (:func:`build_statement_bytes` of ``run``) signed by
+    a key already loaded: a ``customer-dsse`` bundle."""
+    return _bundle(key, build_statement_bytes(**run), pq_signer)
 
 
 def sign_originals_statement(predicate: dict[str, Any], key: ec.EllipticCurvePrivateKey,

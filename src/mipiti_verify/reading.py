@@ -37,7 +37,7 @@ from .originals import (
     shared_keys,
     signature_key,
 )
-from .seen_locations import _repo_of
+from .seen_locations import _repo_of, certificate_problem
 from .sigstore_signer import PREDICATE_TYPE
 
 #: The most a signed statement's rows may unpack to.
@@ -106,12 +106,6 @@ def _sigstore_statement(bundle_json: str, ctx: dict[str, Any], repo: str,
     from sigstore.models import Bundle  # noqa: PLC0415
     from sigstore.verify import policy  # noqa: PLC0415
 
-    from .seen_locations import (  # noqa: PLC0415
-        _OID_SOURCE_REPO_DIGEST,
-        _OID_SOURCE_REPO_URI,
-        _extension,
-    )
-
     try:
         bundle = Bundle.from_json(bundle_json)
         if verifier is None:
@@ -124,13 +118,10 @@ def _sigstore_statement(bundle_json: str, ctx: dict[str, Any], repo: str,
         raise OriginalsError(f"altered: the run's signature does not verify: {e}") from e
     if not isinstance(statement, dict):
         raise OriginalsError("altered: the signature is over no statement")
-    cert = bundle.signing_certificate
-    signer = _repo_of(_extension(cert, _OID_SOURCE_REPO_URI))
-    if signer != _repo_of(repo):
-        raise OriginalsError(f"altered: the run was signed by {signer or 'no repository'}, "
-                             f"not by {_repo_of(repo)}")
-    if _extension(cert, _OID_SOURCE_REPO_DIGEST).lower() != str(ctx.get("commit")).lower():
-        raise OriginalsError("altered: the run was signed at another commit")
+    problem = certificate_problem(bundle.signing_certificate, repo=repo,
+                                  commit=str(ctx.get("commit") or ""))
+    if problem:
+        raise OriginalsError(f"altered: the run was {problem}")
     return statement
 
 
@@ -147,52 +138,25 @@ def signed_rows(run: dict[str, Any], ctx: dict[str, Any], *, repo: str, pinned: 
                              f"{_repo_of(repo)}")
     if run.get("sigstore_bundle"):
         return _rows(_sigstore_statement(str(run["sigstore_bundle"]), ctx, repo, verifier), ctx)
-    if not (run.get("dsse_bundle") or run.get("signature")):
+    if not run.get("dsse_bundle"):
         raise OriginalsError("the run is unsigned: the server could have written it")
     if not pinned:
         raise OriginalsError("the run is signed with a key of your own: name its public key "
                              "with --trusted-key")
-    if run.get("dsse_bundle"):
-        from .customer_dsse_verifier import (  # noqa: PLC0415
-            CustomerDsseVerificationError,
-            verify_customer_dsse_bundle,
-        )
+    from .customer_dsse_verifier import (  # noqa: PLC0415
+        CustomerDsseVerificationError,
+        verify_customer_dsse_bundle,
+    )
 
-        try:
-            # The key the reader pins is enough to read by, as a CI identity
-            # is: `audit` is what holds a run to a post-quantum signature.
-            got = verify_customer_dsse_bundle(
-                str(run["dsse_bundle"]), content_hash=str(run.get("content_hash") or ""),
-                expected_fingerprint=pinned, require_post_quantum=False)
-        except CustomerDsseVerificationError as e:
-            raise OriginalsError(f"altered: {e}") from e
-        return _rows(got.statement, ctx)
-    return _workspace_rows(run, pinned)
-
-
-def _workspace_rows(run: dict[str, Any], pinned: str) -> list[dict[str, Any]]:
-    """A workspace key signs the hash of the rows' canonical text."""
-    import hashlib  # noqa: PLC0415
-
-    from cryptography.hazmat.primitives import serialization  # noqa: PLC0415
-
-    from .customer_dsse_verifier import key_fingerprint  # noqa: PLC0415
-    from .ecdsa_curves import ecdsa_for  # noqa: PLC0415
-
-    text, pem = str(run.get("results_canonical") or ""), str(run.get("public_key_pem") or "")
-    signed = "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
     try:
-        if key_fingerprint(pem) != pinned:
-            raise OriginalsError("altered: the run was signed with a key other than the one "
-                                 "you named")
-        key = serialization.load_pem_public_key(pem.encode("utf-8"))
-        key.verify(base64.b64decode(str(run["signature"])), signed.encode("utf-8"),
-                   ecdsa_for(key))
-        return _readable(json.loads(text))
-    except OriginalsError:
-        raise
-    except Exception as e:
-        raise OriginalsError("altered: the run's signature does not verify") from e
+        # The key the reader pins is enough to read by, as a CI identity
+        # is: `audit` is what holds a run to a post-quantum signature.
+        got = verify_customer_dsse_bundle(
+            str(run["dsse_bundle"]), content_hash=str(run.get("content_hash") or ""),
+            expected_fingerprint=pinned, require_post_quantum=False)
+    except CustomerDsseVerificationError as e:
+        raise OriginalsError(f"altered: {e}") from e
+    return _rows(got.statement, ctx)
 
 
 def inner_statement(bundle_json: str, ctx: dict[str, Any], *, repo: str, pinned: str = "",

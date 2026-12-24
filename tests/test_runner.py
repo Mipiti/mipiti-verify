@@ -583,11 +583,20 @@ class TestChooseAttestation:
         client.key_scope = "verifier"
         return Runner(client=client, **kwargs)
 
-    def _rows_hash(self) -> str:
-        """The results hash of the rows ``_call_kwargs`` submits: what a
-        workspace key signs (never the content hash)."""
-        from mipiti_verify.workspace_key_signer import results_hash
-        return results_hash(self._call_kwargs()["results"])
+    def _signed_the_run(self, dsse_bundle: str) -> bool:
+        """The bundle verifies and is over the run ``_call_kwargs`` names:
+        its model, pipeline, assertions and rows."""
+        import json
+
+        from mipiti_verify.customer_dsse_verifier import key_fingerprint, verify_customer_dsse_bundle
+        from mipiti_verify.evidence_ties import rows, shown_problem
+        run = self._call_kwargs()
+        pem = json.loads(dsse_bundle)["public_key_pem"]
+        said = verify_customer_dsse_bundle(dsse_bundle, content_hash=run["content_hash"],
+                                           expected_fingerprint=key_fingerprint(pem)).predicate
+        return (rows(said)[0] == run["assertions"] and said["tier"] == run["tier"] and not
+                shown_problem(said, model_id=run["model_id"], results=run["results"],
+                              pipeline=run["pipeline"]))
 
     def _call_kwargs(self):
         return dict(
@@ -606,10 +615,8 @@ class TestChooseAttestation:
             oidc_token="eyJ.token",
             workspace_signing_key_path=str(_write_p256_pem(tmp_path)),
         )
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
+        bundle, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
         assert bundle == '{"mediaType":"sigstore-bundle"}'
-        assert signature == ""
-        assert signed_hash == ""
         assert dsse_bundle == ""
 
     @patch("mipiti_verify.runner.sign_verification_statement")
@@ -620,12 +627,10 @@ class TestChooseAttestation:
             oidc_token=None,
             workspace_signing_key_path=str(_write_p256_pem(tmp_path)),
         )
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
+        bundle, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
         mock_sign.assert_not_called()
         assert bundle == ""
-        assert signature  # base64 DER
-        assert signed_hash == self._rows_hash()
-        assert dsse_bundle == ""
+        assert self._signed_the_run(dsse_bundle)
 
     @patch("mipiti_verify.runner.sign_verification_statement")
     def test_signing_prefer_workspace_skips_sigstore(
@@ -636,12 +641,10 @@ class TestChooseAttestation:
             workspace_signing_key_path=str(_write_p256_pem(tmp_path)),
             signing_prefer="workspace",
         )
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
+        bundle, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
         mock_sign.assert_not_called()
         assert bundle == ""
-        assert signature
-        assert signed_hash == self._rows_hash()
-        assert dsse_bundle == ""
+        assert self._signed_the_run(dsse_bundle)
 
     @patch("mipiti_verify.runner.sign_verification_statement")
     def test_sigstore_failure_falls_through_to_workspace(
@@ -655,19 +658,13 @@ class TestChooseAttestation:
             oidc_token="eyJ.token",
             workspace_signing_key_path=str(_write_p256_pem(tmp_path)),
         )
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
+        bundle, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
         assert bundle == ""
-        assert signature
-        assert signed_hash == self._rows_hash()
-        assert dsse_bundle == ""
+        assert self._signed_the_run(dsse_bundle)
 
     def test_no_signer_returns_all_empty(self) -> None:
         runner = self._runner(oidc_token=None)
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
-        assert bundle == ""
-        assert signature == ""
-        assert signed_hash == ""
-        assert dsse_bundle == ""
+        assert runner._choose_attestation(**self._call_kwargs()) == ("", "")
 
     def test_invalid_signing_prefer_raises(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="signing-prefer must be"):
@@ -696,13 +693,13 @@ class TestChooseAttestation:
         from mipiti_verify.runner import AttestationRequiredError
 
         mock_sign.side_effect = RuntimeError("Fulcio unreachable")
-        # Construct a workspace signer whose sign() also fails.
+        # Construct a workspace signer that also fails.
         runner = self._runner(
             oidc_token="eyJ.token",
             workspace_signing_key_path=str(_write_p256_pem(tmp_path)),
             require_attestation=True,
         )
-        runner.workspace_signer.sign = MagicMock(
+        runner.workspace_signer.sign_run = MagicMock(
             side_effect=RuntimeError("workspace signing failed"),
         )
         with pytest.raises(AttestationRequiredError, match="No attestation available"):
@@ -719,12 +716,8 @@ class TestChooseAttestation:
             oidc_token="eyJ.token",
             require_attestation=True,
         )
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(
-            **self._call_kwargs()
-        )
+        bundle, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
         assert bundle == '{"mediaType":"sigstore-bundle"}'
-        assert signature == ""
-        assert signed_hash == ""
         assert dsse_bundle == ""
 
     def test_require_attestation_default_off_preserves_unsigned_path(
@@ -735,10 +728,7 @@ class TestChooseAttestation:
         rather than raise."""
         runner = self._runner(oidc_token=None)
         # No exception raised; tuple of empties returned.
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(
-            **self._call_kwargs()
-        )
-        assert (bundle, signature, signed_hash, dsse_bundle) == ("", "", "", "")
+        assert runner._choose_attestation(**self._call_kwargs()) == ("", "")
 
     def test_bad_workspace_key_path_raises(self, tmp_path: Path) -> None:
         bad = tmp_path / "bad.pem"
@@ -765,18 +755,10 @@ class TestChooseAttestation:
             oidc_token="eyJ.token",
             customer_key_path=str(_write_p256_pem(tmp_path)),
         )
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(
-            **self._call_kwargs()
-        )
+        bundle, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
         mock_sign.assert_not_called()  # Sigstore path not taken
         assert bundle == ""
-        assert signature == ""
-        assert signed_hash == ""
-        assert dsse_bundle  # JSON customer-dsse bundle
-        import json as _j
-
-        parsed = _j.loads(dsse_bundle)
-        assert parsed["kind"] == "customer-dsse"
+        assert self._signed_the_run(dsse_bundle)
 
     def test_customer_key_env_var_autodetected(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -7,6 +7,8 @@ from click.testing import CliRunner
 
 from mipiti_verify.cli import main
 
+from ._ci_signing import COMMIT, ci_certificate, predicate
+
 
 class TestCLI:
     def test_version(self):
@@ -384,24 +386,43 @@ class TestAuditIdentityPinning:
         assert "SKIPPED" in result.output  # workspace-key-pin skipped notice
 
     def test_workspace_key_pin_match(self, tmp_path):
-        path, fp = self._build_signed_pkg(tmp_path)
-        runner = CliRunner()
-        result = runner.invoke(main, [
-            "audit", path,
-            "--expected-workspace-key", fp,
-        ])
-        assert result.exit_code == 0
-        assert "MATCHED" in result.output
+        """The registered key pinned by its fingerprint: a run it signed."""
+        from mipiti_verify.customer_dsse_verifier import key_fingerprint
 
-    def test_workspace_key_pin_mismatch_fails(self, tmp_path):
+        path, pub = TestCustomerDsseAudit()._customer_dsse_pkg(tmp_path)
+        with open(pub, encoding="utf-8") as f:
+            fp = key_fingerprint(f.read())
+        result = CliRunner().invoke(main, ["audit", path, "--expected-workspace-key", fp])
+        assert result.exit_code == 0, result.output
+        assert "MATCHED" in result.output
+        # Both options name the one registered key.
+        both = CliRunner().invoke(main, ["audit", path, "--expected-workspace-key", fp,
+                                         "--expected-customer-key", pub])
+        assert both.exit_code == 0, both.output
+
+    def test_two_different_pinned_keys_are_a_usage_error(self, tmp_path):
+        path, pub = TestCustomerDsseAudit()._customer_dsse_pkg(tmp_path)
+        result = CliRunner().invoke(main, ["audit", path, "--expected-customer-key", pub,
+                                           "--expected-workspace-key", "ff" * 32])
+        assert result.exit_code == 2
+        assert "different keys" in " ".join(result.output.split())
+
+    def test_an_unreadable_pinned_key_is_a_usage_error(self, tmp_path):
         path, _ = self._build_signed_pkg(tmp_path)
-        runner = CliRunner()
-        result = runner.invoke(main, [
-            "audit", path,
-            "--expected-workspace-key", "wrong-fingerprint" * 4,
-        ])
-        assert result.exit_code == 1
-        assert "MISMATCH" in result.output
+        bad = tmp_path / "bad.pem"
+        bad.write_text("not a key")
+        result = CliRunner().invoke(main, ["audit", path, "--expected-customer-key", str(bad)])
+        assert result.exit_code == 2
+        assert "could not be read" in " ".join(result.output.split())
+
+    def test_a_run_the_platform_alone_signed_satisfies_no_key_pin(self, tmp_path):
+        """Not even the pin of the very key the package carries: that
+        signature names no model, and the platform says whose key it is."""
+        path, fp = self._build_signed_pkg(tmp_path)
+        for pin in (fp, "ab" * 32):
+            result = CliRunner().invoke(main, ["audit", path, "--expected-workspace-key", pin])
+            assert result.exit_code == 1
+            assert "NOT SATISFIED" in result.output
 
     def test_ci_identity_from_env_no_env_errors(self, tmp_path, monkeypatch):
         """--ci-identity-from-env without recognised CI env vars exits 2."""
@@ -525,7 +546,7 @@ class TestAuditIdentityPinning:
         ])
         assert result.exit_code == 1
         assert "No content integrity signature" in result.output
-        assert "cannot be satisfied" in result.output
+        assert "NOT SATISFIED" in result.output
 
     def test_pin_set_but_bundle_has_no_content_hash_fails(self, tmp_path):
         """Bundle present + no results_hash + pin set = FAIL (Bug 14).
@@ -583,7 +604,7 @@ class TestAuditIdentityPinning:
         ])
         assert result.exit_code == 1
         assert "No public key in package" in result.output
-        assert "no public_key_pem" in result.output
+        assert "NOT SATISFIED" in result.output
 
     def test_malformed_package_top_level_not_dict_fails_cleanly(self, tmp_path):
         """A package whose top-level JSON is not an object (e.g. an
@@ -995,16 +1016,11 @@ class TestPredicatePins:
         inside cli.py's `audit` command so verify_dsse returns the
         supplied Statement payload."""
         import json as _j
-        from datetime import datetime, timezone
-
         from unittest.mock import MagicMock, patch
 
-        # Build a fake Bundle whose `signing_certificate` attributes
-        # are accessed to print certificate / log_entry info.
-        fake_cert = MagicMock()
-        fake_cert.subject.rfc4514_string.return_value = ""
-        fake_cert.not_valid_before_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
-        fake_cert.not_valid_after_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
+        # The job's certificate, at the commit its statement names.
+        commit = statement["predicate"]["pipeline"].setdefault("commit_sha", COMMIT)
+        fake_cert = ci_certificate(commit=commit)
         fake_log = MagicMock()
         fake_log.log_index = 1
         fake_log.integrated_time = 0
@@ -1281,7 +1297,7 @@ class TestBundleBindExplicit:
                 {"name": "t", "digest": {"sha256": subject_digest}}
             ],
             "predicateType": "https://mipiti.io/attestations/v1/verification-run",
-            "predicate": {"model_id": "m1", "pipeline": {"commit_sha": "abc"}},
+            "predicate": predicate(),
         }
         return str(path), statement
 
@@ -1290,14 +1306,9 @@ class TestBundleBindExplicit:
         returns the supplied Statement payload. Same shape as the
         existing TestPredicatePins helper."""
         import json as _j
-        from datetime import datetime, timezone
-
         from unittest.mock import MagicMock, patch
 
-        fake_cert = MagicMock()
-        fake_cert.subject.rfc4514_string.return_value = ""
-        fake_cert.not_valid_before_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
-        fake_cert.not_valid_after_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
+        fake_cert = ci_certificate()
         fake_log = MagicMock()
         fake_log.log_index = 1
         fake_log.integrated_time = 0
@@ -1649,15 +1660,14 @@ class TestTrustContractSigstoreAnchored:
             "_type": "https://in-toto.io/Statement/v1",
             "subject": [{"name": "t", "digest": {"sha256": bind_hex}}],
             "predicateType": "https://mipiti.io/attestations/v1/verification-run",
-            "predicate": {"model_id": "m1", "pipeline": {"commit_sha": "abc"}},
+            "predicate": predicate(results),
         }
         return str(path), statement, platform_pub_pem
 
     def _patch_sigstore(self, statement):
         from unittest.mock import MagicMock, patch
         bundle_mock = MagicMock()
-        bundle_mock.signing_certificate.not_valid_before_utc = None
-        bundle_mock.signing_certificate.not_valid_after_utc = None
+        bundle_mock.signing_certificate = ci_certificate()
         log_entry_mock = MagicMock()
         log_entry_mock.log_index = 0
         log_entry_mock.integrated_time = 0
@@ -1811,25 +1821,15 @@ class TestBundleBindKeyResolution:
             "predicateType": (
                 "https://mipiti.io/attestations/v1/verification-run"
             ),
-            "predicate": {
-                "model_id": "m1", "pipeline": {"commit_sha": "abc"}
-            },
+            "predicate": predicate(),
         }
         return str(path), statement
 
     def _patch_sigstore(self, statement):
         import json as _j
-        from datetime import datetime, timezone
         from unittest.mock import MagicMock, patch
 
-        fake_cert = MagicMock()
-        fake_cert.subject.rfc4514_string.return_value = ""
-        fake_cert.not_valid_before_utc = datetime(
-            2026, 5, 1, tzinfo=timezone.utc
-        )
-        fake_cert.not_valid_after_utc = datetime(
-            2026, 5, 1, tzinfo=timezone.utc
-        )
+        fake_cert = ci_certificate()
         fake_log = MagicMock()
         fake_log.log_index = 1
         fake_log.integrated_time = 0
@@ -2004,7 +2004,6 @@ class TestBundleBindKeyResolution:
         import gzip
         import hashlib
         import json as _j
-        from datetime import datetime, timezone
         from unittest.mock import MagicMock, patch
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import ec
@@ -2097,18 +2096,9 @@ class TestBundleBindKeyResolution:
             "predicateType": (
                 "https://mipiti.io/attestations/v1/verification-run"
             ),
-            "predicate": {
-                "model_id": "m1", "pipeline": {"commit_sha": "abc"}
-            },
+            "predicate": predicate(),
         }
-        fake_cert = MagicMock()
-        fake_cert.subject.rfc4514_string.return_value = ""
-        fake_cert.not_valid_before_utc = datetime(
-            2026, 5, 1, tzinfo=timezone.utc
-        )
-        fake_cert.not_valid_after_utc = datetime(
-            2026, 5, 1, tzinfo=timezone.utc
-        )
+        fake_cert = ci_certificate()
         fake_log = MagicMock()
         fake_log.log_index = 1
         fake_log.integrated_time = 0
@@ -2297,54 +2287,17 @@ class TestIdentityPolicySkippedBlock:
             "predicateType": (
                 "https://mipiti.io/attestations/v1/verification-run"
             ),
-            "predicate": {
-                "model_id": "m1", "pipeline": {"commit_sha": "abc"},
-            },
+            "predicate": predicate(),
         }
         return str(path), statement
 
     def _patch_sigstore(self, statement, claimed_san):
-        """Same shape as TestPredicatePins / TestBundleBindExplicit
-        but configures the cert mock to expose a SAN extension via
-        the `cryptography.x509` extension API."""
+        """Same shape as TestPredicatePins / TestBundleBindExplicit,
+        the certificate naming `claimed_san`."""
         import json as _j
-        import sys as _sys
-        from datetime import datetime, timezone
         from unittest.mock import MagicMock, patch
 
-        # Build a SAN extension whose
-        # `get_values_for_type(UniformResourceIdentifier)` returns
-        # `[claimed_san]`. The extension's class identity must be
-        # `SubjectAlternativeName` so `get_extension_for_class` finds
-        # it.
-        from cryptography.x509 import (
-            SubjectAlternativeName,
-            UniformResourceIdentifier,
-        )
-
-        san_ext = MagicMock()
-        san_ext.value.get_values_for_type.side_effect = (
-            lambda type_: [claimed_san]
-            if type_ is UniformResourceIdentifier
-            else []
-        )
-
-        fake_cert = MagicMock()
-        fake_cert.subject.rfc4514_string.return_value = ""
-        fake_cert.not_valid_before_utc = datetime(
-            2026, 5, 1, tzinfo=timezone.utc
-        )
-        fake_cert.not_valid_after_utc = datetime(
-            2026, 5, 1, tzinfo=timezone.utc
-        )
-        fake_cert.extensions.get_extension_for_class.side_effect = (
-            lambda cls: san_ext
-            if cls is SubjectAlternativeName
-            else (_ for _ in ()).throw(
-                Exception("unexpected extension class")
-            )
-        )
-
+        fake_cert = ci_certificate(san=claimed_san)
         fake_log = MagicMock()
         fake_log.log_index = 1
         fake_log.integrated_time = 0
@@ -2590,11 +2543,11 @@ class TestAuditWorkspaceFingerprintBinding:
             "audit", path,
             "--expected-workspace-key", victim_fp,
         ])
-        # Two failures: claim-mismatch and pin-mismatch (pin uses
-        # recomputed fp, which is attacker's, not victim's).
+        # Two failures: the claim is another key's, and no run is signed by
+        # the pinned one.
         assert result.exit_code == 1
         assert "CLAIM MISMATCH" in result.output
-        assert "MISMATCH" in result.output
+        assert "NOT SATISFIED" in result.output
 
 
 class TestDeriveCiIdentityFromEnv:
@@ -3005,13 +2958,9 @@ class TestRekorAnchor:
         """Patch sigstore Bundle.from_json + Verifier.production so
         verify_dsse returns the supplied manifest dict as DSSE payload."""
         import json as _j
-        from datetime import datetime, timezone
         from unittest.mock import MagicMock, patch
 
-        fake_cert = MagicMock()
-        fake_cert.subject.rfc4514_string.return_value = ""
-        fake_cert.not_valid_before_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
-        fake_cert.not_valid_after_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
+        fake_cert = ci_certificate()
         fake_log = MagicMock()
         fake_log.log_index = 42
         fake_log.integrated_time = 0
@@ -3475,17 +3424,19 @@ class TestKeySourceDiscriminator:
         assert result.exit_code == 0
         assert "VALID" in result.output
 
-    def test_workspace_key_source_verifies_normally(self, tmp_path):
-        """`key_source: "workspace"` should also take the embedded-PEM
-        verify branch and report VALID."""
-        path, _ = self._platform_signed_pkg(
+    @pytest.mark.parametrize("pinned", [False, True])
+    def test_a_signature_over_the_results_alone_is_refused(self, tmp_path, pinned):
+        """`key_source: "workspace"`: a key's signature over the results'
+        hash holds for whatever model it is shown under, so it proves
+        nothing, pinned or not."""
+        path, fp = self._platform_signed_pkg(
             tmp_path, "workspace",
             workspace_id="ws-42",
         )
-        runner = CliRunner()
-        result = runner.invoke(main, ["audit", path])
-        assert result.exit_code == 0
-        assert "VALID" in result.output
+        result = CliRunner().invoke(
+            main, ["audit", path] + (["--expected-workspace-key", fp] if pinned else []))
+        assert result.exit_code == 1
+        assert "over its results alone" in " ".join(result.output.split())
 
     def test_unverifiable_orphan_emits_clean_warning_not_failure(
         self, tmp_path,
@@ -3662,8 +3613,9 @@ class TestCustomerDsseAudit:
             "control_objectives": [],
             "controls": [],
             "verification_run": {
-                "id": "r1", "pipeline": {}, "results": [],
-                "submitted_at": "",
+                "id": "r1",
+                "pipeline": {"provider": "jenkins", "commit_sha": commit_sha},
+                "results": [], "submitted_at": "",
             },
             "provenance": None,
             "content_integrity": {
@@ -5030,7 +4982,7 @@ class TestContributingRunsProvenance:
             ],
             "results_canonical": results_canonical,
             "content_integrity": {
-                "key_source": "workspace",
+                "key_source": "platform",
                 "results_hash": results_hash,
                 "signature": base64.b64encode(sig).decode(),
                 "key_fingerprint": self._fingerprint(key),
@@ -5298,10 +5250,10 @@ class TestContributingRunsProvenance:
     # ----- Per-run Sigstore bundle binding -----
 
     @staticmethod
-    def _patch_sigstore_statement(subject_hex: str):
+    def _patch_sigstore_statement(subject_hex: str, rows: list[dict]):
         """Patch the Sigstore Bundle and Verifier symbols so verify_dsse
         returns an in-toto Statement whose Subject digest is
-        `subject_hex`. Same shape as the TestBundleBindExplicit helper."""
+        `subject_hex`, of a run of `rows` as `_signed_run` pipelines it."""
         import json as _j
 
         from unittest.mock import MagicMock, patch
@@ -5311,9 +5263,10 @@ class TestContributingRunsProvenance:
             "subject": [
                 {"name": "mipiti-verification", "digest": {"sha256": subject_hex}},
             ],
-            "predicate": {},
+            "predicate": predicate(rows, commit="deadbeefcafe", provider="github"),
         }
         fake_bundle = MagicMock()
+        fake_bundle.signing_certificate = ci_certificate(commit="deadbeefcafe")
         fake_verifier = MagicMock()
         fake_verifier.verify_dsse.return_value = (
             "application/vnd.in-toto+json",
@@ -5347,7 +5300,8 @@ class TestContributingRunsProvenance:
         path, _ = self._build_pkg(
             tmp_path, contributing_runs=[run1], results=results,
         )
-        bp, vp = self._patch_sigstore_statement(bind_hex)
+        bp, vp = self._patch_sigstore_statement(
+            bind_hex, __import__("json").loads(run1["results_canonical"]))
         with bp, vp:
             runner = CliRunner()
             result = runner.invoke(main, ["audit", path])
@@ -5376,7 +5330,8 @@ class TestContributingRunsProvenance:
             tmp_path, contributing_runs=[run1], results=results,
         )
         # Bundle Subject digest differs from the entry's claimed bind hash.
-        bp, vp = self._patch_sigstore_statement("ef" * 32)
+        bp, vp = self._patch_sigstore_statement("ef" * 32, [
+            {"assertion_id": "asrt_001", "result": "pass", "tier": 1}])
         with bp, vp:
             runner = CliRunner()
             result = runner.invoke(main, ["audit", path])
@@ -5408,7 +5363,8 @@ class TestContributingRunsProvenance:
         path, _ = self._build_pkg(
             tmp_path, contributing_runs=[run1], results=results,
         )
-        bp, vp = self._patch_sigstore_statement("cd" * 32)
+        bp, vp = self._patch_sigstore_statement("cd" * 32, [
+            {"assertion_id": "asrt_001", "result": "pass", "tier": 1}])
         with bp, vp:
             runner = CliRunner()
             result = runner.invoke(main, ["audit", path])
@@ -5475,7 +5431,8 @@ class TestContributingRunsProvenance:
             tmp_path, contributing_runs=[run1, run2, run3], results=results,
             provenance_health=health,
         )
-        bp, vp = self._patch_sigstore_statement(bind_hex)
+        bp, vp = self._patch_sigstore_statement(
+            bind_hex, __import__("json").loads(run1["results_canonical"]))
         with bp, vp:
             runner = CliRunner()
             result = runner.invoke(main, ["audit", path])
@@ -6143,7 +6100,7 @@ class TestSigstoreNoOpNoticeSuppression:
                 {"name": "test", "digest": {"sha256": bundle_bind_hash_hex}},
             ],
             "predicateType": "https://mipiti.io/attestations/v1/verification-run",
-            "predicate": {"model_id": "m1", "pipeline": {}},
+            "predicate": predicate(),
         }
         return str(path), statement
 
@@ -6153,12 +6110,8 @@ class TestSigstoreNoOpNoticeSuppression:
         plus an unrelated record that must survive the filter."""
         import json as _j
         import logging as _logging
-        from datetime import datetime, timezone
 
-        fake_cert = MagicMock()
-        fake_cert.subject.rfc4514_string.return_value = ""
-        fake_cert.not_valid_before_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
-        fake_cert.not_valid_after_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
+        fake_cert = ci_certificate()
         fake_bundle = MagicMock()
         fake_bundle.signing_certificate = fake_cert
 

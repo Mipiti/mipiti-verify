@@ -1359,7 +1359,8 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
     type=PRIVATE_KEY,
     envvar="MIPITI_WORKSPACE_SIGNING_KEY",
     help=(
-        "PEM ECDSA P-256 private key for workspace-attested submission: "
+        "The workspace's PEM ECDSA P-256 private key, which signs the run's "
+        "statement (its model, pipeline, assertions and results) offline: "
         "the file's path, or the PEM text itself (a CI secret as held). "
         "Used when no OIDC token is available (Jenkins, Buildkite, "
         "self-managed GitLab without ID tokens), or when "
@@ -1414,8 +1415,8 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
         "vault-transit:<mount>/<key> (Vault Enterprise or OpenBao transit, "
         "VAULT_ADDR with VAULT_TOKEN or VAULT_ROLE). "
         "Every attested submission then also carries an ML-DSA-87 signature "
-        "by it: over the same bytes as a workspace-key signature "
-        "(--workspace-signing-key) or customer DSSE bundle (--customer-key), "
+        "by it: over the same bytes as the signature of a workspace key "
+        "(--workspace-signing-key) or customer key (--customer-key), "
         "and over the run's results hash for a keyless (Sigstore) run. "
         "Required for every run by a workspace that registered the matching "
         "public key. Never used alone: with no workspace key, customer key "
@@ -4355,6 +4356,17 @@ def _print_assertion_summary_row(r: dict) -> None:
             console.print(f"      {first_line}")
 
 
+def _certificate_failure(cert, statement) -> str:
+    """Why a keyless run's certificate does not name the repository whose CI
+    signed it, at the commit its statement says it is of, or ``""``."""
+    from .seen_locations import certificate_problem
+
+    predicate = statement.get("predicate") if isinstance(statement, dict) else None
+    pipeline = predicate.get("pipeline") if isinstance(predicate, dict) else None
+    commit = pipeline.get("commit_sha") if isinstance(pipeline, dict) else None
+    return certificate_problem(cert, commit=str(commit or ""))
+
+
 def _verify_run_sigstore_bundle(
     bundle_json: str,
     bundle_bind_hash: str,
@@ -4424,6 +4436,9 @@ def _verify_run_sigstore_bundle(
                 f"unexpected DSSE payload type: {payload_type!r}",
             )
         statement = json.loads(payload_bytes)
+        problem = _certificate_failure(bundle.signing_certificate, statement)
+        if problem:
+            return (False, problem)
         expected_digest = (
             bundle_bind_hash[len("sha256:"):]
             if bundle_bind_hash.startswith("sha256:")
@@ -4490,27 +4505,18 @@ def _fingerprint_of_key(public_key) -> str:
 
 
 def _run_pq_failure(ci: dict, signed_hash: str, ecdsa_kid: str, key_url: str,
-                    field: str = "signature", pq_trust=None, workspace_pin: str = "") -> str:
-    """Why a run's ML-DSA-87 signature over ``signed_hash`` (its
-    ``post_quantum`` block's ``field``) fails, or ``""`` where it verifies or
-    nothing requires one. Checked against ``pq_trust`` (a key set, or a
-    function of the ECDSA kid giving one), else the JWKS this run fetched,
-    where it fetched one, else the run's own copy of the key. A
-    workspace-signed run whose ECDSA key that set pairs with nothing is
-    paired with the auditor's pin of the workspace's companion
-    (``workspace_pin``, ``--expected-workspace-pq-key``): the pin is the key
-    set the auditor holds for that workspace."""
+                    field: str = "signature", pq_trust=None) -> str:
+    """Why the platform's ML-DSA-87 signature over a run's ``signed_hash``
+    (its ``post_quantum`` block's ``field``) fails, or ``""`` where it
+    verifies or nothing requires one. Checked against ``pq_trust`` (a key
+    set, or a function of the ECDSA kid giving one), else the JWKS this run
+    fetched, where it fetched one, else the run's own copy of the key."""
     from . import post_quantum as PQ
 
     if callable(pq_trust):
         pq_trust = pq_trust(ecdsa_kid)
     if pq_trust is None:
         pq_trust = _pq_trust_from_jwks(key_url)
-    if workspace_pin and (ci or {}).get("key_source") == "workspace" and not (
-            pq_trust is not None and pq_trust.companion_of(ecdsa_kid)):
-        pq_trust = PQ.TrustedKeys(
-            source="--expected-workspace-pq-key", companions={ecdsa_kid: workspace_pin},
-            keys=dict(pq_trust.keys) if pq_trust is not None else {})
 
     block = ci.get("post_quantum")
     block = block if isinstance(block, dict) else {}
@@ -4531,11 +4537,10 @@ def _workspace_pq_pin_failure(ci: dict, results_hash: str, pin: str) -> str:
     companion (``--expected-workspace-pq-key``), or ``""``.
 
     A workspace with a companion has every run signed by it, so every row
-    must carry the companion's signature over the row's results hash: a
-    workspace-signed row in its ``post_quantum`` block (no other signer's
-    record is kept there for it), any other row (keyless, notarized by the
-    platform alone) in its ``workspace_post_quantum`` block, and a customer
-    DSSE row in its bundle (``dsse_bundle``), over the bundle's PAE; the
+    must carry the companion's signature: one signed with the workspace's key
+    in its bundle (``dsse_bundle``), over the bundle's PAE, and any other
+    (keyless, notarized by the platform alone) in its
+    ``workspace_post_quantum`` block, over the row's results hash; the
     latest row and every contributing one alike. The key is the pinned one:
     its copy in the row must hash to the pin, and a row with no signature,
     one by another key or one that does not verify fails. Nothing here reads
@@ -4557,8 +4562,7 @@ def _workspace_pq_pin_failure(ci: dict, results_hash: str, pin: str) -> str:
                   "algorithm": bundle.get("pq_algorithm"),
                   "public_key": bundle.get("pq_public_key")}
     else:
-        name = "post_quantum" if ci.get("key_source") == "workspace" else "workspace_post_quantum"
-        fields = ci.get(name)
+        fields = ci.get("workspace_post_quantum")
         fields = fields if isinstance(fields, dict) else {}
         if not isinstance(results_hash, str) or not results_hash:
             return ("workspace post-quantum pin: the row has no results hash for the "
@@ -4578,8 +4582,40 @@ def _workspace_pq_pin_failure(ci: dict, results_hash: str, pin: str) -> str:
             if result.status != PQ.DUAL else "")
 
 
+#: Why a run whose signature is over its results' hash alone proves nothing.
+_ROWS_ONLY_SIGNATURE = (
+    "signed with a workspace key over its results alone, which names neither the model nor "
+    "the pipeline: run verification again with a current mipiti-verify."
+)
+
+
+def _pinned_key_fingerprint(customer_key_path: str | None, workspace_key: str | None) -> str:
+    """The one key the auditor pins for runs signed with the customer's own:
+    the fingerprint of ``--expected-customer-key``'s file, or
+    ``--expected-workspace-key`` as given. Both name the workspace's
+    registered key, so two that differ are a usage error."""
+    from pathlib import Path
+
+    from .customer_dsse_verifier import key_fingerprint
+
+    given = (workspace_key or "").strip().lower().removeprefix("sha256:")
+    if not customer_key_path:
+        return given
+    try:
+        held = key_fingerprint(Path(customer_key_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        console.print(f"[red]Error:[/red] --expected-customer-key could not be read ({e}).")
+        raise SystemExit(2) from e
+    if given and given != held:
+        console.print(
+            "[red]Error:[/red] --expected-customer-key and --expected-workspace-key name "
+            f"different keys ({held} and {given}). A workspace registers one key: pin it once.")
+        raise SystemExit(2)
+    return held
+
+
 def _contributing_dsse_failure(rci: dict, bundle_raw: str, results_hash: str,
-                               expected_customer_key_path: str, workspace_pq_pin: str,
+                               key_pin: str, workspace_pq_pin: str,
                                signed: list | None = None) -> str:
     """Why a contributing customer DSSE run fails, or ``""``, its predicate
     then added to ``signed``: its bundle
@@ -4587,32 +4623,24 @@ def _contributing_dsse_failure(rci: dict, bundle_raw: str, results_hash: str,
     against the auditor-pinned customer key, the Statement bound to the
     run's ``bundle_bind_hash`` (else its results hash), its ML-DSA-87
     companion paired with the workspace pin where there is one. A run
-    with no bundle, or audited without ``--expected-customer-key``, fails
+    with no bundle, or audited with no key pinned (``key_pin``), fails
     closed: the bundle's own key proves nothing."""
-    from pathlib import Path
-
     from .customer_dsse_verifier import (
         CustomerDsseVerificationError,
-        key_fingerprint,
         verify_customer_dsse_bundle,
     )
 
     if not bundle_raw:
         return "customer DSSE run carries no dsse_bundle: nothing to verify."
-    if not expected_customer_key_path:
+    if not key_pin:
         return ("customer DSSE run, and --expected-customer-key was not supplied: the "
                 "bundle's embedded key cannot be trusted without the pinned customer key.")
-    try:
-        expected_fp = key_fingerprint(
-            Path(expected_customer_key_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        return f"--expected-customer-key could not be read ({e})."
     bind_hash = rci.get("bundle_bind_hash", "")
     if not isinstance(bind_hash, str) or not bind_hash:
         bind_hash = results_hash
     try:
         verified = verify_customer_dsse_bundle(
-            bundle_raw, content_hash=bind_hash, expected_fingerprint=expected_fp,
+            bundle_raw, content_hash=bind_hash, expected_fingerprint=key_pin,
             expected_pq_fingerprint=workspace_pq_pin or "")
     except CustomerDsseVerificationError as e:
         return f"customer DSSE bundle failed to verify ({e})."
@@ -4655,19 +4683,26 @@ def _verify_contributing_runs(
     sigstore_trust_config_path: str | None,
     pq_trust=None,
     workspace_pq_pin: str = "",
-    expected_customer_key_path: str = "",
+    key_pin: str = "",
+    model_id: str = "",
     signed: list | None = None,
 ) -> dict:
     """Verify each ``contributing_runs`` entry independently and
     reconstruct the report's verification state from the verified runs.
     What the customer's side signed in each is added to ``signed``.
 
+    Where the customer's side signed the run, what the entry shows of it (its
+    results, its pipeline, the assertions it is said to determine) is held to
+    the signed statement for ``model_id``, and a difference fails the run.
+    Where the auditor pinned an identity (``expected_ci_identity``,
+    ``key_pin``), a run none of the pinned ones signed fails too.
+
     A customer DSSE run (``key_source`` ``customer_dsse``, or a
     ``dsse_bundle`` present) is verified as the latest run's is: its bundle
-    against the auditor-pinned customer key (``--expected-customer-key``),
-    its Statement bound to the run's hash, its ML-DSA-87 companion paired
-    with the workspace pin where there is one. Without the pinned key, or
-    without a bundle, the run fails closed.
+    against the auditor-pinned key (``--expected-customer-key`` or
+    ``--expected-workspace-key``), its Statement bound to the run's hash, its
+    ML-DSA-87 companion paired with the workspace pin where there is one.
+    Without the pinned key, or without a bundle, the run fails closed.
 
     Per-run verification, in order:
 
@@ -4709,6 +4744,9 @@ def _verify_contributing_runs(
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
     import base64 as _b64
+
+    from .evidence_ties import rows as _signed_rows
+    from .evidence_ties import shown_problem as _shown_problem
 
     counts = {
         _RUN_STATUS_VERIFIED: 0,
@@ -4815,6 +4853,9 @@ def _verify_contributing_runs(
         signature_b64 = rci.get("signature", "")
         if not isinstance(signature_b64, str):
             signature_b64 = ""
+        if rci.get("key_source") == "workspace":
+            tamper = True
+            notes.append((_ROWS_ONLY_SIGNATURE, _HINT_UNRESOLVED_KEY))
         if not tamper and signature_b64 and results_hash:
             key_source = rci.get("key_source", "")
             pub_pem = rci.get("public_key_pem", "")
@@ -4883,7 +4924,7 @@ def _verify_contributing_runs(
                 # ECDSA key with a companion.
                 pq_failure = _run_pq_failure(
                     rci, results_hash, _fingerprint_of_key(pub_key), key_url,
-                    pq_trust=pq_trust, workspace_pin=workspace_pq_pin)
+                    pq_trust=pq_trust)
                 if pq_failure:
                     signature_ok = False
                     tamper = True
@@ -4894,15 +4935,16 @@ def _verify_contributing_runs(
         dsse_raw = rci.get("dsse_bundle", "")
         if not isinstance(dsse_raw, str):
             dsse_raw = ""
+        predicates: list = []
+        dsse_ok = False
         if not tamper and (rci.get("key_source") == "customer_dsse" or dsse_raw):
             dsse_failure = _contributing_dsse_failure(
-                rci, dsse_raw, results_hash, expected_customer_key_path, workspace_pq_pin,
-                signed)
+                rci, dsse_raw, results_hash, key_pin, workspace_pq_pin, predicates)
             if dsse_failure:
                 tamper = True
                 notes.append((dsse_failure, _HINT_RUN_TAMPER))
             else:
-                signature_ok = True
+                signature_ok = dsse_ok = True
 
         # 3. Sigstore bundle — canonical trust anchor when present.
         # Binding is against the run entry's bundle_bind_hash (the
@@ -4933,7 +4975,7 @@ def _verify_contributing_runs(
                     expected_issuer,
                     sigstore_tuf_url,
                     sigstore_trust_config_path,
-                    signed,
+                    predicates,
                 )
                 if ok:
                     sigstore_ok = True
@@ -4944,6 +4986,43 @@ def _verify_contributing_runs(
                         f"Sigstore bundle failed to verify ({detail}).",
                         _HINT_RUN_TAMPER,
                     ))
+
+        # 4. What the entry shows of the run is what the run signed. Its own
+        # rows are read out of the statement where there is one.
+        run_rows: list | None = None
+        if results_canonical is not None:
+            try:
+                shown_rows = json.loads(results_canonical)
+            except (json.JSONDecodeError, RecursionError):
+                shown_rows = None
+            run_rows = shown_rows if isinstance(shown_rows, list) else []
+        for predicate in predicates:
+            signed_rows = _signed_rows(predicate)[1]
+            difference = _shown_problem(
+                predicate, model_id=model_id, pipeline=pipeline_raw,
+                results=signed_rows if run_rows is None else run_rows)
+            if difference:
+                tamper = True
+                notes.append((f"what the package shows of this run is not what was signed: "
+                              f"{difference}.", _HINT_RUN_TAMPER))
+            else:
+                run_rows = signed_rows
+        own = {str(r.get("assertion_id")) for r in run_rows or [] if isinstance(r, dict)}
+        if (hash_bound or predicates) and not set(aids) <= own:
+            tamper = True
+            notes.append(("the run is said to determine assertion(s) it holds no result for: "
+                          + ", ".join(sorted(set(aids) - own)[:10]) + ".", _HINT_RUN_TAMPER))
+        # 5. A pinned identity holds for every run, each signed by one of
+        # them: a run the server alone vouches for could stand in for one
+        # that failed.
+        if (expected_ci_identity or key_pin) and not (
+                dsse_ok or (sigstore_ok and expected_ci_identity)):
+            if not tamper:
+                notes.append(("no identity the auditor pinned signed this run.",
+                              _HINT_RUN_TAMPER))
+            tamper = True
+        if not tamper and signed is not None:
+            signed.extend(predicates)
 
         # Status resolution (worst-first).
         if tamper:
@@ -5007,17 +5086,9 @@ def _verify_contributing_runs(
 
         if status == _RUN_STATUS_VERIFIED:
             verified_covered_aids.update(aids)
-            if results_canonical is not None:
-                try:
-                    run_results = json.loads(results_canonical)
-                except json.JSONDecodeError:
-                    run_results = []
-                if isinstance(run_results, list):
-                    for r in run_results:
-                        if isinstance(r, dict) and r.get("assertion_id"):
-                            reconstructed[r["assertion_id"]] = r.get(
-                                "result", ""
-                            )
+            for r in run_rows or []:
+                if isinstance(r, dict) and r.get("assertion_id"):
+                    reconstructed[str(r["assertion_id"])] = r.get("result", "")
 
     # Reconstructed model verification state from verified runs.
     if reconstructed:
@@ -5232,12 +5303,11 @@ def _verify_contributing_runs(
     "expected_workspace_key_fingerprint",
     default=None,
     help=(
-        "Pin the expected workspace ECDSA public-key fingerprint on every "
-        "embedded workspace-signed submission. Defends against the 'compromised "
-        "Mipiti' scenario: a fabricated report containing a workspace signature "
-        "from an attacker-held key will fail verification because the "
-        "recomputed fingerprint of the public key actually used for "
-        "verification will not match the customer's known workspace key. "
+        "Pin the workspace's registered ECDSA public key by its fingerprint: "
+        "what --expected-customer-key pins by its file, and either is "
+        "enough. Every run in the package must then be signed by that key "
+        "(or by the --expected-ci-identity also pinned), so a report "
+        "fabricated with another key, or with none, fails. "
         "The fingerprint is the SHA-256 hex of the DER SubjectPublicKeyInfo "
         "encoding of the workspace's registered public key (visible in the "
         "workspace settings UI)."
@@ -5250,13 +5320,15 @@ def _verify_contributing_runs(
     type=click.Path(exists=True, dir_okay=False),
     help=(
         "Path to the customer's PEM ECDSA P-256 public key, pinned "
-        "out-of-band, for verifying customer-keyed offline DSSE "
-        "attestations (key_source = customer_dsse). The verifier "
+        "out-of-band, for verifying runs signed with the customer's own key "
+        "(--customer-key or --workspace-signing-key; key_source = "
+        "customer_dsse). The verifier "
         "reconstructs the DSSE PAE from the embedded payload, checks "
         "the signature, and requires the SHA-256 fingerprint of this "
         "pinned key's DER SubjectPublicKeyInfo to equal the key that "
         "actually signed the bundle — the vendor-independence gate. A "
-        "swapped or vendor-substituted key fails here. Required when "
+        "swapped or vendor-substituted key fails here. This or "
+        "--expected-workspace-key is required when "
         "the package carries a customer_dsse envelope: without the pin "
         "the bundle's embedded PEM cannot be trusted and the audit "
         "fails closed."
@@ -5271,7 +5343,7 @@ def _verify_contributing_runs(
         "SHA-256 of the raw public key, shown in the workspace settings). "
         "Every run in the package must then carry a verifying ML-DSA-87 "
         "signature by this key over the run's results hash (over the PAE "
-        "for a customer DSSE bundle), whatever else signed it, keyless "
+        "for a run signed with the customer's own key), whatever else signed it, keyless "
         "(Sigstore) runs included: a run without one fails. The signature "
         "is what ties a run to the pinned workspace; the package's own "
         "workspace fields are never read for it. Pin it for runs made after "
@@ -5531,15 +5603,23 @@ def audit(
     Identity pinning (defense against compromised-platform forgery): pin the
     customer's expected upstream identity via --expected-ci-identity or
     --ci-identity-from-env (Sigstore submissions) and/or --expected-workspace-key
-    (workspace-ECDSA submissions). With these pins, a fabricated report
-    containing upstream evidence bound to a different identity than the
-    customer's CI fails verification regardless of how clean the platform's
-    outer signature appears. The OIDC issuer is derived from the auditor-
-    pinned SAN's prefix (github.com → GitHub Actions, gitlab.com → GitLab);
-    self-hosted issuers require explicit --expected-issuer. Workspace-key
-    pinning recomputes the fingerprint from the public key actually used
-    for verification, so a forged package cannot pass the pin by attaching
-    an attacker-held key while claiming the customer's fingerprint.
+    or --expected-customer-key (runs signed with the customer's own key). With
+    a pin, every run in the package, the latest and each contributing one,
+    must be signed by an identity you pinned: a fabricated report bound to a
+    different identity than the customer's CI fails verification regardless
+    of how clean the platform's outer signature appears. The OIDC issuer is
+    derived from the auditor-pinned SAN's prefix (github.com → GitHub Actions,
+    gitlab.com → GitLab); self-hosted issuers require explicit
+    --expected-issuer. Key pinning recomputes the fingerprint from the public
+    key actually used for verification, so a forged package cannot pass the
+    pin by attaching an attacker-held key while claiming the customer's
+    fingerprint.
+
+    What is shown is what was signed: the model, the pipeline and every
+    result the package shows of a signed run are compared with the run's own
+    signed statement, and a difference fails the audit. A certificate names a
+    repository only where the CI service that vouched for it hosts that
+    repository.
 
     Vendor-survivability (defense against loss-of-platform): pass
     --rekor-anchor and --expected-anchor-identity to resolve the
@@ -5647,6 +5727,8 @@ def _audit_impl(
     # The key sets read are this audit's alone.
     _JWKS_DOCS.clear()
     _ANCHOR_MANIFESTS.clear()
+    key_pin = _pinned_key_fingerprint(
+        expected_customer_key_path, expected_workspace_key_fingerprint)
     # Resolve --ci-identity-from-env to an explicit SAN. Precedence:
     # explicit flag (or MIPITI_VERIFY_CI_IDENTITY env var) > auto-derive
     # flag > none. When both are set we surface a notice on divergence
@@ -5700,8 +5782,8 @@ def _audit_impl(
     # defense, so accepting this configuration silently would let
     # misconfiguration ship to production. Same precedent as
     # --expected-issuer alone (which has zero effect): fail closed.
-    # --expected-customer-key satisfies the same constraint for the
-    # customer-keyed offline DSSE path: the predicate is signed by the
+    # --expected-customer-key or --expected-workspace-key satisfies the same
+    # constraint for a run signed that way: the predicate is signed by the
     # customer's own key, and the fingerprint pin binds verification to
     # that exact key. Predicate pins are therefore meaningful (an
     # attacker cannot mint a predicate the customer's key didn't sign),
@@ -5709,13 +5791,14 @@ def _audit_impl(
     if (
         (expected_model_id or expected_commit_sha or expected_source_digest)
         and not expected_ci_identity
-        and not expected_customer_key_path
+        and not key_pin
     ):
         console.print(
             "[red]Error:[/red] --expected-model-id / --expected-commit-sha "
             "require --expected-ci-identity (or --ci-identity-from-env / "
-            "MIPITI_VERIFY_CI_IDENTITY), or --expected-customer-key for the "
-            "customer-keyed offline DSSE path. Without a pin constraining "
+            "MIPITI_VERIFY_CI_IDENTITY), or --expected-customer-key / "
+            "--expected-workspace-key for a run signed with the customer's "
+            "own key. Without a pin constraining "
             "whose key produced the attestation, an attacker can craft any "
             "predicate values matching your pins — the predicate pins offer "
             "no compromised-platform defense on their own."
@@ -5882,7 +5965,7 @@ def _audit_impl(
     # which the verifier resolves the same way as the HTML scheme:
     # JWKS-keyed public-key lookup by fingerprint, ECDSA-P256 verify.
     # When the PDF additionally carries an audit envelope (Sigstore
-    # bundles, workspace-ECDSA signatures, content_integrity payload),
+    # bundles, customer-signed statements, content_integrity payload),
     # we ALSO dispatch through the JSON audit code path so identity-
     # pinning flags work end-to-end.
     # Tracks the platform pubkey resolved by the PDF outer-signature
@@ -5910,7 +5993,8 @@ def _audit_impl(
         envelope = _extract_pdf_audit_envelope(pdf_bytes)
         pinning_requested = bool(
             expected_ci_identity
-            or expected_workspace_key_fingerprint
+            or key_pin
+            or expected_workspace_pq_fingerprint
             or expected_model_id
             or expected_commit_sha
             or expected_source_digest
@@ -5935,7 +6019,8 @@ def _audit_impl(
             if pinning_requested:
                 console.print(
                     "[red]Error:[/red] identity-pinning flags "
-                    "(--expected-ci-identity / --expected-workspace-key / "
+                    "(--expected-ci-identity / --expected-customer-key / "
+                    "--expected-workspace-key / --expected-workspace-pq-key / "
                     "--expected-model-id / --expected-commit-sha) require an "
                     "audit envelope with CI verification evidence. This PDF "
                     "is a model-only export (no CI runs yet) so pinning "
@@ -5995,7 +6080,7 @@ def _audit_impl(
     if content.strip().startswith("<!DOCTYPE") or content.strip().startswith("<html"):
         # Identity-pinning flags only apply to JSON audit packages —
         # HTML reports don't carry the upstream evidence (Sigstore
-        # bundles, workspace-ECDSA submission signatures) that those
+        # bundles, customer-signed statements) that those
         # flags pin against. Same fail-closed precedent as
         # `--expected-issuer` alone: the auditor explicitly asked for
         # an enforcement that the input format cannot deliver, so
@@ -6006,14 +6091,16 @@ def _audit_impl(
         # they must use a JSON audit package.
         if (
             expected_ci_identity
-            or expected_workspace_key_fingerprint
+            or key_pin
+            or expected_workspace_pq_fingerprint
             or expected_model_id
             or expected_commit_sha
             or expected_source_digest
         ):
             console.print(
                 "[red]Error:[/red] identity-pinning flags "
-                "(--expected-ci-identity / --expected-workspace-key / "
+                "(--expected-ci-identity / --expected-customer-key / "
+                "--expected-workspace-key / --expected-workspace-pq-key / "
                 "--expected-model-id / --expected-commit-sha) only apply to "
                 "JSON audit packages. HTML reports do not carry the upstream "
                 "evidence those flags pin against, so the configuration "
@@ -6223,6 +6310,9 @@ def _audit_impl(
                                 "(expected 'application/vnd.in-toto+json')"
                             )
                         statement = json.loads(payload_bytes)
+                        _named = _certificate_failure(cert, statement)
+                        if _named:
+                            raise ValueError(f"the run was {_named}")
                         bundle_bind_hash_raw = ci.get("bundle_bind_hash", "")
                         if not isinstance(bundle_bind_hash_raw, str):
                             bundle_bind_hash_raw = ""
@@ -6388,6 +6478,8 @@ def _audit_impl(
                         provenance_verified = True
                         signed_predicates.append(statement.get("predicate"))
                         console.print("  Bundle signature: [green]VERIFIED[/green]")
+                        from .seen_locations import certified_repo
+                        console.print(f"  Signed by CI of:  {certified_repo(cert)}")
                         console.print("  Rekor inclusion:  [green]VERIFIED[/green] (Merkle proof checked)")
                         if bundle_bind_signature:
                             console.print(
@@ -6562,7 +6654,7 @@ def _audit_impl(
                 # bundle without the corresponding hash is a malformed
                 # / tampered package shape. Fail unconditionally
                 # (regardless of pins) — accepting the package as
-                # VERIFIED via a workspace-ECDSA fallback would emit
+                # VERIFIED on the signature beside it would emit
                 # "VERIFIED — content intact" while a Sigstore bundle
                 # the auditor sees in the package was effectively
                 # ignored, which is misleading.
@@ -6833,16 +6925,10 @@ def _audit_impl(
     #                           rotated keys still verify
     #                           indefinitely. The embedded
     #                           public_key_pem is the verifier input.
-    #   "workspace"           — customer-uploaded ECDSA P-256 key.
-    #                           Customers upload these in Workspace
-    #                           Settings > Security > Signing Key for
-    #                           CI systems that don't issue OIDC
-    #                           tokens (Jenkins, Buildkite, air-gapped
-    #                           runners, etc.). The embedded
-    #                           public_key_pem is the verifier input;
-    #                           the embedded workspace_id binds the
-    #                           key to the workspace that owns the
-    #                           threat model.
+    #   "workspace"           — a signature by a customer-uploaded key over
+    #                           the results alone. It names neither the
+    #                           model nor the pipeline, so it proves
+    #                           nothing of this report and is refused.
     #   "unverifiable_orphan" — the row's fingerprint does not appear
     #                           in the issuer's published key set
     #                           (JWKS / retired-keys history /
@@ -6850,26 +6936,24 @@ def _audit_impl(
     #                           signature half cannot be checked, but
     #                           when the row carries Sigstore
     #                           provenance the report remains verified
-    #                           via that path. Pinning
-    #                           --expected-workspace-key on an
-    #                           unresolved fingerprint is treated as
-    #                           a hard fail since the pin's intent
-    #                           cannot be satisfied.
+    #                           via that path.
     #
     # Audit envelopes without a `key_source` field (older issuer
     # builds) fall through to the legacy fingerprint-blind PEM
     # verification — same behaviour as before this discriminator was
     # introduced, so older packages continue to verify unchanged.
-    #   "customer_dsse"       — customer-keyed offline DSSE attestation.
-    #                           For air-gapped / non-Sigstore CI: the
-    #                           customer signs a standard DSSE / in-toto
-    #                           Statement with their own ECDSA P-256 key
-    #                           offline (no Fulcio, no Rekor). The
-    #                           customer-signed bundle travels opaquely
-    #                           in content_integrity.dsse_bundle. Trust
+    #   "customer_dsse"       — a run signed with the customer's own key,
+    #                           the one the workspace registered. For CI
+    #                           that issues no OIDC tokens, or is
+    #                           air-gapped: the customer signs a standard
+    #                           DSSE / in-toto Statement with their ECDSA
+    #                           P-256 key offline (no Fulcio, no Rekor).
+    #                           The bundle travels opaquely in
+    #                           content_integrity.dsse_bundle. Trust
     #                           derives entirely from the auditor pinning
     #                           the customer's public-key fingerprint
-    #                           out-of-band via --expected-customer-key;
+    #                           out-of-band via --expected-customer-key
+    #                           or --expected-workspace-key;
     #                           the embedded PEM and Mipiti's stored copy
     #                           are convenience only. Verified fully
     #                           offline here.
@@ -6884,6 +6968,7 @@ def _audit_impl(
     if not isinstance(dsse_bundle_raw, str):
         dsse_bundle_raw = ""
     customer_dsse_handled = False
+    dsse_verified = False
     if key_source == "customer_dsse" or dsse_bundle_raw:
         customer_dsse_handled = True
         console.print("\n[bold]Customer-keyed offline DSSE[/bold]")
@@ -6893,9 +6978,9 @@ def _audit_impl(
                 "no content_integrity.dsse_bundle — nothing to verify.[/red]"
             )
             has_failure = True
-        elif not expected_customer_key_path:
+        elif not key_pin:
             # Fail loudly: the fingerprint pin IS the trust basis for
-            # this path. Without --expected-customer-key the bundle's
+            # this path. Without a pinned key the bundle's
             # embedded PEM cannot be trusted, so we never silently accept
             # it — the audit fails closed.
             console.print(
@@ -6904,23 +6989,16 @@ def _audit_impl(
                 "trust derives entirely from the auditor pinning the "
                 "customer's public-key fingerprint out-of-band; without "
                 "the pin the embedded key cannot be trusted. Re-run with "
-                "--expected-customer-key <customer-public-key.pem>.[/red]"
+                "--expected-customer-key <customer-public-key.pem>, or "
+                "--expected-workspace-key <its fingerprint>.[/red]"
             )
             has_failure = True
         else:
             try:
-                from pathlib import Path
-
                 from .customer_dsse_verifier import (
                     CustomerDsseVerificationError,
-                    key_fingerprint,
                     verify_customer_dsse_bundle,
                 )
-
-                expected_pem = Path(expected_customer_key_path).read_text(
-                    encoding="utf-8"
-                )
-                expected_fp = key_fingerprint(expected_pem)
 
                 # Step 4 binds the Statement subject digest to the
                 # report's content hash. The issuer mints that value
@@ -6938,13 +7016,14 @@ def _audit_impl(
                 result = verify_customer_dsse_bundle(
                     dsse_bundle_raw,
                     content_hash=bind_hash,
-                    expected_fingerprint=expected_fp,
+                    expected_fingerprint=key_pin,
                     expected_pq_fingerprint=expected_workspace_pq_fingerprint or "",
                 )
                 content_verified = True
+                dsse_verified = True
                 signed_predicates.append(result.predicate)
                 console.print(
-                    f"  Pinned key fp:   {expected_fp}"
+                    f"  Pinned key fp:   {key_pin}"
                 )
                 console.print(
                     "  DSSE signature:  [green]VALID[/green] "
@@ -6961,7 +7040,7 @@ def _audit_impl(
                                   f"[/yellow] ({_dsse_pq.detail})")
                 console.print(
                     f"  Identity pin:    [green]MATCHED[/green] "
-                    f"(customer key = {expected_fp!r})"
+                    f"(customer key = {key_pin!r})"
                 )
                 console.print(
                     "  Subject digest:  [green]BOUND[/green] "
@@ -7032,6 +7111,9 @@ def _audit_impl(
         # The customer-signed bundle is authoritative for this row; the
         # generic ci["signature"] dispatch below is intentionally skipped.
         pass
+    elif key_source == "workspace":
+        console.print(f"  Signature:       [red]REFUSED[/red]: {_ROWS_ONLY_SIGNATURE}")
+        has_failure = True
     elif ci and ci.get("signature"):
         try:
             from cryptography.hazmat.primitives import hashes, serialization
@@ -7058,40 +7140,6 @@ def _audit_impl(
                     "  Signature:       [cyan]SKIPPED[/cyan] "
                     "(Sigstore provenance is the trust anchor for this row)"
                 )
-                # Identity-pin enforcement still applies even for
-                # sigstore rows: if the auditor pinned
-                # --expected-workspace-key, we recompute the fingerprint
-                # from public_key_pem (when populated) and compare it
-                # to the pin. Match = pin satisfied; mismatch = forged-
-                # key attack or wrong pin. Without pub_pem we can't do
-                # the comparison cryptographically — fail explicitly.
-                if expected_workspace_key_fingerprint:
-                    if not pub_pem:
-                        console.print(
-                            "  [red]--expected-workspace-key was pinned but the "
-                            "package has no public_key_pem to recompute the "
-                            "fingerprint from.[/red]"
-                        )
-                        has_failure = True
-                    else:
-                        pub_key = serialization.load_pem_public_key(pub_pem.encode())
-                        der_bytes = pub_key.public_bytes(
-                            serialization.Encoding.DER,
-                            serialization.PublicFormat.SubjectPublicKeyInfo,
-                        )
-                        computed_fp = hashlib.sha256(der_bytes).hexdigest()
-                        if computed_fp == expected_workspace_key_fingerprint:
-                            console.print(
-                                f"  Identity pin:    [green]MATCHED[/green] "
-                                f"(workspace key = {expected_workspace_key_fingerprint!r})"
-                            )
-                        else:
-                            console.print(
-                                f"  Identity pin:    [red]MISMATCH[/red] "
-                                f"(expected {expected_workspace_key_fingerprint!r}, "
-                                f"got {computed_fp!r})."
-                            )
-                            has_failure = True
             elif key_source == "unverifiable_orphan":
                 # Key-source-aware paths take precedence over the
                 # legacy fingerprint-blind PEM verification below. The
@@ -7109,12 +7157,6 @@ def _audit_impl(
                     "the report remains verified."
                 )
                 _remediation_hint(_HINT_UNRESOLVED_KEY, indent="  ")
-                if expected_workspace_key_fingerprint:
-                    console.print(
-                        "  [red]--expected-workspace-key was pinned but the "
-                        "row's fingerprint did not resolve to any known key.[/red]"
-                    )
-                    has_failure = True
             elif pub_pem:
                 pub_key = serialization.load_pem_public_key(pub_pem.encode())
                 sig = base64.b64decode(ci["signature"])
@@ -7127,8 +7169,7 @@ def _audit_impl(
                 # package's `key_fingerprint` field is just metadata —
                 # a forged package could attach an attacker-controlled
                 # PEM (which signs anything the attacker wants) and
-                # claim any fingerprint it likes, defeating the
-                # --expected-workspace-key pin.
+                # claim any fingerprint it likes.
                 der_bytes = pub_key.public_bytes(
                     serialization.Encoding.DER,
                     serialization.PublicFormat.SubjectPublicKeyInfo,
@@ -7139,8 +7180,7 @@ def _audit_impl(
                 console.print("  Signature:       [green]VALID[/green]")
                 # The platform's ML-DSA-87 signature over the same hash.
                 ci_pq_failure = _run_pq_failure(
-                    ci, stored_hash, computed_fp, key_url, pq_trust=pq_trust,
-                    workspace_pin=expected_workspace_pq_fingerprint or "")
+                    ci, stored_hash, computed_fp, key_url, pq_trust=pq_trust)
                 if ci_pq_failure:
                     content_verified = False
                     console.print(f"  Post-quantum:    [red]FAILED: {ci_pq_failure}[/red]")
@@ -7154,61 +7194,53 @@ def _audit_impl(
                         "key actually used for verification — possible forgery."
                     )
                     has_failure = True
-                # Identity pin: when the auditor supplied
-                # --expected-workspace-key, the recomputed fingerprint
-                # of the public key actually used for verification MUST
-                # match the customer's known workspace key. Mismatch =
-                # either a platform-notarized submission (workspace
-                # path wasn't used) or a forged signature from a
-                # different key. Either way, the auditor wanted strict
-                # matching, so fail loudly.
-                if expected_workspace_key_fingerprint:
-                    if computed_fp == expected_workspace_key_fingerprint:
-                        console.print(
-                            f"  Identity pin:    [green]MATCHED[/green] "
-                            f"(workspace key = {expected_workspace_key_fingerprint!r})"
-                        )
-                    else:
-                        console.print(
-                            f"  Identity pin:    [red]MISMATCH[/red] "
-                            f"(expected {expected_workspace_key_fingerprint!r}, "
-                            f"got {computed_fp!r}). Possible causes: this submission "
-                            "was platform-notarized rather than workspace-signed, "
-                            "or the report was forged with a different key."
-                        )
-                        has_failure = True
-                else:
-                    console.print(
-                        "  Identity pin:    [yellow]SKIPPED[/yellow] "
-                        "(no --expected-workspace-key pinned)"
-                    )
             else:
                 console.print("  [yellow]No public key in package — cannot verify signature[/yellow]")
-                if expected_workspace_key_fingerprint:
-                    console.print(
-                        "  [red]--expected-workspace-key was pinned but the "
-                        "package has no public_key_pem to recompute the "
-                        "fingerprint from.[/red]"
-                    )
-                    has_failure = True
         except Exception as e:
             console.print(f"  Signature:       [red]INVALID: {_signature_failure(e)}[/red]")
             _remediation_hint(_HINT_RUN_TAMPER, indent="  ")
             has_failure = True
     else:
         console.print("  [yellow]No content integrity signature in package[/yellow]")
-        # Same logic as the missing-bundle case: when the auditor pinned
-        # the workspace key, omitting the content_integrity signature is
-        # itself a failure. A compromised platform could otherwise drop
-        # the signature to bypass the pin.
-        if expected_workspace_key_fingerprint:
-            console.print(
-                "  [red]--expected-workspace-key was pinned but the package "
-                "carries no content_integrity signature. The pin's intent "
-                "(workspace-signed submissions) cannot be satisfied without "
-                "a signature to verify.[/red]"
-            )
+
+    # A pinned identity: the latest run is signed by one of those the auditor
+    # pinned, whatever the platform says beside it. The platform's own
+    # signature, or a key's PEM the package merely carries, is not one.
+    if (expected_ci_identity or key_pin) and not (
+            dsse_verified or (provenance_verified and expected_ci_identity)):
+        console.print(
+            "  Identity pin:    [red]NOT SATISFIED[/red] (the run is not signed by "
+            + " or ".join(
+                ([f"the CI identity {expected_ci_identity!r}"] if expected_ci_identity else [])
+                + ([f"the key {key_pin!r}"] if key_pin else []))
+            + "). Possible causes: the run was signed another way, which needs its own "
+            "pin, was signed by the platform alone, or the report was forged.")
+        has_failure = True
+    elif not (expected_ci_identity or key_pin) and not provenance_verified:
+        console.print(
+            "  Identity pin:    [yellow]SKIPPED[/yellow] (no identity pinned: only the "
+            "platform says whose run this is)")
+
+    # What the package shows of the latest run is what the run signed. The
+    # statement is the customer's; everything beside it is the platform's
+    # copy, under the platform's own signatures.
+    for _predicate in signed_predicates:
+        from .evidence_ties import copies_problem, shown_problem
+
+        _run_shown = pkg.get("verification_run")
+        _run_shown = _run_shown if isinstance(_run_shown, dict) else {}
+        _model_shown = pkg.get("model") if isinstance(pkg.get("model"), dict) else {}
+        _difference = shown_problem(
+            _predicate, model_id=_model_shown.get("id"), results=_run_shown.get("results"),
+            pipeline=_run_shown.get("pipeline")) or copies_problem(
+                pkg, _run_shown.get("results") or [])
+        if _difference:
+            console.print("  As signed:       [red]NO[/red] (what the package shows of the run "
+                          f"is not what was signed: {_difference})")
+            _remediation_hint(_HINT_RUN_TAMPER, indent="  ")
             has_failure = True
+        else:
+            console.print("  As signed:       [green]YES[/green] (model, pipeline and results)")
 
     # The workspace's post-quantum companion, pinned: the latest run, however
     # it was signed (a customer DSSE row over its bundle's PAE).
@@ -7566,7 +7598,9 @@ def _audit_impl(
             sigstore_trust_config_path=sigstore_trust_config_path,
             pq_trust=pq_trust,
             workspace_pq_pin=expected_workspace_pq_fingerprint or "",
-            expected_customer_key_path=expected_customer_key_path or "",
+            key_pin=key_pin,
+            model_id=str((pkg.get("model") or {}).get("id") or "")
+            if isinstance(pkg.get("model"), dict) else "",
             signed=signed_predicates,
         )
         if run_prov["failed"]:
@@ -7794,7 +7828,8 @@ def _audit_impl(
         # Auditor pin enforcement.
         pin_lines = [
             ("Identity (SAN/issuer):  ", expected_ci_identity, "--expected-ci-identity"),
-            ("Workspace key:          ", expected_workspace_key_fingerprint, "--expected-workspace-key"),
+            ("Customer's own key:     ", key_pin, "--expected-customer-key"
+             if expected_customer_key_path else "--expected-workspace-key"),
             ("Model ID:               ", expected_model_id, "--expected-model-id"),
             ("Commit SHA:             ", expected_commit_sha, "--expected-commit-sha"),
             ("Source digest:          ", expected_source_digest, "--expected-source-digest"),
