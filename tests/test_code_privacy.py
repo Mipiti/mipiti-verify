@@ -339,6 +339,44 @@ def test_evidence_filed_elsewhere_still_runs_and_is_listed_for_approval(repo, se
     assert "Nothing" in _cli(repo, "approve", "m1")
 
 
+def test_the_lists_are_the_repository_roots_whatever_a_run_is_given(repo, server, monkeypatch):
+    """A project below the root, or a variable, brings no list of its own."""
+    from mipiti_verify.approvals import approver_line
+    from mipiti_verify.checkout import Checkout
+    from mipiti_verify.code_refs import new_key_line
+    _protected(repo)
+    own = (repo / ".mipiti/approvers").read_text()
+    below = repo / "src" / ".mipiti"
+    below.mkdir()
+    other = machine_keys.Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    (below / "approvers").write_text(approver_line("other", other) + "\n")
+    (below / "path-key").write_text(new_key_line() + "\n")
+    (below / "readers").write_text("not a reader\n")
+    for name in ("APPROVERS", "APPROVERS_FILE", "READERS", "READERS_FILE", "PATH_KEY",
+                 "PATH_KEY_FILE"):
+        monkeypatch.setenv(f"MIPITI_{name}", str(below))
+    root, project = Checkout(repo), Checkout(repo / "src")
+    assert [a.name for a in project.approvers] == ["laptop"] and "laptop" in own
+    assert project.approvers == root.approvers and project.readers == root.readers
+    assert project.keys == root.keys
+    served = server.assertions["a1"]
+    assert project.admit("m1", served)[1] == ""
+    (repo / ".mipiti/approvers").unlink()
+    assert "lists no approver" in Checkout(repo / "src").admit("m1", served)[2]
+
+
+def test_no_command_takes_another_place_for_the_lists():
+    def params(command, name=""):
+        for p in command.params:
+            yield name, " ".join([*p.opts, *([p.envvar] if isinstance(p.envvar, str)
+                                             else p.envvar or [])]).lower()
+        for sub, held in getattr(command, "commands", {}).items():
+            yield from params(held, f"{name} {sub}")
+    named = [(c, p) for c, p in params(main)
+             if any(w in p.replace("_", "-") for w in ("approver", "readers", "path-key"))]
+    assert named == []
+
+
 def test_a_removed_approvers_checks_stop(repo, server):
     _protected(repo)
     (repo / ".mipiti/approvers").write_text("")
