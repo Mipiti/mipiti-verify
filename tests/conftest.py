@@ -128,6 +128,8 @@ def package_json(project_root: Path) -> Path:
 # one that wants a variable sets it explicitly and still wins, because
 # monkeypatch.setenv in the test body runs after this fixture.
 _AMBIENT_CI_ENV = (
+    # which CI this is, which decides the variables the commit is read from
+    "GITHUB_ACTIONS", "GITLAB_CI",
     # commit under verification
     "GITHUB_SHA", "CI_COMMIT_SHA", "CIRCLE_SHA1", "BUILDKITE_COMMIT",
     # workload identity for keyless signing
