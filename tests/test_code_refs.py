@@ -52,6 +52,18 @@ def test_a_token_opens_only_as_its_kind_and_under_its_key():
         assert "app.py" not in str(caught.value)
 
 
+def test_a_token_cut_short_or_spelled_otherwise_is_refused_and_never_a_crash():
+    token = KEYS.seal_path("src/app.py")
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    cut = [token[:n] for n in range(len(token)) if is_token(token[:n])]
+    assert {len(t.split(".")[2]) % 4 for t in cut} == {0, 1, 2, 3}
+    for other in (*cut, *(token[:-1] + c for c in letters if c != token[-1])):
+        assert not KEYS.opens(other)
+        for opened in (KEYS.open_path, KEYS.open_cite, KEYS.open_place, KEYS.seal_path):
+            with pytest.raises(RefError):
+                opened(other)
+
+
 @given(st.integers(min_value=0, max_value=200), st.integers(min_value=1, max_value=255))
 def test_an_altered_token_does_not_open(at, flip):
     prefix, key_id, body = KEYS.seal_path("src/app.py").split(".")

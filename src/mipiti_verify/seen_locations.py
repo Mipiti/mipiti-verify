@@ -293,7 +293,10 @@ def _extension(cert: Any, oid: str) -> str:
     except Exception:
         return ""
     if isinstance(raw, bytes) and len(raw) > 2 and raw[0] == 0x0C:
-        return raw[2:2 + raw[1]].decode("utf-8", "replace")
+        # A text of 128 bytes or more has its length in the bytes that follow.
+        size = raw[1] & 0x7F if raw[1] & 0x80 else 0
+        length = int.from_bytes(raw[2:2 + size], "big") if size else raw[1]
+        return raw[2 + size:2 + size + length].decode("utf-8", "replace")
     return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
 
 

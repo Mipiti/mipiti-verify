@@ -199,10 +199,14 @@ def test_a_file_is_named_however_its_path_is_written():
     files = {"services/pay/src/Auth.py", "docs/My Notes.md"}
     for said in ("services/pay/src/Auth.py", "SERVICES/pay/src/auth.py", "src/Auth.py",
                  r"src\Auth.py", "src/Auth.py::login", "src/Auth.py#L3", "--file=src/Auth.py",
-                 "a|src/Auth.py", "./src/Auth.py:3-9"):
+                 "a|src/Auth.py", "./src/Auth.py:3-9", "src/Auth.py:12:5", "src/Auth.py:login",
+                 "HEAD:services/pay/src/Auth.py", "/home/me/app/services/pay/src/Auth.py:7",
+                 "file:///home/me/app/services/pay/src/Auth.py", "a/services/pay/src/Auth.py",
+                 r"C:\app\services\pay\src\Auth.py"):
         assert named_files(f"see {said} there", files), said
     # What is not told from other words: a name alone, and one with a space.
-    for said in ("Auth.py", "docs/My Notes.md", "ay/src/Auth.py", "pay/src", "src/Auth"):
+    for said in ("Auth.py", "docs/My Notes.md", "ay/src/Auth.py", "pay/src", "src/Auth",
+                 "https://example.com/services/pay/src/Auth.py", "/other/src/Auth.py"):
         assert named_files(f"see {said} there", files) == [], said
 
 

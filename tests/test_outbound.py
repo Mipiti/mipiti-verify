@@ -87,7 +87,12 @@ def test_an_unquoted_configuration_value_goes():
 def test_paths_and_lines_go(out):
     assert out.text("See src/services/auth.py:12, auth.py, services/auth.py and src/services/ "
                     "at lines 10-12 (line 4, L7), docs/read me.txt.") \
-        == (f"See {FILE}:12, {FILE}, {FILE} and {DIRECTORY} at {LINE} ({LINE}, {LINE}), {FILE}.")
+        == (f"See {FILE}, {FILE}, {FILE} and {DIRECTORY} at {LINE} ({LINE}, {LINE}), {FILE}.")
+
+
+def test_a_path_from_the_disks_root_goes_whole(out):
+    assert out.text("/home/me/app/src/services/auth.py:12:5 in /home/me/app/src/services/, "
+                    "and /etc/hosts") == f"/{FILE} in /{DIRECTORY}, and /etc/hosts"
 
 
 def test_filtering_twice_changes_nothing(out):

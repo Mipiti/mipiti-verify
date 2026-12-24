@@ -53,6 +53,8 @@ _ASSIGNED = re.compile(r"""(?m)["']?([A-Za-z_][\w.\-]*)["']?[ \t]*(?::=|=>|[:=])
 _NUMBER = re.compile(r"(?<![\w.])\d[\d_,.]*\d(?![\w])|(?<![\w.])\d(?![\w.])")
 _LINES = re.compile(r"(?i)\b(?:lines?|ln\.?)\s*[:#]?\s*\d+(?:\s*(?:-|\u2013|to|and|,)\s*\d+)*"
                     r"|\bL\d+(?:-L?\d+)?\b")
+#: The line, or the line and column, written after a path.
+_AT_LINE = re.compile(r"(?::\d+(?:-\d+)?)*")
 _PATHISH = re.compile(r"[\w.@+~\-]+(?:[/\\][\w.@+~\-]+)*[/\\]?")
 _PLAIN = re.compile(r"[a-z]+")
 _NAME = re.compile(r"[^\W\d]\w*")
@@ -213,9 +215,14 @@ class Outbound:
             while path.startswith("./"):
                 path = path[2:]
             bare = path.strip("/")
-            if bare in self._files or bare in self._names or bare in self._tails:
-                spans.append((m.start(), m.start() + len(word), FILE))
-            elif "/" in path and bare in self._dirs:
+            # A path from the disk's root ends in the repository's own.
+            ends = {bare[i + 1:] for i, c in enumerate(bare) if c == "/"}
+            ends = {e for e in ends if "/" in e}
+            if bare in self._files or bare in self._names or bare in self._tails \
+                    or not ends.isdisjoint(self._files):
+                end = m.start() + len(word)
+                spans.append((m.start(), _AT_LINE.match(text, end).end(), FILE))
+            elif "/" in path and (bare in self._dirs or not ends.isdisjoint(self._dirs)):
                 spans.append((m.start(), m.start() + len(word), DIRECTORY))
         return spans
 

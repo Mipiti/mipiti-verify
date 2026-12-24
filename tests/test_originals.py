@@ -245,6 +245,13 @@ def test_bounds_an_empty_seal_and_text_no_encoding_holds():
     assert seal.close(_statement) == ({}, None)
     with pytest.raises(OriginalsError, match="at most"):
         seal.add("a", 2, {"reasoning": "x" * (256 * 1024)})
+    # Measured as it is encrypted: a quote takes four bytes there, not one.
+    with pytest.raises(OriginalsError, match="at most"):
+        seal.add("a", 2, {"reasoning": '"' * (100 * 1024)})
+    longest = Seal(_ctx(), [_reader("alice", ALICE)])
+    longest.add("a", 2, {"reasoning": '"' * (65 * 1000)})
+    (held,) = longest.close(_statement)[1]["originals"]
+    assert len(base64.b64decode(held["ciphertext"])) <= 256 * 1024 + 64
     seal.add("a", 2, {})
     with pytest.raises(OriginalsError, match="twice"):
         seal.add("a", 2, {})

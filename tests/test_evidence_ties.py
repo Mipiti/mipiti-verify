@@ -36,6 +36,15 @@ def _pkg(section="controls", subject="CTRL-01", text=TEXT, **more):
         {"id": subject, "description": text, "assertions": [_assertion(**more)]}]}
 
 
+def _packed(raw, *, at=None, byte=0):
+    """``raw`` as a statement carries its rows, one byte replaced where
+    ``at`` says so."""
+    data = bytearray(gzip.compress(raw))
+    if at is not None:
+        data[at] = byte
+    return base64.b64encode(bytes(data)).decode()
+
+
 def _said(pkg, *predicates):
     report = check(pkg, predicates)
     return ([f.assertion_id for f in report.confirmed], [f.problem for f in report.differing],
@@ -75,6 +84,12 @@ def test_only_a_check_the_run_took_as_it_is_filed_counts(signed):
     [{"model_id": "m1", "assertions": [_assertion()],
       "results": [{"assertion_id": "a1", "result": "pass"}]}],
     [{"model_id": "m1", "compressed_payload": "not base64"}],
+    # A gzip header before what is no deflate stream, and one cut short.
+    [{"model_id": "m1", "compressed_payload": _packed(b"{}", at=10, byte=0xff)}],
+    [{"model_id": "m1", "compressed_payload": _packed(b"{}")[:16]}],
+    [{"model_id": "m1", "compressed_payload": _packed(b"[" * 200_000)}],
+    [{"model_id": "m1", "assertions": [{**_assertion(), "id": ["a1"], "approval": "x"}],
+      "results": [{"assertion_id": {"a": 1}, "result": ["pass"]}]}],
     [{"model_id": "m1", "assertions": 7, "results": {"a": 1}}]])
 def test_nothing_is_said_where_no_run_of_this_model_signs_an_approval(predicates):
     assert check(_pkg(), predicates) is None

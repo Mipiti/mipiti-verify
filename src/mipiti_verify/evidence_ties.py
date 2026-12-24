@@ -17,6 +17,7 @@ import base64
 import gzip
 import io
 import json
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
@@ -61,7 +62,7 @@ def rows(predicate: Any) -> tuple[list, list]:
             with gzip.GzipFile(fileobj=io.BytesIO(base64.b64decode(packed))) as fh:
                 raw = fh.read(MAX_ROWS_BYTES + 1)
             held = json.loads(raw) if len(raw) <= MAX_ROWS_BYTES else {}
-        except (OSError, EOFError, ValueError):
+        except (OSError, EOFError, ValueError, RecursionError, zlib.error):
             held = {}
     if not isinstance(held, dict):
         return [], []
@@ -88,9 +89,9 @@ def check(pkg: Any, predicates: Iterable[Any]) -> Optional[Report]:
         if not isinstance(predicate, dict) or predicate.get("model_id") != model.get("id"):
             continue
         assertions, results = rows(predicate)
-        ran = {r.get("assertion_id") for r in results if r.get("result") in _RAN}
+        ran = {str(r.get("assertion_id")) for r in results if str(r.get("result")) in _RAN}
         for a in assertions:
-            if a.get("id") in ran and a.get("approval"):
+            if a.get("id") and str(a["id"]) in ran and a.get("approval"):
                 signed.setdefault(str(a["id"]), []).append(a)
     if not signed:
         return None

@@ -6,8 +6,9 @@ every check approved. :func:`read_items` and :func:`protect` do the same for
 what a model already holds, listed whole for the person who confirms it.
 
 A text that names one of the repository's files by its path is refused with the
-word named, in whatever field it stands: nothing downstream can encrypt a path
-inside a sentence. Only the text of a quotation of the model is sent unread.
+word named: nothing downstream can encrypt a path inside a sentence. Only the
+text of a quotation of the model, and the fields that say which repository,
+commit or model is meant, are sent unread.
 
 mipiti-mcp carries this file verbatim; it imports the modules beside it that
 mipiti-mcp carries too, the standard library and ``cryptography`` only.
@@ -39,7 +40,8 @@ from .path_key import load_keys
 _PATH_FIELDS = frozenset({"file_path", "path"})
 #: Fields that hold paths only inside the object named.
 _WITHIN = {"evidence": ("paths",)}
-#: Fields whose text is not prose: a check's own names and patterns.
+#: Fields whose text is not prose: ids, the repository, a commit, and the
+#: model's own words given back.
 _NOT_PROSE = frozenset({"model_id", "repo", "repo_url", "commit", "commit_sha", "quote", "id"})
 #: Says what a request's assertions are evidence for, ``{id, text}``: signed
 #: with each and never sent, since the address of the request says it too.
@@ -48,9 +50,10 @@ EVIDENCE_FOR = "evidence_for"
 
 class FileNames:
     """The repository's files, asked whether a word names one: by its path
-    from the root, or by the end of that path with a directory in it, as a
-    path from a component's directory is written. Case is ignored, and either
-    slash is one."""
+    from the root, by the end of that path with a directory in it, as a path
+    from a component's directory is written, or by a longer path that ends in
+    it, as a path from the disk's root is. Case is ignored, and either slash
+    is one."""
 
     def __init__(self, files: Iterable[str]) -> None:
         self._by_name: dict[str, list[str]] = {}
@@ -65,20 +68,23 @@ class FileNames:
         if "/" not in path and "." not in path:
             return False
         held = self._by_name.get(path.rpartition("/")[2], ())
-        return any(f == path or ("/" in path and f.endswith("/" + path)) for f in held)
+        return any(f == path or ("/" in path and f.endswith("/" + path))
+                   or ("/" in f and path.endswith("/" + f)) for f in held)
 
 
 def named_files(text: str, files: Iterable[str] | FileNames, repo: str = "") -> list[str]:
     """The repository's files ``text`` names, each as it is written. A bare
-    word is a file only where it has a ``/`` or a ``.``; a link is one where
-    it leads into the repository itself (``repo``, ``owner/name``). A name
-    with a space in it, or a file's own name without its directory, is not
-    told from other words."""
+    word is a file only where it has a ``/`` or a ``.``, whatever a ``:`` or
+    a ``#`` joins to it (a line and a column, a function, a revision before
+    it); a link is one where it leads into the repository itself (``repo``,
+    ``owner/name``) or into this disk. A name with a space in it, or a file's
+    own name without its directory, is not told from other words."""
     held = files if isinstance(files, FileNames) else FileNames(files)
     out = []
     for word in re.findall(r"[^\s\"'`()\[\]{}<>,;=|]+", text):
-        word = re.sub(r"(:\d+(-\d+)?)?[.:!?]*$", "", word)
-        named = re.split(r"::|#", word)[0] in held
+        word = re.sub(r"(:\d+(-\d+)?)*[.:!?]*$", "", word)
+        place = re.sub(r"^file://", "", word, flags=re.I)
+        named = "://" not in place and any(p in held for p in re.split(r"[:#]", place))
         if not named and repo and f"/{repo}/" in word.lower():
             tail = re.split(r"[?#]", word[word.lower().index(f"/{repo}/") + len(repo) + 2:])[0]
             parts = tail.split("/")

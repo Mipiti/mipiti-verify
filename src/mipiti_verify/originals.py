@@ -236,6 +236,12 @@ class Text:
     def original(self) -> dict[str, Any]:
         return json.loads(self.text)
 
+    @property
+    def sealed(self) -> bytes:
+        """What is encrypted: the text with its salt."""
+        return json.dumps({"salt": _b64(self.salt), "text": self.text},
+                          separators=(",", ":")).encode("ascii")
+
     def hash(self, ctx: dict[str, Any], assertion_id: str, tier: int) -> str:
         return hmac.new(self.salt, b"mipiti/text\0" + _bytes(ctx, assertion_id, str(tier))
                         + b"\0" + self.text.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -295,9 +301,11 @@ class Seal:
     def add(self, assertion_id: str, tier: int, original: dict[str, Any]) -> None:
         """Take one result's original."""
         text = Text(os.urandom(32), json.dumps(original, separators=(",", ":"), sort_keys=True))
-        if len(text.text) > MAX_ORIGINAL - 2 * BLOCK:
-            raise OriginalsError(f"an original of {len(text.text)} bytes; at most "
-                                 f"{MAX_ORIGINAL - 2 * BLOCK} are taken")
+        # Measured as it is encrypted: the server refuses a whole submission
+        # for one ciphertext over its limit.
+        if len(text.sealed) > MAX_ORIGINAL - BLOCK:
+            raise OriginalsError(f"an original of {len(text.sealed)} bytes; at most "
+                                 f"{MAX_ORIGINAL - BLOCK} are taken")
         if (assertion_id, tier) in self._held:
             raise OriginalsError("a result was sealed twice")
         self._held[(assertion_id, tier)] = text
@@ -320,9 +328,8 @@ class Seal:
         signed = _encrypt(signature_key(key, ctx), signature, _bytes(ctx, "signature"))
         named, sealed = {}, []
         for (aid, tier), text in self._held.items():
-            data = json.dumps({"salt": _b64(text.salt), "text": text.text},
-                              separators=(",", ":")).encode("ascii")
-            body = _encrypt(result_key(key, ctx, aid, tier), data, _bytes(ctx, aid, str(tier)))
+            body = _encrypt(result_key(key, ctx, aid, tier), text.sealed,
+                            _bytes(ctx, aid, str(tier)))
             sealed.append({"assertion_id": aid, "tier": tier, "ciphertext": _b64(body)})
             named[(aid, tier)] = {
                 "seal": ctx["seal"], "commitment": commitment(key, ctx),

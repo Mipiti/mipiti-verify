@@ -879,6 +879,31 @@ def test_signature_problem_refuses_what_is_not_cis_report():
     assert L.signature_problem("not a bundle", {}).startswith("the signature does not verify")
 
 
+@pytest.mark.parametrize("length", [1, 127, 128, 255, 256, 300])
+def test_a_certificates_text_is_read_whole_whatever_its_length(length):
+    """A repository's address of 128 bytes or more is encoded with a longer
+    length, and names the same repository."""
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    text = "r" * length
+    size = length.to_bytes((length.bit_length() + 7) // 8, "big")
+    der = b"\x0c" + (size if length < 128 else bytes([0x80 | len(size)]) + size) + text.encode()
+    key, name, now = ec.generate_private_key(ec.SECP256R1()), x509.Name([]), \
+        datetime.datetime(2026, 1, 1)
+    oid = "1.3.6.1.4.1.57264.1.12"
+    cert = x509.CertificateBuilder().subject_name(name).issuer_name(name) \
+        .public_key(key.public_key()).serial_number(1).not_valid_before(now) \
+        .not_valid_after(now + datetime.timedelta(days=1)) \
+        .add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier(oid), der), False) \
+        .sign(key, hashes.SHA256())
+    assert L._extension(cert, oid) == text
+    assert L._extension(cert, "1.3.6.1.4.1.57264.1.13") == ""
+
+
 def test_new_agent_key_prints_the_roster_line_only(tmp_path, monkeypatch, no_keychain):
     from click.testing import CliRunner
 

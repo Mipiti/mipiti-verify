@@ -150,12 +150,21 @@ def is_repository(root: Path) -> bool:
 
 
 def repository_files(root: Path) -> list[str]:
-    """The repository's files, by their paths from ``root``: those git tracks
-    or, where git cannot say, every file on the disk."""
-    out = _run(["git", "-c", f"safe.directory={root}", "-C", str(root), "ls-files", "-z"])
-    if out is not None:
-        return [p for p in out.decode("utf-8", "replace").split("\0") if p]
+    """The repository's files, by their paths from ``root``: those git tracks,
+    those new and not ignored, and the same of every submodule checked out in
+    it; where git cannot say, every file on the disk."""
+    git = ["git", "-c", f"safe.directory={root}", "-C", str(root), "ls-files", "-z"]
+    tracked = _run([*git, "--stage"])
+    new = _run([*git, "--others", "--exclude-standard"])
     found: list[str] = []
+    if tracked is not None and new is not None:
+        for entry in tracked.decode("utf-8", "replace").split("\0"):
+            mode, _, path = entry.partition("\t")
+            if mode.startswith("160000 ") and (root / path / ".git").exists():
+                found += [f"{path}/{below}" for below in repository_files(root / path)]
+            elif path:
+                found.append(path)
+        return found + [p for p in new.decode("utf-8", "replace").split("\0") if p]
     for base, dirs, names in os.walk(root):
         dirs[:] = [d for d in dirs if d not in _NOT_LISTED]
         found += [(Path(base) / n).relative_to(root).as_posix() for n in names]

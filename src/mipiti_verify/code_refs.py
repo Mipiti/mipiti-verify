@@ -170,8 +170,14 @@ class PathKeys:
             raise RefError(f"a {kind} is not encrypted for this repository; "
                            "run 'mipiti-verify protect'")
         _, key_id, body = token.split(".")
-        raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
-        for key in self.keys:
+        try:
+            raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+        except ValueError:  # Cut short: no whole number of bytes.
+            raw = b""
+        # Only as it was written: another spelling of the same bytes would be
+        # a second token of one value.
+        whole = base64.urlsafe_b64encode(raw).decode().rstrip("=") == body
+        for key in self.keys if whole else ():
             if key.key_id != key_id:
                 continue
             try:
