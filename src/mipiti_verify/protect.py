@@ -27,7 +27,9 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from .approvals import ApprovalError, Tie, approve, text_hash
+from .approvals import (
+    APPROVERS_FILE, ApprovalError, Tie, approve, listed_key, parse_approvers, text_hash,
+)
 from .code_refs import (
     KINDS, PATH_PARAMS, PREFIX, TOKEN, PathKeys, RefError, is_token,
 )
@@ -138,10 +140,20 @@ def repository_at(project_root: Path,
                   approval_key: Callable[[], Ed25519PrivateKey]) -> Repository:
     """The repository holding ``project_root``. A directory that is none, such
     as the one a desktop application starts a server in, has no files to
-    name, and its disk is not walked for them."""
+    name, and its disk is not walked for them. A key the repository does not
+    list approves nothing: an approval by one would be sent, kept, and run
+    by no CI."""
     root = repository_root(project_root)
+
+    def approver() -> Ed25519PrivateKey:
+        try:
+            text = (root / APPROVERS_FILE).read_bytes()
+        except FileNotFoundError:
+            text = None
+        return listed_key(approval_key(), parse_approvers(text))
+
     return Repository(
-        root=root, keys=cache(lambda: load_keys(root)), approval_key=cache(approval_key),
+        root=root, keys=cache(lambda: load_keys(root)), approval_key=cache(approver),
         files=cache(lambda: frozenset(repository_files(root) if is_repository(root) else ())),
         name=repository_name(root))
 

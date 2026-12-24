@@ -438,6 +438,19 @@ def test_a_machine_nobody_listed_approves_nothing(repo, server, monkeypatch):
     (repo / ".mipiti/approvers").write_text(held)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(repo.parent / "other"))
     assert "approvers does not list this machine's key" in _cli(repo, "approve", "m1", ok=False)
+    # Nor is a request it writes approved: CI would run none of it.
+    check = {"evidence_for": {"id": "CTRL-1", "text": "The file is there."},
+             "assertions": [{"type": "file_exists", "params": {"file": "src/auth.py"},
+                             "description": "there"}]}
+    sealing = ("protect-json", "--model", "m1")
+    assert "approvers does not list this machine's key" in _cli(
+        repo, *sealing, input=json.dumps(check), ok=False)
+    (repo / ".mipiti/approvers").unlink()
+    assert "does not list this machine's key" in _cli(
+        repo, *sealing, input=json.dumps(check), ok=False)
+    # What needs no approval is still encrypted.
+    out = _cli(repo, "protect-json", input=json.dumps({"path": "src/auth.py"}))
+    assert is_token(json.loads(out)["path"])
 
 
 def test_protect_json_prints_what_may_be_sent_and_contacts_nothing(repo):

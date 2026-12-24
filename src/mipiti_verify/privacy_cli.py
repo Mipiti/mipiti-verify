@@ -27,7 +27,14 @@ import httpx
 
 from . import path_key as K
 from . import protect as P
-from .approvals import APPROVERS_FILE, ApprovalError, approver_line, problem, tie_problem
+from .approvals import (
+    APPROVERS_FILE,
+    ApprovalError,
+    approver_line,
+    listed_key,
+    problem,
+    tie_problem,
+)
 from .checkout import Checkout, committed_readers
 from .client import MipitiClient, UnsafePath
 from .code_refs import PATH_KEY_FILE, RefError
@@ -444,12 +451,8 @@ def _listed(items: list[P.Item]) -> None:
 def _apply(model_id: str, project_root: str, repo_name: str, yes: bool, expect: str,
            api_key: str | None, base_url: str | None, only_approve: bool) -> None:
     checkout = Checkout(Path(project_root))
-    repo, keys, private = _repo(checkout, repo_name), checkout.keys, load_approval_key()
-    public = private.public_key().public_bytes_raw()
-    approvers = checkout.approvers
-    if all(a.public != public for a in approvers):
-        raise Refused(f"{APPROVERS_FILE} does not list this machine's key: run "
-                      "'mipiti-verify init'")
+    repo, keys, approvers = _repo(checkout, repo_name), checkout.keys, checkout.approvers
+    private = listed_key(load_approval_key(), approvers)
 
     def unapproved(s: dict[str, Any]) -> bool:
         return bool(problem(s.get("approval"), approvers, model_id, str(s.get("type")),

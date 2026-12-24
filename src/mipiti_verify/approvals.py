@@ -128,6 +128,16 @@ def parse_approvers(text: str | bytes | None) -> list[Approver]:
     return found
 
 
+def listed_key(private: Ed25519PrivateKey, approvers: list[Approver]) -> Ed25519PrivateKey:
+    """``private``, where the repository lists it: what any other key signs,
+    CI does not run."""
+    public = private.public_key().public_bytes_raw()
+    if all(a.public != public for a in approvers):
+        raise ApprovalError(f"{APPROVERS_FILE} does not list this machine's key: run "
+                            "'mipiti-verify init'")
+    return private
+
+
 def approved_params(params: dict[str, Any] | None) -> dict[str, Any]:
     """The parameters an approval speaks of: all of them, less what the
     server fills in for a ``target``."""
@@ -215,5 +225,5 @@ def tie_problem(approval: Any, subject: str, text: str) -> str:
 
 
 __all__ = ["APPROVERS_FILE", "ApprovalError", "Approver", "SERVER_PARAMS", "Tie", "approve",
-           "approved_params", "approver_line", "parse_approvers", "problem", "signed_bytes",
-           "text_hash", "tie_of", "tie_problem"]
+           "approved_params", "approver_line", "listed_key", "parse_approvers", "problem",
+           "signed_bytes", "text_hash", "tie_of", "tie_problem"]
