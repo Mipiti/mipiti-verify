@@ -144,6 +144,14 @@ def _no_ambient_ci_env(monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
 
+# A served value is folded at the terminal's width, so a phrase a test looks for
+# could be split wherever a temporary path happens to end. Every test has a wide
+# terminal; one about folding sets the width it is about.
+@pytest.fixture(autouse=True)
+def _wide_terminal(monkeypatch):
+    monkeypatch.setenv("COLUMNS", "1000")
+
+
 # The command line refuses a classically signed artifact unless told
 # otherwise, and most fixtures here are signed with ECDSA alone because they
 # test something else. Every test runs as with --allow-classical; a test of
