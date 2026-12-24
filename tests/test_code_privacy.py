@@ -394,15 +394,42 @@ def test_a_rotated_key_restates_the_fingerprint_and_asks_the_judge_nothing(repo,
     assert again["original"] == first["original"]
 
 
-def test_a_test_nobody_approved_is_named_to_no_runner(repo, server):
+def _fetched(repo, monkeypatch):
+    """The pairs, fetched where the key is; what follows holds none."""
+    pairs = str(repo / "pairs.json")
+    _cli(repo, "fetch-pairs", "m1", "--repo", "acme/app", "--output", pairs)
+    monkeypatch.delenv("MIPITI_API_KEY")
+    return pairs
+
+
+def test_a_test_nobody_approved_is_named_to_no_runner(repo, server, monkeypatch):
     _protected(repo)
     server.assertions = {"t1": {"id": "t1", "type": "test_attested", "description": "",
                                 "params": {"test": "tests/x.py::test_y",
                                            "mechanism": "src/auth.py::check_token"}}}
+    pairs = _fetched(repo, monkeypatch)
     with patch("mipiti_verify.dependence.subprocess.run") as run:
-        out = _cli(repo, "attest-dependence", "--from-model", "m1", "--repo", "acme/app",
-                   ok=False)
+        out = _cli(repo, "attest-dependence", "--pairs-from", pairs, ok=False)
     assert "Not run: not approved" in out and "nothing to run" in out and not run.called
+
+
+def test_an_approved_test_is_fetched_encrypted_and_run_without_the_key(repo, server, monkeypatch):
+    server.assertions = {"t1": {"id": "t1", "type": "test_attested", "description": "",
+                                "params": {"test": "tests/test_auth.py::test_it",
+                                           "mechanism": "src/auth.py::check_token"}}}
+    _protected(repo)
+    pairs = _fetched(repo, monkeypatch)
+    assert "auth.py" not in open(pairs).read()
+    out = _cli(repo, "attest-dependence", "--pairs-from", pairs, "--runner", "pytest")
+    assert "Attested dependence for 1 pair(s)" in out
+    assert "tests/test_auth.py::test_it without src/auth.py::check_token: passed" in out
+    # Whoever carried the file can name no other test.
+    held = json.loads(open(pairs).read())
+    held["model_id"] = "m2"
+    with open(pairs, "w") as fh:
+        json.dump(held, fh)
+    out = _cli(repo, "attest-dependence", "--pairs-from", pairs, ok=False)
+    assert "changed since it was approved" in out
 
 
 # --- readers ---------------------------------------------------------------------

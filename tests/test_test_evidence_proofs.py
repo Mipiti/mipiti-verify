@@ -529,7 +529,7 @@ class TestDependence:
             ("tests/test_guard.py::test_c", "app/guard.py::Limiter"),
         ]
 
-    def test_cli_from_model_pairs_and_writes_a_dependence_record(self, project, monkeypatch):
+    def test_cli_fetched_pairs_and_writes_a_dependence_record(self, project, monkeypatch):
         from click.testing import CliRunner
 
         from mipiti_verify.attestation import statement_of
@@ -548,11 +548,16 @@ class TestDependence:
             calls.append((argv[-1], kwargs["env"]["MIPITI_DISABLE_MECHANISM"]))
             return subprocess.CompletedProcess(argv, 1, "", "")
 
-        with patch("mipiti_verify.cli.MipitiClient", return_value=client), \
-                patch("mipiti_verify.dependence.subprocess.run", fake_run):
-            result = CliRunner().invoke(main, [
-                "attest-dependence", "--from-model", "m1", "--api-key", "mv_x",
+        with patch("mipiti_verify.cli.MipitiClient", return_value=client):
+            fetched = CliRunner().invoke(main, [
+                "fetch-pairs", "m1", "--api-key", "mv_x",
                 "--repo", "acme/widgets", "--project-root", str(project),
+            ])
+        assert fetched.exit_code == 0, fetched.output
+        with patch("mipiti_verify.dependence.subprocess.run", fake_run):
+            result = CliRunner().invoke(main, [
+                "attest-dependence", "--pairs-from", str(project / ".mipiti/test-pairs.json"),
+                "--project-root", str(project),
             ])
         assert result.exit_code == 0, result.output
         client.get_all_assertions.assert_called_once_with("m1", repo="acme/widgets")

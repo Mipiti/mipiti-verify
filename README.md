@@ -200,7 +200,7 @@ mipiti-verify attest-allowlist-review --allowlist allowlist.json
 
 Two facts a sound witness cannot establish by reading the repository, signed with the same identity ladder as every other statement.
 
-`attest-construction` compiles each probe and records the ones the toolchain REFUSED. A probe builds the boundary type from something that is not a literal; a compiler that rejects it is evidence the type cannot be produced another way, which name-based construction tracking can only assume. A probe that compiles means the type does not constrain what reaches it: the command exits non-zero and writes nothing. A probe the toolchain never answered on — no tool installed, no project file above the source, a command that would not start or ran out of time — is an absent answer, not a refusal: it is reported as such and nothing is signed. Nothing is executed — a probe is compiled, never run. Use `--build-cmd '<command> {file}'` for a toolchain the built-in checks cannot drive.
+`attest-construction` compiles each probe and records the ones the toolchain REFUSED. A probe builds the boundary type from something that is not a literal; a compiler that rejects it is evidence the type cannot be produced another way, which name-based construction tracking can only assume. A probe that compiles means the type does not constrain what reaches it: the command exits non-zero and writes nothing. A probe the toolchain never answered on — no tool installed, no project file above the source, a command that would not start or ran out of time — is an absent answer, not a refusal: it is reported as such and nothing is signed. A probe is compiled, never run; compiling can run the project's own build scripts, so the command refuses to start beside a Mipiti key and belongs in the job that runs your tests. Use `--build-cmd '<command> {file}'` for a toolchain the built-in checks cannot drive.
 
 `attest-allowlist-review` records the reviewed exceptions and who stands behind them at this commit. The reasons already travel inside the evidence hash; what the repository cannot carry is a signed reviewer. Every entry must name a file, a site, a callee, a reason and a reviewer.
 
@@ -702,7 +702,7 @@ A `test_attested` assertion is checked against a statement your CI signed about 
 
 - *Definition.* `attest-tests` locates each test in the checkout (pytest `classname` → module → file, or the JUnit `file` attribute for other runners) and records `file` and `definition_sha256`, a hash over the definition block from its decorators to the end of its body, whitespace-normalised. A parametrized id (`test_x[case-1]`) resolves to the function; a method's hash covers the method. Each entry says what the hash covers (`definition_scope`: `symbol`, `block` or `file`) and what isolated it (`parser`); see [Languages](#languages) for how each language is cut and what the fallback can and cannot tell apart. A test that cannot be located carries neither field. The `test_attested` result reports the hash as `evidence_hash`, so a tier-2 acceptance is bound to the definition it was given, and a changed definition is re-judged rather than carried forward.
 - *Reach.* `attest-tests --coverage <report>` reads a coverage report (coverage.py JSON, LCOV, Cobertura XML, JaCoCo XML, or a directory of one report per test; see [Languages](#languages)) and records, per test, `reached: [{file, lines}]` when the report attributes lines to that test, or `suite_reached` when it only says what the whole run executed. When the assertion names a `mechanism`, the result reports `reached: true|false`: whether the test executed a line of that mechanism's definition. An empty `reached` is a fact (the run had coverage and the test touched nothing); `suite_reached` and a run without `--coverage` leave it unknown.
-- *Dependence.* `mipiti-verify attest-dependence` runs each `(test, mechanism)` pair once with the mechanism disabled and signs the outcome into a second attestation with `predicate.kind = "dependence"`. The result reports `depends: true|false`: a test that fails without the mechanism depends on it; one that still passes does not. **This command runs tests.** It is opt-in and lives with your tests, next to `attest-tests`, in a step holding no Mipiti or provider key (see [Dependence and reach in a job of their own](#dependence-and-reach-in-a-job-of-their-own)); `run` still executes nothing. Pairs come from `--pair <test>=<file>::<symbol>` (repeatable) or `--from-model <id>` (every `test_attested` assertion of the model that names a `mechanism`, fetched with the same credentials `run` uses). How the mechanism is disabled depends on the runner (see [Runners](#runners)): a pytest plugin stubs a Python symbol at import time (the module is imported at pytest configuration time, so nominate mechanisms in modules that are safe to import); jest, vitest and mocha load a setup file that mocks the module and replaces the export with a function that throws; every other language has the definition's body replaced in the source by one that aborts, compile-checked first and restored byte-for-byte afterwards. The fact is defined identically everywhere: the test's outcome is anything but `passed` with the mechanism disabled *and* the mutated tree compiled. A mutated tree that does not compile, a file with uncommitted changes, a runner that selected no test, or a mechanism that cannot be disabled records `status: error` with a `reason`, which the verifier reads as unknown, never as an outcome. Two clocks bound the command: `--timeout` per pair (default 300s) and `--total-timeout` for the whole run (default 1800s, also `MIPITI_DEPENDENCE_TOTAL_TIMEOUT`). A pair that would start after the total budget is spent is recorded as not run (`status: error` with a `reason`), so the attestation still names every requested pair.
+- *Dependence.* `mipiti-verify attest-dependence` runs each `(test, mechanism)` pair once with the mechanism disabled and signs the outcome into a second attestation with `predicate.kind = "dependence"`. The result reports `depends: true|false`: a test that fails without the mechanism depends on it; one that still passes does not. **This command runs tests.** It is opt-in and lives with your tests, next to `attest-tests`, in a step holding no Mipiti or provider key (see [Dependence and reach in a job of their own](#dependence-and-reach-in-a-job-of-their-own)); `run` still executes nothing. Pairs come from `--pair <test>=<file>::<symbol>` (repeatable) or `--pairs-from <file>` (every approved `test_attested` assertion of a model that names a `mechanism`, as `mipiti-verify fetch-pairs <id>` wrote them in a job of its own). How the mechanism is disabled depends on the runner (see [Runners](#runners)): a pytest plugin stubs a Python symbol at import time (the module is imported at pytest configuration time, so nominate mechanisms in modules that are safe to import); jest, vitest and mocha load a setup file that mocks the module and replaces the export with a function that throws; every other language has the definition's body replaced in the source by one that aborts, compile-checked first and restored byte-for-byte afterwards. The fact is defined identically everywhere: the test's outcome is anything but `passed` with the mechanism disabled *and* the mutated tree compiled. A mutated tree that does not compile, a file with uncommitted changes, a runner that selected no test, or a mechanism that cannot be disabled records `status: error` with a `reason`, which the verifier reads as unknown, never as an outcome. Two clocks bound the command: `--timeout` per pair (default 300s) and `--total-timeout` for the whole run (default 1800s, also `MIPITI_DEPENDENCE_TOTAL_TIMEOUT`). A pair that would start after the total budget is spent is recorded as not run (`status: error` with a `reason`), so the attestation still names every requested pair.
 - *Reach, per test, for any runner.* `mipiti-verify attest-reach` runs each nominated test **alone** under the language's coverage tool through the same runner adapter and signs the lines it executed in the mechanism's file into a third attestation with `predicate.kind = "reach"`, in the same per-test `reached: [{file, lines}]` shape `attest-tests --coverage` records. Running one test at a time is what makes it a claim about that test rather than the suite, which is why an aggregate report never yields `reached` on its own. Only the mechanism's file is recorded. Same pair sources, same two clocks, same signing as `attest-dependence`; a runner whose coverage tool is missing or produced no report records `status: error` with the `reason`. **Per-test reach requires running a test alone.** For a harness that cannot, `attest-reach --suite-cmd "<command>" --coverage-file <report>` runs the suite once under coverage and records, per nominated test, what the *suite* reached in its mechanism's file as `suite_reached`, with `predicate.reach_scope = "suite"`. That is information, not the fact: per-test reach is undefined for such a harness, so a suite-scope record never yields `reached`; the verifier reports `reached mechanism: unknown (suite-level coverage only)`. `attest-reach` without `--suite-cmd` (per test, through the adapter or `--run-cmd` with `{test}`) is what establishes the fact.
 
 **The `mechanism` param.** A `test_attested` assertion may name the mechanism the test is meant to exercise as `mechanism: "<file>::<symbol>"` (`Class.method` for a method; `<kind>:<name>` to name the kind outright, e.g. `rtl/alu.sv::module:alu` or `rtl/fsm.sv::always:seq_logic`). It is what reach and dependence are computed against, and what the tier-2 reviewer is shown next to the test.
@@ -744,21 +744,46 @@ Coverage formats accepted by `--coverage`: coverage.py JSON (`coverage json`; wi
 - **In a job of their own** (recommended). Within one job, a process a test starts can outlive its step and share the runner with the later step that holds the keys; another job runs on a fresh runner. The test job needs `id-token: write` to sign keylessly, and no secret. It uploads `.mipiti/attestations/` and the verify job downloads it into its checkout: an attestation names the workflow and commit it was signed under, so the verify job, in the same workflow run at the same commit, accepts it (see "Tests and verification in separate jobs" above).
 - **In an earlier step of the same job.** The keys are then in no test's process, which stops a test reading or printing them; it does not stop a process the test step leaves running.
 
+Both commands, and `attest-construction`, refuse to start in a step whose environment holds a Mipiti key (`MIPITI_API_KEY`, the approval key, a reader's key, a key a run is signed with), and what they start is not handed the attestations' own signing key. The pairs a model names are therefore fetched first, by `mipiti-verify fetch-pairs MODEL_ID` in a job that holds the API key and runs nothing, and passed on as a file. The file holds each assertion as Mipiti holds it: paths encrypted, test and symbol names and the description in the clear, so anyone who can download the workflow's artifacts can read those. The job that runs the tests checks each approval against `.mipiti/approvers` itself, so an altered file can name no test your side did not approve. A repository that names its pairs with `--pair` needs no `pairs` job.
+
+What stays open: a job that signs keylessly lets its tests sign as that workflow too, so a malicious test could sign a false result. It can neither read nor use a Mipiti key.
+
 ```yaml
 jobs:
+  pairs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@<pinned-sha> # vX.Y.Z
+      - run: pip install mipiti-verify
+      - run: mipiti-verify fetch-pairs MODEL_ID   # runs nothing of the project's
+        env:
+          MIPITI_API_KEY: ${{ secrets.MIPITI_API_KEY }}
+      - uses: actions/upload-artifact@<pinned-sha> # vX.Y.Z
+        with:
+          name: mipiti-pairs
+          path: .mipiti/test-pairs.json
+          include-hidden-files: true   # the directory's name begins with a dot
+
   test:
+    needs: pairs
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write          # signs the attestations keylessly; this job holds no secret
     steps:
       - uses: actions/checkout@<pinned-sha> # vX.Y.Z
+      - uses: actions/download-artifact@<pinned-sha> # vX.Y.Z
+        with:
+          name: mipiti-pairs
+          path: .mipiti/
       - run: pip install mipiti-verify   # and your project's test dependencies
       - run: pytest --junitxml=report.xml
       - run: |
           mipiti-verify attest-tests --junit report.xml
-          mipiti-verify attest-dependence --pair tests/test_auth.py::test_token_required=app/auth.py::require_token
-          mipiti-verify attest-reach --pair tests/test_auth.py::test_token_required=app/auth.py::require_token
+          mipiti-verify attest-dependence --pairs-from .mipiti/test-pairs.json
+          mipiti-verify attest-reach --pairs-from .mipiti/test-pairs.json
       - uses: actions/upload-artifact@<pinned-sha> # vX.Y.Z
         with:
           name: mipiti-attestations

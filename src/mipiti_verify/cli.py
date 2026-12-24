@@ -563,13 +563,11 @@ def _attest_run_options(command):
                            "symbol is a function, 'Class.method' or 'kind:name' "
                            "(module:, task:, always:, property:, assert:, "
                            "architecture:, process:, ...).")),
-        click.option("--from-model", "model_id", default=None,
-                     help=("Take the pairs from this model's test_attested assertions "
-                           "that name a mechanism, fetched with the same credentials "
-                           "'run' uses (MIPITI_API_KEY / MIPITI_BASE_URL).")),
-        click.option("--api-key", envvar="MIPITI_API_KEY", default=None, help="Mipiti API key (with --from-model)"),
-        click.option("--base-url", envvar="MIPITI_BASE_URL", default=None, help="API base URL (with --from-model)"),
-        click.option("--repo", default="", help="Repository scope for --from-model (default: auto-detected)"),
+        click.option("--pairs-from", "pairs_file", default=None,
+                     type=click.Path(exists=True, dir_okay=False),
+                     help=("Take the pairs a model names from the file 'fetch-pairs' wrote "
+                           "in a job of its own. Only those approved by a key in "
+                           ".mipiti/approvers are run.")),
         click.option("--project-root", type=click.Path(exists=True), default=".",
                      help="Checkout the tests run in (default: .)"),
         click.option("--commit", default="", help="Commit the run covers (default: CI env or .git/HEAD)"),
@@ -624,72 +622,119 @@ def _attest_run_options(command):
     return command
 
 
-def _approved(payload: dict, model_id: str, root) -> dict:
-    """The served assertions a listed key approved, their references opened:
-    a test the server names is run only where the customer's side approved
+def _refuse_beside_keys() -> None:
+    """Stop before any of the project's code runs where it could read a key."""
+    import os
+
+    from .keyless import held_keys
+
+    held = held_keys(os.environ)
+    if held:
+        click.echo(
+            f"Error: {', '.join(held)} set in this step. This command runs your project's "
+            "code, which could read it. Run it in a job that holds none: 'mipiti-verify "
+            "fetch-pairs' fetches the pairs a model names in a job of its own (README: "
+            "'Dependence and reach in a job of their own').", err=True)
+        raise SystemExit(1)
+
+
+def _approved(checks: list, model_id: str, root) -> list:
+    """The fetched checks a listed key approved, their references opened: a
+    test the file names is run only where the customer's side approved
     exactly it. The others are told and named to no runner."""
     from .approvals import ApprovalError
     from .checkout import Checkout
     from .code_refs import RefError
 
     checkout = Checkout(root)
-    out: dict = {}
+    out: list = []
     try:
-        for block in ("controls", "assumptions"):
-            held = payload.get(block)
-            for key, assertions in (held if isinstance(held, dict) else {}).items():
-                for a in assertions or []:
-                    if not isinstance(a, dict) or a.get("type") != "test_attested":
-                        continue
-                    opened, _why, words = checkout.admit(model_id, a)
-                    if opened is None:
-                        click.echo(f"{a.get('id', '')}: {words}", err=True)
-                    else:
-                        out.setdefault(block, {}).setdefault(key, []).append(opened)
+        for a in checks:
+            opened, _why, words = checkout.admit(model_id, a)
+            if opened is None:
+                click.echo(f"{a.get('id', '')}: {words}", err=True)
+            else:
+                out.append(opened)
     except (ApprovalError, RefError) as e:
         click.echo(f"Error: {e}", err=True)
         raise SystemExit(1)
     return out
 
 
-def _collect_pairs(pair_specs: tuple, model_id, api_key, base_url, repo, root) -> list:
+def _collect_pairs(pair_specs: tuple, pairs_file, root) -> tuple[list, str]:
+    """``(the pairs to run, the model a file of them names)``."""
+    from pathlib import Path as _Path
+
     from .attestation import AttestationError
     from .dependence import pairs_from_assertions, parse_pair
-    from .runner import _auto_detect_repo
+    from .keyless import PairsError, read_pairs
 
     pairs: list[tuple[str, str]] = []
+    model_id = ""
     try:
         for spec in pair_specs:
             pairs.append(parse_pair(spec))
-    except AttestationError as e:
+        if pairs_file:
+            model_id, checks = read_pairs(_Path(pairs_file))
+            approved = _approved(checks, model_id, root)
+            for pair in pairs_from_assertions({"controls": {"": approved}}):
+                if pair not in pairs:
+                    pairs.append(pair)
+    except (AttestationError, PairsError) as e:
         click.echo(f"Error: {e}", err=True)
         raise SystemExit(1)
-
-    if model_id:
-        try:
-            client = MipitiClient(api_key=api_key, base_url=base_url)
-        except ValueError as e:
-            click.echo(f"Error: {e}", err=True)
-            raise SystemExit(1)
-        try:
-            payload = client.get_all_assertions(
-                model_id, repo=repo or _auto_detect_repo(root))
-        except Exception as e:  # noqa: BLE001
-            click.echo(f"Error: could not fetch assertions for {model_id}: {e}", err=True)
-            raise SystemExit(1)
-        finally:
-            client.close()
-        for pair in pairs_from_assertions(_approved(payload, model_id, root)):
-            if pair not in pairs:
-                pairs.append(pair)
 
     if not pairs:
         click.echo(
             "Error: nothing to run. Pass --pair <test>=<file>::<symbol> or "
-            "--from-model <id> (whose test_attested assertions name a "
-            "mechanism).", err=True)
+            "--pairs-from <file>, as 'mipiti-verify fetch-pairs' wrote it (approved "
+            "test_attested assertions that name a mechanism).", err=True)
         raise SystemExit(1)
-    return pairs
+    return pairs, model_id
+
+
+@main.command(name="fetch-pairs")
+@click.argument("model_id")
+@click.option("--output", "output", default="", type=click.Path(dir_okay=False),
+              help="File to write (default: .mipiti/test-pairs.json below --project-root)")
+@click.option("--api-key", envvar="MIPITI_API_KEY", default=None, help="Mipiti API key")
+@click.option("--base-url", envvar="MIPITI_BASE_URL", default=None, help="API base URL")
+@click.option("--repo", default="", help="Repository scope (default: auto-detected)")
+@click.option("--project-root", type=click.Path(exists=True), default=".",
+              help="Checkout (default: .)")
+def fetch_pairs(model_id: str, output: str, api_key: str | None, base_url: str | None,
+                repo: str, project_root: str) -> None:
+    """Fetch the tests a model names, for a job that holds no key to run.
+
+    Writes every test_attested assertion of MODEL_ID that names a mechanism
+    to a file, as the server holds it: its paths encrypted, its approval
+    beside it. Runs nothing. The job that runs your tests, which holds no
+    Mipiti key, reads the file and checks each approval itself:
+
+        mipiti-verify attest-dependence --pairs-from .mipiti/test-pairs.json
+    """
+    from pathlib import Path as _Path
+
+    from .keyless import PAIRS_FILE, checks_of, write_pairs
+    from .runner import _auto_detect_repo
+
+    root = _Path(project_root)
+    try:
+        client = MipitiClient(api_key=api_key, base_url=base_url)
+    except ValueError as e:
+        click.echo(f"Error: {e}", err=True)
+        raise SystemExit(1)
+    try:
+        payload = client.get_all_assertions(model_id, repo=repo or _auto_detect_repo(root))
+    except Exception as e:  # noqa: BLE001
+        click.echo(f"Error: could not fetch assertions for {model_id}: {e}", err=True)
+        raise SystemExit(1)
+    finally:
+        client.close()
+    path = _Path(output) if output else root / PAIRS_FILE
+    checks = checks_of(payload)
+    write_pairs(path, model_id, checks)
+    click.echo(f"Fetched {len(checks)} test(s) that name a mechanism -> {path}")
 
 
 def _resolve_adapter(root, pairs, runner_name, run_cmd, coverage_cmd, coverage_file, build_cmd=""):
@@ -760,8 +805,7 @@ def _echo_provenance(provenance: str) -> None:
                     "the disable strategy, the command runs the tests)."))
 @click.option("--suite-junit", default="", envvar="MIPITI_SUITE_JUNIT",
               help="Suite mode: the JUnit report --suite-cmd writes, relative to the project root")
-def attest_dependence(pair_specs: tuple, model_id: str | None, api_key: str | None,
-                      base_url: str | None, repo: str, project_root: str,
+def attest_dependence(pair_specs: tuple, pairs_file: str | None, project_root: str,
                       commit: str, runner_name: str, run_cmd: str, coverage_cmd: str,
                       coverage_file: str, strategy: str, build_cmd: str, timeout: int,
                       total_timeout: int, key_path: str, key_passphrase: str,
@@ -821,7 +865,8 @@ def attest_dependence(pair_specs: tuple, model_id: str | None, api_key: str | No
         raise SystemExit(1)
 
     root = _Path(project_root)
-    pairs = _collect_pairs(pair_specs, model_id, api_key, base_url, repo, root)
+    _refuse_beside_keys()
+    pairs, model_id = _collect_pairs(pair_specs, pairs_file, root)
     resolved_commit = _resolved_commit(commit, root)
     adapter = _resolve_adapter(root, pairs, runner_name, run_cmd, coverage_cmd, coverage_file,
                                build_cmd)
@@ -909,8 +954,7 @@ def attest_dependence(pair_specs: tuple, model_id: str | None, api_key: str | No
                     "reach_scope = \"suite\". Information only: per-test reach is "
                     "undefined for such a harness, so this never establishes the reach "
                     "fact. Needs --coverage-file."))
-def attest_reach(pair_specs: tuple, model_id: str | None, api_key: str | None,
-                 base_url: str | None, repo: str, project_root: str,
+def attest_reach(pair_specs: tuple, pairs_file: str | None, project_root: str,
                  commit: str, runner_name: str, run_cmd: str, coverage_cmd: str,
                  coverage_file: str, strategy: str, build_cmd: str, timeout: int, total_timeout: int,
                  key_path: str, key_passphrase: str, sigstore_tuf_url: str,
@@ -957,7 +1001,8 @@ def attest_reach(pair_specs: tuple, model_id: str | None, api_key: str | None,
         raise SystemExit(1)
 
     root = _Path(project_root)
-    pairs = _collect_pairs(pair_specs, model_id, api_key, base_url, repo, root)
+    _refuse_beside_keys()
+    pairs, model_id = _collect_pairs(pair_specs, pairs_file, root)
     resolved_commit = _resolved_commit(commit, root)
     adapter = _resolve_adapter(root, pairs, runner_name, run_cmd, coverage_cmd, coverage_file,
                                build_cmd)
@@ -1100,7 +1145,9 @@ def attest_construction(boundary_type: str, probe_paths: tuple, language: str,
     source mutation. A probe the toolchain REFUSES is the outcome this
     command records; a probe that compiles means the type does not constrain
     what reaches it, and the command exits non-zero without writing a
-    statement. Nothing is executed -- a probe is compiled, never run.
+    statement. The probe is compiled, never run; compiling can run the
+    project's own build scripts, so this belongs in a job that holds no
+    Mipiti key, and is refused beside one.
     """
     import shlex
     from pathlib import Path as _Path
@@ -1115,6 +1162,7 @@ def attest_construction(boundary_type: str, probe_paths: tuple, language: str,
     )
     from .languages.definitions import language_of
 
+    _refuse_beside_keys()
     root = _Path(project_root).resolve()
     resolved_commit = _resolved_commit(commit, root)
 

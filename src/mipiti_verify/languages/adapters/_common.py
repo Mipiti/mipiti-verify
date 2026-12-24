@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
+from ...keyless import child_env
+
 OUTCOME_PASSED = "passed"
 OUTCOME_FAILED = "failed"
 OUTCOME_ERROR = "error"
@@ -200,9 +202,12 @@ def run_command(
     the harness prints. The combined text is returned in the ``stdout``
     slot; the ``stderr`` slot is empty. A ``runner`` that hands back text
     of its own (a recording stand-in) is read as before.
+
+    The command is given this process's environment without any Mipiti key
+    (``keyless.child_env``).
     """
     call = runner or subprocess.run
-    merged = dict(os.environ)
+    merged = child_env(os.environ)
     if env:
         merged.update({k: str(v) for k, v in env.items()})
     fd, sink = tempfile.mkstemp(prefix="mipiti-run-", suffix=".log")

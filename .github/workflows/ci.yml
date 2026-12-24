@@ -261,6 +261,12 @@ jobs:
         if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
         run: python formal/check_originals_and_approvals.py
 
+      - name: Formal verification (no code runs beside a key, TestsWithoutKeys.tla)
+        # The commands that run a project's code, under every combination of
+        # keys and every file of tests, and the regressions it must catch.
+        if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
+        run: python formal/check_tests_without_keys.py
+
       - name: Formal proofs (TLAPS, in the pinned tools image)
         # Every *Proofs.tla, checked by the tlapm the design-check image
         # pins (design_check_image.json), network off.
@@ -357,6 +363,16 @@ jobs:
               printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> oa_check.cfg
               expect_violation oa_check.cfg OriginalsAndApprovals.tla "$p" "$m" || exit 1
             done
+          done
+          echo "--- TLC: TestsWithoutKeys (NoKeyRead, NoKeyHanded, OnlyApprovedRan) ---"
+          tlc -config TestsWithoutKeys.cfg TestsWithoutKeys.tla
+          for pair in beside_keys:NoKeyRead compile_beside_keys:NoKeyRead fetch_runs:NoKeyRead \
+                      all_handed:NoKeyHanded file_trusted:OnlyApprovedRan \
+                      none:WitRan none:WitNamedUnapproved none:WitSigned; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' TestsWithoutKeys.cfg > tk_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> tk_check.cfg
+            expect_violation tk_check.cfg TestsWithoutKeys.tla "$p" "$m" || exit 1
           done
         working-directory: formal
 
