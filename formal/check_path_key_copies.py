@@ -6,7 +6,7 @@ as a real file with real keys: every holder's command is run there through
 ``mipiti_verify.path_key``, whether it is refused must be as the module says,
 and the file it writes must list exactly what the module's does. A hand edit
 or a merge puts together lines and a seal of files written before, byte for
-byte.
+byte, or with a byte of a copy changed.
 
 With one machine and CI and two keys the walk is every state of
 ``PathKeyCopies.cfg``, and their number must be TLC's. Two machines and CI
@@ -40,8 +40,9 @@ from mipiti_verify.code_refs import RefError  # noqa: E402
 
 CI = "ci"
 #: TLC's count for PathKeyCopies.cfg.
-STATES = 2382
-NONE = (frozenset(), 0)
+STATES = 6752
+#: A line: its keys, the one in use, and whether its copies open.
+NONE = (frozenset(), 0, True)
 
 
 class Mismatch(Exception):
@@ -77,13 +78,30 @@ class State:
         return self.lines[party.names.index(name)]
 
     def file(self, party):
-        """The real file: each line, and the seal, from one written before."""
-        holders = []
+        """The real file: the one written, where the seal is its own, else each
+        line, and the seal, from one written before."""
+        holders, sealed = [], self.written[self.seal]
         for i, name in enumerate(party.names):
-            source = next((f for m, f in self.written.items() if m[i] == self.lines[i]), None)
-            holders.append(K.Holder(name, party.public[name]) if self.lines[i] == NONE
-                           else source.named(name))
-        return K.KeyFile(tuple(holders), self.written[self.seal].seal)
+            keys, use, ok = self.lines[i]
+            whole = (keys, use, True)
+            if whole == NONE:
+                holders.append(K.Holder(name, party.public[name]))
+                continue
+            source = sealed if self.seal[i] == whole else next(
+                f for m, f in self.written.items() if m[i] == whole)
+            holders.append(source.named(name) if ok else _damaged(source.named(name)))
+        return K.KeyFile(tuple(holders), sealed.seal)
+
+
+def _damaged(holder):
+    (key_id, copy), *rest = holder.copies
+    return replace(holder, copies=((key_id, copy[:-1] + bytes([copy[-1] ^ 1])), *rest))
+
+
+def _open(party, holder) -> bool:
+    return all(_refused(lambda i=i, c=c: K._opened(i, c, party.private[holder.name],
+                                                   holder.public)) is not None
+               for i, c in holder.copies)
 
 
 def _read(party, real, numbers):
@@ -95,7 +113,8 @@ def _read(party, real, numbers):
         if h is None or not h.copies:
             lines.append(NONE)
         else:
-            lines.append((frozenset(numbers[k] for k in h.keys), numbers[h.keys[0]]))
+            lines.append((frozenset(numbers[k] for k in h.keys), numbers[h.keys[0]],
+                          _open(party, h)))
     return tuple(lines)
 
 
@@ -158,7 +177,7 @@ def _steps(party, s, max_key):
 
         def anew(gone=""):
             k = s.made + 1
-            return tuple(NONE if name == gone or not s.lines[j][0] else (mine[0] | {k}, k)
+            return tuple(NONE if name == gone or not s.lines[j][0] else (mine[0] | {k}, k, True)
                          for j, name in enumerate(party.names))
 
         if s.made < max_key:
@@ -167,14 +186,14 @@ def _steps(party, s, max_key):
                        anew(gone) if a in opens and gone != a else None,
                        s.barred | ({(s.made + 1, gone)} if gone else frozenset()), s.made + 1)
             if s.seal != s.lines:
-                settles = mine[0] and all(line[0] <= mine[0] for line in s.lines)
+                settles = mine[0] and mine[2] and all(line[0] <= mine[0] for line in s.lines)
                 landed(("settle", a, ""),
                        _refused(lambda: K.rotate(held, private, confirmed=True)),
                        anew() if settles else None,
                        frozenset(b for b in s.barred if not s.line(party, b[1])[0]), s.made + 1)
         for k, key in s.keys.items():
             landed(("retire", a, k), _refused(lambda: K.retire(held, private, key.key_id)),
-                   tuple((line[0] - {k}, line[1]) for line in s.lines)
+                   tuple((line[0] - {k}, *line[1:]) for line in s.lines)
                    if a in opens and k in mine[0] and k != mine[1] else None, s.barred, s.made)
         _expect(i < len(party.machines) or _refused_key(party.env[a]), f"{a} approves")
     return out
@@ -190,8 +209,10 @@ def _refused_key(env) -> bool:
 
 def _edits(party, s):
     """Every file a merge or a hand can leave: the module's Edit."""
-    choices = [sorted({NONE, *(f[i] for f in s.written)}, key=str)
-               for i in range(len(party.names))]
+    choices = []
+    for i in range(len(party.names)):
+        whole = {NONE, *(f[i] for f in s.written)}
+        choices.append(sorted(whole | {(*line[:2], False) for line in whole if line[0]}, key=str))
     for lines in itertools.product(*choices):
         for seal in s.written:
             yield State(s.made, lines, seal, s.written, s.barred, s.keys)
@@ -216,7 +237,7 @@ def walk(machines, max_key, depth=None) -> int:
         held = K.start(m, party.public[m])
         key = K.open_keys(held, party.private[m]).keys[0]
         lines = _read(party, held, {key.key_id: 1})
-        _expect(lines == tuple((frozenset({1}), 1) if n == m else NONE for n in party.names),
+        _expect(lines == tuple((frozenset({1}), 1, True) if n == m else NONE for n in party.names),
                 f"start: {lines}")
         first = State(1, lines, lines, {lines: held}, frozenset(), {1: key})
         seen[first.id] = first
@@ -272,7 +293,23 @@ def _order_unsealed(holders, keys):
         h.name.encode() for h in holders if h.copies), "sha256").digest()
 
 
+def _copies_unsealed(holders, keys):
+    """A seal over which keys each has, and not over the copies."""
+    return K.hmac.new(keys.keys[0].raw, "\n".join(sorted(
+        " ".join([h.name, h.key_id, *h.keys]) for h in holders if h.copies)).encode(),
+        "sha256").digest()
+
+
+def _keeps_copies(holder, keys):
+    held = dict(holder.copies)
+    return replace(holder, copies=tuple(
+        (k.key_id, held[k.key_id]) if k.key_id in held else K._copy(k, holder.public)
+        for k in keys.keys))
+
+
 MUTANTS = {
+    "copies_unsealed": lambda: (patch.object(K, "_seal_of", _copies_unsealed),),
+    "damaged_kept": lambda: (patch.object(K, "_given", _keeps_copies),),
     "clear_committed": lambda: (
         patch.object(K, "_copy", _clear),
         patch.object(K, "_opened", lambda i, copy, private, public: K.PathKey(

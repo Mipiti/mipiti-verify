@@ -17,5 +17,5 @@ def test_the_shipped_key_is_the_modules():
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "33 states, TLC's" in result.stdout, result.stdout
-    assert "2/2 regressions caught, 0 problems" in result.stdout, result.stdout
+    assert "4/4 regressions caught, 0 problems" in result.stdout, result.stdout
     assert "A MACHINE KEEPS THE KEY ITS REPOSITORIES LIST" in result.stdout

@@ -182,6 +182,22 @@ def test_an_altered_copy_does_not_open(shared, at):
         _keys(_with(shared.holders[0], flip), "ann")
 
 
+def test_a_damaged_copy_is_told_to_everyone_and_made_again(shared):
+    """Not to its holder alone, who may be CI; and a rotation, which cannot
+    open another's copy, keeps none."""
+    ann, bob, ci = shared.holders
+    ((key_id, copy),) = ci.copies
+    hurt = _by_hand(shared, ann, bob,
+                    replace(ci, copies=((key_id, copy[:-1] + bytes([copy[-1] ^ 1])),)))
+    with pytest.raises(RefError, match="path-key rotate"):
+        _keys(hurt, "ann")
+    with pytest.raises(RefError, match="path-key rotate"):
+        K.give(hurt, PRIVATE["ann"], ["ci"])
+    settled = K.rotate(hurt, PRIVATE["ann"], confirmed=True)
+    assert _keys(settled, "ci") == _keys(settled, "bob") == _keys(settled, "ann")
+    assert key_id in settled.named("ci").keys
+
+
 def test_a_copy_moved_to_another_line_or_key_id_does_not_open(shared):
     ann, bob, _ = shared.holders
     for copies in (bob.copies, (("0" * 8, ann.copies[0][1]),)):

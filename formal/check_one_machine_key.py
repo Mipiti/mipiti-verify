@@ -2,11 +2,13 @@
 
 ``OneMachineKeyProofs.tla`` proves the module's properties; this checker ties
 ``mipiti_verify.machine_keys`` to its actions. It walks every state of
-``OneMachineKey.cfg`` with a real key file and a keychain that answers, is
-silent (it raises, as a locked one does) or is absent. In each, the shipped
-command that uses the key and the one that makes it are run: what they find,
-refuse and leave behind must be the module's. The number of states must be
-TLC's. Then two regressions, each of which must be caught.
+``OneMachineKey.cfg`` with a real key file and a stand-in for the ``keyring``
+library, in every form the library gives a state: silent, it is locked or its
+backend does not load; absent, it is not installed or finds no keychain; not
+taking a key, it says so or loses it unsaid. In each, the shipped command that
+uses the key and the one that makes it are run: what they find, refuse and
+leave behind must be the module's. The number of states must be TLC's. Then
+the regressions, each of which must be caught.
 
 Run from the repository root: ``python formal/check_one_machine_key.py``.
 """
@@ -20,6 +22,7 @@ import sys
 import tempfile
 from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -91,27 +94,52 @@ def states() -> list:
 
 # --- the shipped code in a state ----------------------------------------------------
 
+#: How the library shows what a keychain does, and how one does not take a key.
+FORMS = {"answers": ("",), "silent": ("locked", "unloadable"),
+         "absent": ("not installed", "none found")}
+UNWRITTEN = ("refuses", "loses it")
+
+
+class Fail:
+    """What stands for ``keyring.backends.fail.Keyring``."""
+
+
 class Keychain:
-    def __init__(self, key, says, written=True) -> None:
+    """The ``keyring`` library over a keychain holding ``key``."""
+
+    def __init__(self, key, form, takes="") -> None:
         self.held = base64.b64encode(KEYS[key]).decode() if key else None
-        self.says, self.written = says, written
+        self.form, self.takes = form, takes
+
+    def get_keyring(self):
+        if self.form == "unloadable":
+            raise RuntimeError("the backend does not load")
+        return Fail() if self.form == "none found" else self
 
     def get_password(self, _service, _account):
-        if self.says == "silent":
-            raise RuntimeError("locked")
+        if self.form:
+            raise RuntimeError(self.form)
         return self.held
 
     def set_password(self, _service, _account, value) -> None:
-        if self.says == "silent" or not self.written:
+        if self.form or self.takes == "refuses":
             raise RuntimeError("not written")
-        self.held = value
+        if not self.takes:
+            self.held = value
+
+    def modules(self) -> dict:
+        if self.form == "not installed":
+            return {"keyring": None}
+        fail = SimpleNamespace(Keyring=Fail)
+        return {"keyring": self, "keyring.backends": SimpleNamespace(fail=fail),
+                "keyring.backends.fail": fail}
 
 
 class Machine:
     """A machine in a state, its key file under ``top``."""
 
-    def __init__(self, top: str, state, written=True) -> None:
-        chain, file, says = state[:3]
+    def __init__(self, top: str, state, form="", takes="") -> None:
+        chain, file = state[:2]
         self.env = {"XDG_CONFIG_HOME": top}
         self.path = M.MACHINE.file_path(self.env)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -119,8 +147,7 @@ class Machine:
         if file:
             self.path.write_text(base64.b64encode(KEYS[file]).decode() + "\n")
             self.path.chmod(0o600)
-        self.keychain = Keychain(chain, says, written)
-        self.ring = None if says == "absent" else self.keychain
+        self.keychain = Keychain(chain, form, takes)
 
     def holds(self) -> tuple:
         file = self.path.read_text() if self.path.exists() else None
@@ -128,7 +155,7 @@ class Machine:
                      for t in (self.keychain.held, file))
 
     def find(self) -> tuple:
-        with patch.object(M, "_keyring", lambda: self.ring):
+        with patch.dict(sys.modules, self.keychain.modules()):
             try:
                 return ("key", NAMES[M.MACHINE.load(self.env)[0]])
             except M.NoMachineKey:
@@ -137,7 +164,7 @@ class Machine:
                 return ("refused", None)
 
     def make(self, key) -> bool:
-        with patch.object(M, "_keyring", lambda: self.ring), \
+        with patch.dict(sys.modules, self.keychain.modules()), \
                 patch.object(M.os, "urandom", lambda n: KEYS[key][:n]):
             try:
                 return bool(M.ensure_machine_key(self.env))
@@ -147,21 +174,21 @@ class Machine:
 
 def check(top: str) -> tuple:
     problems, cases, every = [], 0, states()
-    for state in every:
+    for state, form in ((s, f) for s in every for f in FORMS[s[2]]):
         cases += 1
-        shown = f"keychain {state[2]} holding {state[0]}, file {state[1]}"
-        want, machine = found(state), Machine(top, state)
+        shown = f"keychain {state[2]} {form} holding {state[0]}, file {state[1]}"
+        want, machine = found(state), Machine(top, state, form)
         got = machine.find()
         if got != want:
             problems.append(f"{shown}: found {got}, the module {want}")
         if machine.holds() != state[:2]:
             problems.append(f"{shown}: looking for the key changed what is held")
         for key in sorted(KEYS.keys() - state[3]):
-            for written in (True, False):
+            for takes in ("", *UNWRITTEN):
                 cases += 1
-                machine = Machine(top, state, written)
+                machine = Machine(top, state, form, takes)
                 made = machine.make(key)
-                after = made_state(state, key, written)[:2] if want[0] == "none" else state[:2]
+                after = made_state(state, key, not takes)[:2] if want[0] == "none" else state[:2]
                 if made != (want[0] == "none") or machine.holds() != after:
                     problems.append(f"{shown}: asked to make {key}: made {made}, then held "
                                     f"{machine.holds()}, the module {after}")
@@ -177,23 +204,43 @@ def check(top: str) -> tuple:
 @contextlib.contextmanager
 def _mutant(name: str):
     """``silent_is_empty``: a keychain that does not answer holds nothing.
-    ``differing_unsaid``: a file holding another key is not looked at."""
-    real = M.MachineKey.load
+    ``unloadable_is_absent``: one that does not load is not there.
+    ``differing_unsaid``: a file holding another key is not looked at.
+    ``loss_unsaid``: a key written is not looked for."""
+    real, keep, keyring = M.MachineKey.load, M.MachineKey.keep, M._keyring
+
+    def asked(ring):
+        try:
+            return ring.get_password("", "") if ring is not None else None
+        except Exception:
+            return "silent"
 
     def load(self, env=None):
-        ring = M._keyring()
-        if name == "silent_is_empty" and ring is not None and ring.says == "silent":
+        held = asked(M._keyring())
+        if name == "silent_is_empty" and held == "silent":
             with patch.object(M, "_keyring", lambda: None):
                 return real(self, env)
-        if name == "differing_unsaid" and ring is not None and ring.says == "answers" \
-                and ring.held:
-            return base64.b64decode(ring.held), "the keychain"
+        if name == "differing_unsaid" and held not in (None, "silent"):
+            return base64.b64decode(held), "the keychain"
         return real(self, env)
-    with patch.object(M.MachineKey, "load", load):
+
+    def written(self, secret, env=None):
+        ring = M._keyring()
+        if name == "loss_unsaid" and ring is not None:
+            with contextlib.suppress(Exception):
+                ring.set_password("", "", base64.b64encode(secret).decode())
+                return "the keychain"
+        return keep(self, secret, env)
+
+    def seen():
+        ring = keyring()
+        return None if name == "unloadable_is_absent" and isinstance(ring, M._Unreadable) else ring
+    with patch.object(M.MachineKey, "load", load), patch.object(M.MachineKey, "keep", written), \
+            patch.object(M, "_keyring", seen):
         yield
 
 
-MUTANTS = ("silent_is_empty", "differing_unsaid")
+MUTANTS = ("silent_is_empty", "unloadable_is_absent", "differing_unsaid", "loss_unsaid")
 
 
 def main() -> int:

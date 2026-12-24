@@ -16,6 +16,6 @@ def test_the_shipped_file_is_the_module():
         cwd=ROOT, capture_output=True, text=True, timeout=600,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "one machine and CI: 2382 states, TLC's" in result.stdout, result.stdout
-    assert "7/7 regressions caught, 0 problems" in result.stdout, result.stdout
+    assert "one machine and CI: 6752 states, TLC's" in result.stdout, result.stdout
+    assert "9/9 regressions caught, 0 problems" in result.stdout, result.stdout
     assert "ONLY THOSE LISTED OPEN THE PATH KEY" in result.stdout

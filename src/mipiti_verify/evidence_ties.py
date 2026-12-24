@@ -77,8 +77,9 @@ def rows(predicate: Any) -> tuple[list, list]:
 #: What a shown row must say exactly as signed: which check it is of, how it
 #: ended, and whether it ran.
 _EXACT = ("assertion_id", "tier", "result", "not_run")
-#: What a shown row may leave out, never change.
-_TEXT = ("details", "reasoning", "reviewer", "provenance", "original")
+#: What the server adds to a row it shows: where the assertion is filed. Any
+#: other field may be left out of a shown row, never changed or added.
+_FILING = frozenset({"control_id", "assumption_id"})
 _PIPELINE = ("provider", "run_id", "run_url", "commit_sha", "branch", "source_digest")
 
 
@@ -101,8 +102,8 @@ def shown_problem(predicate: Any, *, model_id: Any, results: Any, pipeline: Any 
         if not isinstance(said, dict) or not all(
                 _same(said.get(k), held.get(k)) for k in _EXACT):
             return f"the result shown for {held.get('assertion_id')} is not the one it signs"
-        for k in _TEXT:
-            if said.get(k) and not _same(said.get(k), held.get(k)):
+        for k in sorted(set(said) - _FILING):
+            if said[k] and not _same(said[k], held.get(k)):
                 return f"the {k} shown for {held.get('assertion_id')} is not what it signs"
     if pipeline is not None:
         ran = predicate.get("pipeline")

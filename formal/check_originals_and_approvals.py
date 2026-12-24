@@ -612,20 +612,26 @@ def check_report():
             yield f"report {r}: opened={got}, the module {opens(r)}"
 
 
-def _result(row):
+#: What stands for a row's words: any field beside its check and its result.
+WORDS = {"reasoning": "why", "signed_at": "2026-05-01T00:00:00+00:00", "commit": "c" * 40,
+         "tier2_consistency_n": 3, "facts": {"in_tests": True}, "a_field_added_later": "x"}
+
+
+def _result(row, field):
     check, result, words = row
     return {"assertion_id": f"a{check}", "tier": 2, "result": ("fail", "pass")[result],
-            **({"reasoning": "why"} if words else {})}
+            **({field: WORDS[field]} if words else {})}
 
 
 def check_show():
-    for p in show_space():
+    for p, field in itertools.product(show_space(), WORDS):
         model, rows, of_model, signed_rows = p
-        statement = {"model_id": f"m{of_model}", "results": [_result(r) for r in signed_rows]}
+        statement = {"model_id": f"m{of_model}",
+                     "results": [_result(r, field) for r in signed_rows]}
         got = E.shown_problem(statement, model_id=f"m{model}",
-                              results=[_result(r) for r in rows]) == ""
+                              results=[_result(r, field) for r in rows]) == ""
         if got != taken_as_signed(p):
-            yield f"show {p}: taken={got}, the module {taken_as_signed(p)}"
+            yield f"show {p} ({field}): taken={got}, the module {taken_as_signed(p)}"
 
 
 COMMITS = ("", "c" * 40)
@@ -758,6 +764,15 @@ def _any_count(predicate, *, model_id, results, _real=E.shown_problem):
                  results=results[:n])
 
 
+def _uncompared_field(*fields):
+    """Takes some of a shown row's fields for what was signed."""
+    def shown_problem(predicate, *, model_id, results, _real=E.shown_problem):
+        rows = [{**said, **{k: held.get(k) for k in fields}}
+                for said, held in zip(results, predicate["results"])]
+        return _real(predicate, model_id=model_id, results=rows + results[len(rows):])
+    return shown_problem
+
+
 def _any_repo(cert, *, commit, repo, _real=S.certificate_problem):
     return _real(cert, commit=commit)
 
@@ -816,9 +831,10 @@ REGRESSIONS = {
     "report_model_not_asked": (S, "as_reported", _unasked("model_id"), check_report),
     "shown_model_unchecked": (E, "shown_problem", _any_model, check_show),
     "shown_count_unchecked": (E, "shown_problem", _any_count, check_show),
-    "shown_check_unchecked": (E, "_EXACT", ("tier", "result", "not_run"), check_show),
-    "shown_result_unchecked": (E, "_EXACT", ("assertion_id", "tier", "not_run"), check_show),
-    "shown_words_unchecked": (E, "_TEXT", (), check_show),
+    "shown_check_unchecked": (E, "shown_problem", _uncompared_field("assertion_id"), check_show),
+    "shown_result_unchecked": (E, "shown_problem", _uncompared_field("result"), check_show),
+    **{f"shown_words_unchecked:{field}": (E, "shown_problem", _uncompared_field(field),
+                                          check_show) for field in WORDS},
     "cert_repo_not_asked": (S, "certificate_problem", _any_repo, check_certify),
     "cert_issuer_unchecked": (S, "issuer_hosts", lambda issuer, uri: True, check_certify),
     "cert_commit_absent": (S, "certificate_problem", _no_commit, check_certify),

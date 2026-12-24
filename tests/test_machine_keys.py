@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import sys
 
 import pytest
 
@@ -92,6 +93,35 @@ def test_the_backend_the_message_names_is_none(monkeypatch):
     from keyring.backends import fail
     monkeypatch.setattr("keyring.get_keyring", lambda: fail.Keyring())
     assert M._keyring() is None
+
+
+def test_a_keychain_that_does_not_load_is_not_an_absent_one(tmp_path, monkeypatch):
+    env = {"XDG_CONFIG_HOME": str(tmp_path / "cfg")}
+
+    def broken():
+        raise RuntimeError("the backend cannot be loaded")
+    monkeypatch.setattr("keyring.get_keyring", broken)
+    for ask in (M.ensure_machine_key, M.load_opening_key):
+        with pytest.raises(M.MachineKeyError, match="unlock it") as refused:
+            ask(env)
+        assert not isinstance(refused.value, M.NoMachineKey)
+    with pytest.raises(M.MachineKeyError, match="may already hold"):
+        M.MACHINE.keep(bytes(64), env)
+    # The library in part there is one that does not load; none at all is none.
+    monkeypatch.setitem(sys.modules, "keyring.backends", None)
+    with pytest.raises(M.MachineKeyError, match="unlock it"):
+        M.ensure_machine_key(env)
+    assert not M.MACHINE.file_path(env).exists()
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert M._keyring() is None
+
+
+def test_a_keychain_that_keeps_nothing_is_not_said_to(env, monkeypatch):
+    """The library's null backend takes a key and answers none."""
+    from keyring.backends import null
+    monkeypatch.setattr(M, "_keyring", null.Keyring)
+    assert M.ensure_machine_key(env) == str(M.MACHINE.file_path(env))
+    assert M.ensure_machine_key(env) == ""
 
 
 def test_a_secret_of_another_size_is_refused(env):

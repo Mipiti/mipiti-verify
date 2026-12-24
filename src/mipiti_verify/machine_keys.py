@@ -42,18 +42,27 @@ class NoMachineKey(MachineKeyError):
     """This machine holds none: the one case in which one is made."""
 
 
+class _Unreadable:
+    """A keychain that could not be loaded: it may hold a key."""
+
+    def __init__(self, why: Exception) -> None:
+        self.why = why
+
+    def get_password(self, _service: str, _account: str) -> str:
+        raise self.why
+
+
 def _keyring():
+    """The machine's keychain; None only where there is none: the library is
+    not installed, or says that it found no keychain."""
     try:
         import keyring  # noqa: PLC0415
         from keyring.backends import fail  # noqa: PLC0415
-    except ImportError:
-        return None
-    try:
-        if isinstance(keyring.get_keyring(), fail.Keyring):
+        return None if isinstance(keyring.get_keyring(), fail.Keyring) else keyring
+    except Exception as e:
+        if isinstance(e, ModuleNotFoundError) and e.name == "keyring":
             return None
-    except Exception:
-        return None
-    return keyring
+        return _Unreadable(e)
 
 
 def _inside_work_tree(path: Path) -> bool:
@@ -156,9 +165,10 @@ class MachineKey:
                 raise MachineKeyError(f"this machine's keychain already holds {self.noun}")
             try:
                 kr.set_password(self.service, self.account, text)
-                return "the keychain"
+                if kr.get_password(self.service, self.account) == text:
+                    return "the keychain"
             except Exception:
-                pass  # It answers, holds none and cannot be written: the file.
+                pass  # It answers, holds none and does not keep one: the file.
         path = self.file_path(env)
         if _inside_work_tree(path):
             raise MachineKeyError(f"{path} is inside a git working tree; set XDG_CONFIG_HOME "

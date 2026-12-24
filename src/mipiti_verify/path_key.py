@@ -12,11 +12,12 @@ The first copy is of the key in use, which encrypts; the others are earlier
 keys, kept so that references made before still open. A line with no copy is a
 machine that asked and waits for a holder to give it one.
 
-The seal is made with the key in use over everyone who has copies and of which
-keys. So the file is what a holder's command wrote, whole: a line deleted by
-hand, a public key replaced or a merge of two changes leaves a seal that does
-not match, and nothing is opened until a holder settles it. Without it, a
-merge of two removals could leave in use a key one of the removed still has.
+The seal is made with the key in use over everyone who has copies and over the
+copies. So the file is what a holder's command wrote, whole: a line deleted by
+hand, a public key replaced, a copy damaged or a merge of two changes leaves a
+seal that does not match, and nothing is opened until a holder settles it.
+Without it, a merge of two removals could leave in use a key one of the
+removed still has, and a damaged copy would be told to its holder alone.
 
 A copy: an ML-KEM-1024 encapsulation to the holder's public key, the shared
 secret through HKDF-SHA256 giving the AES-256-GCM key the path key is
@@ -230,9 +231,10 @@ def _opened(key_id: str, copy: bytes, private: mlkem.MLKEM1024PrivateKey,
 
 
 def _seal_of(holders: Iterable[Holder], keys: PathKeys) -> bytes:
-    """The seal over who has copies, and of which keys. A machine that waits
+    """The seal over who has copies, and over each copy. A machine that waits
     has none, so it can ask without anyone's key."""
-    lines = sorted(" ".join([h.name, hashlib.sha256(h.public).hexdigest(), *h.keys])
+    lines = sorted(" ".join([h.name, hashlib.sha256(h.public).hexdigest(),
+                             *(f"{i}:{hashlib.sha256(c).hexdigest()}" for i, c in h.copies)])
                    for h in holders if h.copies)
     return hmac.new(keys.keys[0].raw, _SEAL_INFO + "\n".join(lines).encode("utf-8"),
                     hashlib.sha256).digest()
@@ -260,8 +262,8 @@ def open_keys(held: KeyFile, private: mlkem.MLKEM1024PrivateKey) -> PathKeys:
     """The keys of a file, opened with one holder's private key."""
     keys = _mine(held, private)[1]
     if not is_whole(held, private):
-        raise RefError(f"those {PATH_KEY_FILE} lists are not those its key was given to, as "
-                       "after a merge or an edit by hand: take the file whole from one side and "
+        raise RefError(f"{PATH_KEY_FILE} is not as a command wrote it, as after a merge or an "
+                       "edit by hand: take the file whole from one side and "
                        "make the other change again, or give those listed a new key with "
                        "'mipiti-verify path-key rotate'")
     return keys
@@ -291,11 +293,10 @@ def load_keys(project_root: Path,
 
 
 def _given(holder: Holder, keys: PathKeys) -> Holder:
-    """``holder`` with a copy of each key, in order; a copy it has stays."""
-    held = dict(holder.copies)
-    return replace(holder, copies=tuple(
-        (k.key_id, held[k.key_id]) if k.key_id in held else _copy(k, holder.public)
-        for k in keys.keys))
+    """``holder`` with a copy of each key, in order, every one made again:
+    whoever runs the command cannot open the copies of others, so cannot tell
+    a damaged one."""
+    return replace(holder, copies=tuple(_copy(k, holder.public) for k in keys.keys))
 
 
 def _sealed(holders: Iterable[Holder], keys: PathKeys) -> KeyFile:

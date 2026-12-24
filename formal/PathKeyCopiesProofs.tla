@@ -11,9 +11,10 @@ ASSUME Shipped == Mutant = "none"
 USE Shipped, Domain DEF M
 
 \* A file a command wrote: everyone listed has the same keys, the one in use
-\* among them, and none that was not made.
+\* among them, none that was not made, and copies that open.
 Sound(f, m) ==
     /\ f \in Files
+    /\ \A h \in Holders : f[h].ok
     /\ \A h \in Holders : f[h].keys # {} => f[h].use \in f[h].keys
     /\ \A h \in Holders : f[h].keys \subseteq 1..m
     /\ \A g, h \in Holders : f[g].keys # {} /\ f[h].keys # {} => f[g] = f[h]
@@ -41,7 +42,7 @@ LEMMA OpenedLines ==
     ASSUME Inv, NEW a \in Holders, Opens(a)
     PROVE  /\ lines \in written /\ Sound(lines, made)
            /\ \A h \in Holders : lines[h].keys # {} => lines[h] = lines[a]
-BY DEF Inv, TypeOK, Opens, Sound
+BY DEF Inv, TypeOK, Opens, SealFits, Sound
 
 \* Writing a sound file of copies nobody is barred from keeps the invariant.
 LEMMA WriteKeeps ==
@@ -164,7 +165,8 @@ LEMMA RetireKeeps ==
       /\ signed' = signed /\ k # lines[a].use /\ lines[a].keys # {}
   BY DEF Retire, Opens
 <1>3. lines \in Files BY DEF Inv, TypeOK
-<1>4. \A h \in Holders : f[h] = [keys |-> lines[h].keys \ {k}, use |-> lines[h].use]
+<1>4. \A h \in Holders : f[h] = [keys |-> lines[h].keys \ {k}, use |-> lines[h].use,
+                                    ok |-> lines[h].ok]
   BY <1>3 DEF Files, Line
 <1>5. Sound(f, made) BY <1>1, <1>2, <1>3, <1>4 DEF Sound, Files, Line
 <1>6. shed' = FALSE
@@ -178,20 +180,22 @@ LEMMA RetireKeeps ==
 <1> QED BY <1>2, <1>5, <1>6, <1>8, <1>9, WriteKeeps DEF Inv, TypeOK, RemovedStayOut, Keys
 
 LEMMA EditKeeps ==
-    ASSUME Inv, NEW from \in [Holders -> written \cup {Blank}], NEW s \in written, Edit(from, s)
+    ASSUME Inv, NEW from \in [Holders -> written \cup {Blank}], NEW hurt \in SUBSET Holders,
+           NEW s \in written, Edit(from, hurt, s)
     PROVE  Inv'
-<1>1. \A h \in Holders : lines'[h] = NoLine \/ \E w \in written : lines'[h] = w[h]
-  BY DEF Edit, Blank
-<1>2. lines' \in Files
-  <2>1. \A h \in Holders : lines'[h] \in Line
-    BY <1>1 DEF Inv, TypeOK, Files, NoLine, Line
-  <2> QED BY <2>1 DEF Edit, Files
+<1>0. \A h \in Holders : from[h][h] \in Line
+                         /\ (from[h][h] = NoLine \/ \E w \in written : from[h][h] = w[h])
+  BY DEF Blank, Inv, TypeOK, Files, NoLine, Line
+<1>1. \A h \in Holders : lines'[h] \in Line
+                         /\ (lines'[h].keys = {} \/ \E w \in written : lines'[h].keys = w[h].keys)
+  BY <1>0 DEF Edit, Line, NoLine
+<1>2. lines' \in Files BY <1>1 DEF Edit, Files
 <1>3. \A h \in Holders : lines'[h].keys \subseteq 1..made
-  BY <1>1 DEF Inv, Sound, NoLine
+  BY <1>1 DEF Inv, Sound
 <1>4. Copies(lines') \subseteq ever
   <2> SUFFICES ASSUME NEW c \in Copies(lines') PROVE c \in ever OBVIOUS
   <2>1. c \in Keys \X Holders /\ c[1] \in lines'[c[2]].keys BY DEF Copies
-  <2>2. PICK w \in written : lines'[c[2]] = w[c[2]] BY <1>1, <2>1 DEF NoLine
+  <2>2. PICK w \in written : lines'[c[2]].keys = w[c[2]].keys BY <1>1, <2>1
   <2>3. c \in Copies(w) BY <2>1, <2>2 DEF Copies
   <2> QED BY <2>3 DEF Inv
 <1>5. UNCHANGED <<made, written, ever, clear, barred, signed, shed>> /\ seal' = s BY DEF Edit
@@ -208,14 +212,14 @@ LEMMA NextInv == Inv /\ [Next]_vars => Inv'
      OnlyMachinesApprove, BarredMade, Copies
 <1> QED BY <1>1, <1>2, GiveKeeps, RotateKeeps, SettleKeeps, RetireKeeps, EditKeeps DEF Next
 
-LEMMA InvGives == Inv => OneKeyInUse /\ OpenedAsWritten
-BY OpenedLines DEF OneKeyInUse, OpenedAsWritten, Inv, TypeOK, Opens, Sound
+LEMMA InvGives == Inv => OneKeyInUse /\ OpenedAsWritten /\ OpensForAll
+BY OpenedLines DEF OneKeyInUse, OpenedAsWritten, OpensForAll, Inv, TypeOK, Opens, SealFits, Sound
 
 THEOREM Safety ==
     Spec => [](TypeOK /\ NothingInClear /\ RemovedStayOut /\ OneKeyInUse /\ OpenedAsWritten
-               /\ NoneShed /\ OnlyMachinesApprove)
+               /\ OpensForAll /\ NoneShed /\ OnlyMachinesApprove)
 <1>1. Inv => TypeOK /\ NothingInClear /\ RemovedStayOut /\ OneKeyInUse /\ OpenedAsWritten
-             /\ NoneShed /\ OnlyMachinesApprove
+             /\ OpensForAll /\ NoneShed /\ OnlyMachinesApprove
   BY InvGives DEF Inv
 <1> QED BY <1>1, InitInv, NextInv, PTL DEF Spec
 =============================================================================

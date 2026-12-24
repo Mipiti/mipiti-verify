@@ -215,8 +215,9 @@ Opens(r) ==
 (***************************************************************************)
 (* Showing a run. A package carries the statement a run signed, verified,  *)
 (* and beside it the server's own copy: whose model the run is of, and its *)
-(* rows in order. A row says which check it is of, how that ended, and the *)
-(* words of the answer, which a package may leave out (Unset).             *)
+(* rows in order. A row says which check it is of, how that ended, and     *)
+(* words: any other field, each compared by itself, which a package may    *)
+(* leave out (Unset).                                                      *)
 (***************************************************************************)
 RowOf == [check : Values, result : Values, words : Values]
 RowLists == UNION {[S -> RowOf] : S \in {{}, {"first"}, {"first", "second"}}}

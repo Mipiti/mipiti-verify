@@ -395,14 +395,15 @@ jobs:
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> tk_check.cfg
             expect_violation tk_check.cfg TestsWithoutKeys.tla "$p" "$m" || exit 1
           done
-          echo "--- TLC: PathKeyCopies (NothingInClear, RemovedStayOut, OneKeyInUse, OpenedAsWritten, NoneShed, OnlyMachinesApprove) ---"
+          echo "--- TLC: PathKeyCopies (NothingInClear, RemovedStayOut, OneKeyInUse, OpenedAsWritten, OpensForAll, NoneShed, OnlyMachinesApprove) ---"
           tlc -config PathKeyCopies.cfg PathKeyCopies.tla
           # A third key: letting a machine in again takes one of its own.
           for pair in clear_committed:NothingInClear removed_given:RemovedStayOut \
                       settled_unasked:RemovedStayOut seal_unchecked:OneKeyInUse \
-                      seal_unchecked:OpenedAsWritten remove_without_rotation:NoneShed \
+                      seal_unchecked:OpenedAsWritten copies_unsealed:OpensForAll \
+                      damaged_kept:OpensForAll remove_without_rotation:NoneShed \
                       ci_approves:OnlyMachinesApprove none:WitCiOpens none:WitRemoved \
-                      none:WitTornFile none:WitLetInAgain; do
+                      none:WitTornFile none:WitDamaged none:WitLetInAgain; do
             m=${pair%%:*}; p=${pair##*:}
             sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e 's/MaxKey = 2/MaxKey = 3/' \
                 -e '/^INVARIANTS/,$d' PathKeyCopies.cfg > pk_check.cfg

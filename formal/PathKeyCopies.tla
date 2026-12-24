@@ -8,8 +8,13 @@
 (*                                                                         *)
 (* A holder's command writes the file whole. A person may also change it   *)
 (* by hand, and a merge may take each line from any earlier version and    *)
-(* the seal from any (`Edit`). `Settle` is a holder giving everyone then   *)
+(* the seal from any (`Edit`), and a line changed so may no longer open    *)
+(* for its holder (`ok`). `Settle` is a holder giving everyone then        *)
 (* listed a new key, a person having been shown the list.                  *)
+(*                                                                         *)
+(* Two writings of the same line hold different copies, which the seal     *)
+(* tells apart and this module does not: a file put together of both opens *)
+(* here and is refused by the code until it is settled.                    *)
 (*                                                                         *)
 (* `barred` holds the keys made to shut a holder out, by its removal; one  *)
 (* leaves it only when a holder names that machine again, or a person      *)
@@ -38,9 +43,10 @@ M(name) == Mutant = name
 Holders == Machines \cup {Ci}
 Keys == 1..MaxKey
 
-\* A holder's line: the keys it has copies of, and the first, which encrypts.
-Line == [keys : SUBSET Keys, use : Keys \cup {0}]
-NoLine == [keys |-> {}, use |-> 0]
+\* A holder's line: the keys it has copies of, the first, which encrypts, and
+\* whether the copies are as they were made.
+Line == [keys : SUBSET Keys, use : Keys \cup {0}, ok : BOOLEAN]
+NoLine == [keys |-> {}, use |-> 0, ok |-> TRUE]
 Files == [Holders -> Line]
 Copies(f) == {c \in Keys \X Holders : c[1] \in f[c[2]].keys}
 Listed(f) == {h \in Holders : f[h].keys # {}}
@@ -62,7 +68,8 @@ TypeOK ==
     /\ ever \in SUBSET (Keys \X Holders) /\ barred \in SUBSET (Keys \X Holders)
     /\ clear \in SUBSET Keys /\ signed \in SUBSET Holders /\ shed \in BOOLEAN
 
-First(m) == [h \in Holders |-> IF h = m THEN [keys |-> {1}, use |-> 1] ELSE NoLine]
+First(m) == [h \in Holders |-> IF h = m THEN [keys |-> {1}, use |-> 1, ok |-> TRUE]
+                                ELSE NoLine]
 
 Init ==
     /\ made = 1
@@ -71,8 +78,13 @@ Init ==
     /\ clear = IF M("clear_committed") THEN {1} ELSE {}
     /\ barred = {} /\ signed = {} /\ shed = FALSE
 
-\* The holder opens the file: it has a copy, and the seal is over these lines.
-Opens(h) == lines[h].keys # {} /\ (seal = lines \/ M("seal_unchecked"))
+SealFits ==
+    \/ seal = lines
+    \/ M("seal_unchecked")
+    \/ /\ M("copies_unsealed")
+       /\ \A h \in Holders : seal[h].keys = lines[h].keys /\ seal[h].use = lines[h].use
+\* The holder opens the file: its copies open, and the seal is over these lines.
+Opens(h) == lines[h].keys # {} /\ lines[h].ok /\ SealFits
 
 Write(f) ==
     /\ lines' = f /\ seal' = f /\ written' = written \cup {f}
@@ -87,10 +99,12 @@ Give(a, to) ==
     /\ barred' = barred \ (lines[a].keys \X to)
     /\ UNCHANGED <<made, clear, signed>>
 
-\* The lines with key k in use, given by `a` to everyone listed but `out`.
+\* The lines with key k in use, given by `a` to everyone listed but `out`:
+\* every copy made again.
 Anew(a, k, out) == [h \in Holders |->
     IF h \in out \/ lines[h].keys = {} THEN NoLine
-    ELSE [keys |-> lines[a].keys \cup {k}, use |-> k]]
+    ELSE [keys |-> lines[a].keys \cup {k}, use |-> k,
+          ok |-> IF M("damaged_kept") THEN lines[h].ok ELSE TRUE]]
 
 Rotate(a, out) ==
     /\ Opens(a) /\ a \notin out /\ made < MaxKey
@@ -104,7 +118,7 @@ Rotate(a, out) ==
     /\ UNCHANGED <<clear, signed>>
 
 Settle(a) ==
-    /\ lines[a].keys # {} /\ seal # lines /\ made < MaxKey
+    /\ lines[a].keys # {} /\ lines[a].ok /\ seal # lines /\ made < MaxKey
     /\ \A h \in Holders : lines[h].keys \subseteq lines[a].keys
     /\ LET k == made + 1
            f == Anew(a, k, {})
@@ -121,10 +135,13 @@ Retire(a, k) ==
     /\ UNCHANGED <<made, clear, barred, signed>>
 
 \* By hand, or by a merge: each line deleted or any earlier one of its
-\* holder's (`from` says of which file), the seal any earlier one.
+\* holder's (`from` says of which file), those of `hurt` with a copy that no
+\* longer opens, the seal any earlier one.
 Blank == [h \in Holders |-> NoLine]
-Edit(from, s) ==
-    /\ lines' = [h \in Holders |-> from[h][h]] /\ seal' = s
+Edit(from, hurt, s) ==
+    /\ lines' = [h \in Holders |-> IF h \in hurt /\ from[h][h].keys # {}
+                                   THEN [from[h][h] EXCEPT !.ok = FALSE] ELSE from[h][h]]
+    /\ seal' = s
     /\ UNCHANGED <<made, written, ever, clear, barred, signed, shed>>
 
 Approve(h) ==
@@ -138,7 +155,8 @@ Next ==
         \/ \E out \in SUBSET Holders : Rotate(a, out)
         \/ Settle(a) \/ Approve(a)
         \/ \E k \in Keys : Retire(a, k)
-    \/ \E from \in [Holders -> written \cup {Blank}], s \in written : Edit(from, s)
+    \/ \E from \in [Holders -> written \cup {Blank}], hurt \in SUBSET Holders, s \in written :
+        Edit(from, hurt, s)
 
 Spec == Init /\ [][Next]_vars
 
@@ -151,6 +169,9 @@ RemovedStayOut == ever \cap barred = {}
 OneKeyInUse == \A g, h \in Holders : Opens(g) /\ Opens(h) => lines[g] = lines[h]
 \* The file that is opened is one a holder's command wrote, whole.
 OpenedAsWritten == \A h \in Holders : Opens(h) => lines \in written
+\* Where it opens for one of those listed it opens for all: a copy that was
+\* damaged is told to whoever runs a command next, not only to its holder.
+OpensForAll == \A g, h \in Holders : Opens(g) /\ lines[h].keys # {} => Opens(h)
 \* No command takes a machine off the list and leaves in use a key it has.
 NoneShed == ~shed
 \* CI's secret approves nothing.
@@ -160,6 +181,7 @@ OnlyMachinesApprove == signed \subseteq Machines
 WitCiOpens == ~Opens(Ci)
 WitRemoved == barred = {}
 WitTornFile == seal = lines
+WitDamaged == \A h \in Holders : lines[h].ok
 WitLetInAgain == ~(made = MaxKey /\ barred = {} /\ \E w \in written : w[Ci].use = 0
                    /\ \E v \in written : v[Ci].use = 1)
 =============================================================================

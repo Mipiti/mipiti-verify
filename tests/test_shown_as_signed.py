@@ -128,6 +128,12 @@ CHANGES = {
     "another tier": lambda r: [{**r[0], "tier": 2}, *r[1:]],
     "another explanation": lambda r: [{**r[0], "details": "the token is checked"}, *r[1:]],
     "an explanation that was not given": lambda r: [*r[:2], {**r[2], "reasoning": "it passes"}],
+    "another time": lambda r: [r[0], {**r[1], "signed_at": "2026-05-09T00:00:00+00:00"}, r[2]],
+    "another commit": lambda r: [r[0], {**r[1], "commit": "b" * 40}, r[2]],
+    "a field nobody signed": lambda r: [{**r[0], "facts": {"in_tests": False, "n": 1}}, *r[1:]],
+    "more readings than were made": lambda r: [{**r[0], "tier2_consistency_n": 9}, *r[1:]],
+    "evidence nobody hashed": lambda r: [{**r[0], "tier2_evidence_hash": "hk1:" + "f" * 64},
+                                         *r[1:]],
 }
 
 
