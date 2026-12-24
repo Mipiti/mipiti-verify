@@ -214,6 +214,7 @@ def printed(name: str) -> str:
 class Checkout:
     """A repository whose CI takes the check in the tiers the run is made of."""
 
+    approvers: list = []
     readers: list = []
     below = ""
 

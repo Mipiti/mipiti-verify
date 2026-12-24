@@ -6,9 +6,9 @@ every check approved. :func:`read_items` and :func:`protect` do the same for
 what a model already holds, listed whole for the person who confirms it.
 
 A text that names one of the repository's files by its path is refused with the
-word named: nothing downstream can encrypt a path inside a sentence. Only the
-model's own words, given back, are sent unread. A repository's address is sent
-as the repository alone.
+word named: nothing downstream can encrypt a path inside a sentence. A quote of
+the model's own words is a text like any other, since the server writes what is
+quoted. A repository's address is sent as the repository alone.
 
 mipiti-mcp carries this file verbatim; it imports the modules beside it that
 mipiti-mcp carries too, the standard library and ``cryptography`` only.
@@ -19,11 +19,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import cache, cached_property
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -77,50 +79,116 @@ def repository_of(url: Any) -> str:
     return scheme + sep + host + slash + path
 
 
+#: A link to a page. One of any other scheme (``file:``, an editor's) leads to
+#: this disk, and is read as a path.
+_LINK = re.compile(r"(?i)\bhttps?://[a-z0-9._~:/?#@!$&*+%=\\\-]+")
+#: Characters that show nothing, which could stand unseen inside a path.
+_UNSEEN = re.compile("[\u00ad\u200b-\u200f\u2060\ufeff]")
+#: What a name goes on with: beside a file at the root, whose path is one
+#: word, another name (``docs-README.md``); ends with, it may be emphasis.
+_NAME_BEFORE = re.compile(r"(?:^|[^a-z0-9._\-])[._\-]*$")
+_NAME_AFTER = re.compile(r"[._\-]*(?:$|[^a-z0-9._\-])")
+#: What a path that is not from a root may begin with.
+_FROM = re.compile(r"(?:^|[^a-z0-9.])(?:\.\.?|~|@)$")
+
+
+def _as_compared(path: str) -> str:
+    return unicodedata.normalize("NFC", path).lower()
+
+
+def _joins(text: str, at: int) -> bool:
+    """Whether a letter or a digit stands at ``at``, so that a name beside it
+    is a part of another word. Everything else (a bracket, a quote, an arrow,
+    emphasis, a letter of another script) ends a name."""
+    return 0 <= at < len(text) and text[at].isascii() and text[at].isalnum()
+
+
 class FileNames:
-    """The repository's files, asked whether a word names one: by its path
-    from the root, by the end of that path with a directory in it, as a path
-    from a component's directory is written, or by a longer path that ends in
-    it, as a path from the disk's root is. Case is ignored, and either slash
-    is one."""
+    """The repository's files, found in a word whatever stands around them:
+    by the path from the root, by the end of that path with a directory in
+    it, as a path from a component's directory is written, or by a longer
+    path that ends in it, as a path from the disk's root is. Case is ignored,
+    either slash is one, and so are several."""
 
     def __init__(self, files: Iterable[str]) -> None:
-        self._by_name: dict[str, list[str]] = {}
+        self._by_name: dict[str, list[list[str]]] = {}
         for path in files:
-            path = path.lower()
-            self._by_name.setdefault(path.rpartition("/")[2], []).append(path)
+            parts = _as_compared(path).split("/")
+            self._by_name.setdefault(parts[-1], []).append(parts)
+        self._longest = max(map(len, self._by_name), default=0)
 
-    def __contains__(self, word: str) -> bool:
-        path = word.replace("\\", "/").lower()
-        while path.startswith("./"):
-            path = path[2:]
-        if "/" not in path and "." not in path:
-            return False
-        held = self._by_name.get(path.rpartition("/")[2], ())
-        return any(f == path or ("/" in path and f.endswith("/" + path))
-                   or ("/" in f and path.endswith("/" + f)) for f in held)
+    def named_in(self, word: str, link: bool = False) -> list[str]:
+        """The files a word holding no space names, each as it is written.
+        ``link``: the word is what follows the repository in a link, where a
+        file at the root stands after the revision."""
+        written, word = word, _as_compared(word)
+        if len(written) != len(word):
+            written = word
+        steps = [m for m in re.finditer(r"[^/\\]+", word) if m.group() != "."]
+        out = []
+        for i, step in enumerate(steps):
+            text = step.group()
+            for at in range(len(text)):
+                if at and _joins(text, at - 1):
+                    continue
+                for end in range(at + 1, min(len(text), at + self._longest) + 1):
+                    if _joins(text, end) or text[at:end] not in self._by_name:
+                        continue
+                    start = self._start(word, steps, i, at, end, link)
+                    if start is not None:
+                        out.append(written[start:step.start() + end])
+        return list(dict.fromkeys(out))
+
+    def _start(self, word: str, steps: list[re.Match[str]], i: int, at: int, end: int,
+               link: bool) -> int | None:
+        """Where the path ending in the name at ``at:end`` of step ``i``
+        begins, where it is a file's; else None."""
+        step = steps[i]
+        for parts in self._by_name[step.group()[at:end]]:
+            if len(parts) == 1:
+                # A file at the root: one word, told from others by its dot.
+                alone = link or at or (i == 0 and step.start() == 0)
+                if alone and "." in parts[0] and _NAME_BEFORE.search(step.group()[:at]) \
+                        and _NAME_AFTER.match(step.group(), end):
+                    return step.start() + at
+            elif at == 0 and (start := self._led(word, steps, i, parts)) is not None:
+                return start
+        return None
+
+    @staticmethod
+    def _led(word: str, steps: list[re.Match[str]], i: int, parts: list[str]) -> int | None:
+        for back, part in enumerate(reversed(parts[:-1]), 1):
+            if back > i:
+                # The word begins here: the end of the file's path, unless
+                # it is a path from another root.
+                return steps[0].start() if back > 1 and not word.startswith(("/", "\\")) else None
+            text, start = steps[i - back].group(), steps[i - back].start()
+            if text == part:
+                continue
+            if text.endswith(part) and not _joins(text, len(text) - len(part) - 1):
+                return start + len(text) - len(part)
+            # Written from another place: this one, the one above, a home.
+            return steps[i - back + 1].start() if back > 1 and _FROM.search(text) else None
+        return steps[i - len(parts) + 1].start()
 
 
 def named_files(text: str, files: Iterable[str] | FileNames, repo: str = "") -> list[str]:
-    """The repository's files ``text`` names, each as it is written. A bare
-    word is a file only where it has a ``/`` or a ``.``, whatever a ``:`` or
-    a ``#`` joins to it (a line and a column, a function, a revision before
-    it); a link is one where it leads into the repository itself (``repo``,
-    ``owner/name``) or into this disk. A name with a space in it, or a file's
-    own name without its directory, is not told from other words."""
+    """The repository's files ``text`` names, each as it is written. A link
+    names one where it leads into the repository itself (``repo``,
+    ``owner/name``). A name with a space in it, a directory, or a file's own
+    name without its directory, is not told from other words."""
     held = files if isinstance(files, FileNames) else FileNames(files)
+    text = _UNSEEN.sub("", text)
     out = []
-    for word in re.findall(r"[^\s\"'`()\[\]{}<>,;=|]+", text):
-        word = re.sub(r"(:\d+(-\d+)?)*[.:!?]*$", "", word)
-        place = re.sub(r"^file://", "", word, flags=re.I)
-        named = "://" not in place and any(p in held for p in re.split(r"[:#]", place))
-        if not named and repo and f"/{repo}/" in word.lower():
-            tail = re.split(r"[?#]", word[word.lower().index(f"/{repo}/") + len(repo) + 2:])[0]
-            parts = tail.split("/")
-            named = any("/".join(parts[i:]) in held for i in range(len(parts)))
-        if named and word not in out:
-            out.append(word)
-    return out
+    for m in _LINK.finditer(text):
+        link = m.group().rstrip(".:!?*_~")
+        tail = link.lower().partition(f"/{repo.lower()}/")[2] if repo else ""
+        if held.named_in(unquote(tail), link=True):
+            out.append(link)
+    for word in _LINK.sub(" ", text).split():
+        for said in dict.fromkeys((word, unquote(word))):
+            out += held.named_in(said)
+    return list(dict.fromkeys(out))
 
 
 @dataclass
@@ -203,7 +271,8 @@ class _Sealer:
         named = named_files(text, self._files, self.repository.name)
         if named:
             raise RefError(f"{where} names a file of the repository ({', '.join(named[:3])}): "
-                           "say what the code does, and cite the file in the field for it")
+                           "say what the code does, and cite the file in the field for it; "
+                           "quote a part that does not name it")
 
     def _readable(self, value: Any, where: str) -> None:
         """What stays readable of a check's parameters (names and patterns)
@@ -246,10 +315,6 @@ class _Sealer:
             return value
         if not isinstance(value, dict):
             return value
-        if value.get("kind") == "quote" and isinstance(value.get("text"), str):
-            # The text is the model's own, given back word for word.
-            rest = self._fields({k: v for k, v in value.items() if k != "text"}, where)
-            return {**rest, "text": value["text"]}
         if isinstance(value.get("type"), str) and isinstance(value.get("params"), dict):
             return self._assertion(value, where or "the assertion")
         if value.get("path") and any(value.get(k) for k in ("lines", "line")):
@@ -257,7 +322,7 @@ class _Sealer:
             rest = {k: v for k, v in value.items()
                     if k not in ("path", "lines", "line", "digest")}
             # A citation alone is its token; one with more to say keeps it.
-            return {**self._fields(rest, where, placed=True), "cite": token} if rest else token
+            return {**self._fields(rest, where), "cite": token} if rest else token
         if name == "checked_locations":
             return self._location(value, where)
         return self._fields(value, where, name)
@@ -270,12 +335,8 @@ class _Sealer:
         self._prose(address if "://" in address else f"https://{address}", where)
         return address
 
-    def _fields(self, value: dict[str, Any], where: str, name: str = "",
-                placed: bool = False) -> dict[str, Any]:
-        """``value`` field by field. A ``quote`` is the model's own words,
-        unless the object it stands in names a place (``placed``: one taken
-        out of it already), whose words it then is."""
-        placed = placed or name == "claim" or any(value.get(k) for k in (*_PATH_FIELDS, "cite"))
+    def _fields(self, value: dict[str, Any], where: str, name: str = "") -> dict[str, Any]:
+        """``value`` field by field."""
         out: dict[str, Any] = {}
         for key, held in value.items():
             at = f"{where}.{key}" if where else key
@@ -285,8 +346,6 @@ class _Sealer:
                 out[key] = self.keys.seal_path(held) if held else held
             elif key in fields and isinstance(held, list):
                 out[key] = [self.keys.seal_path(p) for p in held]
-            elif key == "quote" and isinstance(held, str) and not placed:
-                out[key] = held
             else:
                 out[key] = self.walk(held, at, key)
         return out
@@ -309,9 +368,13 @@ def seal_request(value: Any, repository: Repository, model_id: str = "") -> Any:
 def open_references(value: Any, keys: Callable[[], PathKeys]) -> Any:
     """``value``, as the server sent it, with every reference this
     repository's keys open written out: a citation as ``{path, lines,
-    digest}``, or ``path:lines`` inside a text. One they do not open, another
-    repository's, stays as it is, and so does everything where this machine
-    opens no key, which is asked once. For reading on this side only."""
+    digest}``, a path before the ``::`` of a name in it. One they do not open,
+    another repository's, stays as it is, and so does everything where this
+    machine opens no key, which is asked once.
+
+    One inside a sentence stays encrypted: the server writes the sentence, and
+    a line, a hash or a directory opened there would be sent back in clear by
+    whoever repeats it. For reading on this side only."""
     @cache
     def held() -> PathKeys | None:
         try:
@@ -335,17 +398,19 @@ def _written_out(value: Any, held: Callable[[], PathKeys | None]) -> Any:
                 continue
         return token
 
-    def written(m: re.Match[str]) -> str:
-        got = one(m.group())
-        return f"{got['path']}:{got['lines']}" if isinstance(got, dict) else got
-
     if isinstance(value, dict):
         return {k: _written_out(v, held) for k, v in value.items()}
     if isinstance(value, list):
         return [_written_out(v, held) for v in value]
     if not isinstance(value, str) or PREFIX not in value:
         return value
-    return one(value) if is_token(value) else TOKEN.sub(written, value)
+    if is_token(value):
+        return one(value)
+    place, joined, name = value.partition("::")
+    if joined and is_token(place) and not re.search(r"\s", name):
+        opened = one(place)
+        return f"{opened}::{name}" if isinstance(opened, str) else value
+    return value
 
 
 # --- what a model already holds --------------------------------------------------
@@ -420,11 +485,9 @@ def read_items(served: Iterable[dict[str, Any]], keys: PathKeys, model_id: str,
                         private, model_id, type_, sealed, description,
                         Tie(subject, text_hash(text)))}
             elif item.kind == "cite":
-                cited = str(s.get("cite") or "")
-                token = keys.renew_cite(cited) if cited else keys.seal_cite(_span(s))
-                item.shown = dict(keys.open_cite(token))
-                if token != cited:
-                    item.now = {"value": token}
+                # In clear: a run writes again what an earlier key encrypted.
+                token = keys.seal_cite(_span(s))
+                item.shown, item.now = dict(keys.open_cite(token)), {"value": token}
             elif item.kind == "place":
                 held = str(s.get("value") or "")
                 token = keys.renew_place(held)

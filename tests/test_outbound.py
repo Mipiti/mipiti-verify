@@ -95,6 +95,32 @@ def test_a_path_from_the_disks_root_goes_whole(out):
                     "and /etc/hosts") == f"/{FILE} in /{DIRECTORY}, and /etc/hosts"
 
 
+ODD = ["src/a#b/x.py", "pkg/$id/route.ts", "app/blog/[slug]/page.tsx", "app/(admin)/users/page.tsx",
+       "app/@modal/(.)photo/[id]/page.tsx", "docs/read me.txt", "[id].tsx", "(x)/y.py"]
+
+
+@pytest.mark.parametrize("path", ODD)
+def test_a_path_goes_whole_whatever_characters_are_in_it(path):
+    out = Outbound([], files=ODD)
+    assert out.text(f"See {path}:12, it is fine.") == f"See {FILE}, it is fine."
+    folder, _, _ = path.rpartition("/")
+    if folder:
+        assert folder not in out.text(f"in {folder}/ here")
+        assert out.text("in " + path.replace("/", "\\") + " here") == f"in {FILE} here"
+
+
+_STEP = st.from_regex(r"[a-z(\[$@][a-z0-9_ .()\[\]$#@+-]{1,8}[a-z0-9\])]", fullmatch=True)
+
+
+@settings(max_examples=300, deadline=None)
+@given(st.lists(_STEP, min_size=2, max_size=4),
+       st.sampled_from(["", "(", "`", "*", "/home/me/", "at "]),
+       st.sampled_from(["", ")", "`", "*", ":3", ", then"]))
+def test_no_path_leaves_whatever_its_name_and_whatever_surrounds_it(parts, before, after):
+    path = "/".join(parts)
+    assert path not in Outbound([], files=[path]).text(f"It is {before}{path}{after} there")
+
+
 def test_filtering_twice_changes_nothing(out):
     once = out.text("The password swan is used at line 3 of src/app.py via "
                     "hmac.compare_digest(request.sig, session.expected).")

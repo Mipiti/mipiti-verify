@@ -18,8 +18,9 @@ the verifier reads every cited span on the checkout and reports it:
 - ``unverifiable``: the span carries no digest to compare against;
 - ``unchecked``: past the cap of spans read in one run.
 
-**What leaves the checkout.** Only those statuses, and a moved span's new
-citation, encrypted (:func:`check_sealed`): the platform sees neither the
+**What leaves the checkout.** Only those statuses, and the new citation of a
+span that moved, or that an earlier key made, encrypted
+(:func:`check_sealed`): the platform sees neither the
 path, the lines nor the digest, and never any text of the code. Each status
 answers one question an encrypted citation asks: are those lines still there.
 The platform cannot make a citation, so it cannot use a run to learn what a
@@ -114,10 +115,13 @@ def check_sealed(root: Path, spans: list[dict[str, Any]], keys: PathKeys,
     """The report of the spans a model holds for this repository, each served
     as ``{span_id, cite}`` with the citation encrypted. One that does not open
     with this repository's keys is another repository's, and is not reported:
-    its own run answers for it. A moved span comes back as a new citation. An
-    id served twice names no one span, so nothing is reported under it."""
+    its own run answers for it. A moved span comes back as a new citation, and
+    so does an unchanged one an earlier key made, as the key in use writes it:
+    only a run can say that both name the same lines. An id served twice names
+    no one span, so nothing is reported under it."""
     opened: list[dict[str, Any]] = []
     cites: dict[str, dict[str, str]] = {}
+    served: dict[str, str] = {}
     foreign = 0
     named = Counter(str(s.get("span_id", "")) for s in spans if isinstance(s, dict))
     twice = sorted(sid for sid, n in named.items() if n > 1)
@@ -136,13 +140,17 @@ def check_sealed(root: Path, spans: list[dict[str, Any]], keys: PathKeys,
             foreign += 1
             continue
         start, _, end = held["lines"].partition("-")
-        cites[sid] = held
+        cites[sid], served[sid] = held, str(s["cite"])
         opened.append({"span_id": sid, "path": held["path"], "digest": held["digest"],
                        "lines": [int(start), int(end or start)]})
     report = check_all(root, opened, notes)
     for item in report:
         if "lines" in item:
             item["cite"] = keys.seal_cite({**cites[item["span_id"]], "lines": item.pop("lines")})
+        elif item["status"] == "unchanged":
+            renewed = keys.seal_cite(cites[item["span_id"]])
+            if renewed != served[item["span_id"]]:
+                item["cite"] = renewed
     if foreign and notes is not None:
         notes.append(f"{foreign} cited span(s) do not open with this repository's keys and "
                      "were not reported: another repository's, or not yet encrypted "

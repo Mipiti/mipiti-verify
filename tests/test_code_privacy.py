@@ -493,6 +493,37 @@ def test_a_run_verifies_what_was_approved_and_sends_no_path_or_code(repo, server
     assert first["a2"]["in_components"] == {}
 
 
+def test_a_list_nobody_can_read_stops_a_run_before_the_judge_is_asked(repo, server):
+    _protected(repo)
+    readers = repo / ".mipiti/readers"
+    readers.write_text(readers.read_text() * 2)
+    judge = Judge("YES\nThe comparison is constant time.")
+    with pytest.raises(ValueError, match="readers"):
+        _ci(repo, judge)
+    assert judge.shown == [] and server.runs == []
+
+
+def test_a_configuration_files_values_stay_here_however_the_check_names_it(repo, server):
+    """By its path or by a pattern."""
+    (repo / "tests/login.yaml").write_text("auth:\n  salt: hunter2correct\n  zebra: idp-internal\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "config")
+    held = {"glob": ("test_exists", {"pattern": "tests/**/*.yaml"}),
+            "file": ("pattern_matches", {"file": "tests/login.yaml", "pattern": "salt"})}
+    server.assertions = {name: {"id": name, "type": type_, "repo": "acme/app",
+                                "params": params, "description": "the salt is set"}
+                         for name, (type_, params) in held.items()}
+    _protected(repo)
+    judge = Judge("YES\nThe salt is hunter2correct and the issuer idp-internal.")
+    _ci(repo, judge)
+    rows = _rows(server, 2)
+    assert set(held) <= set(rows)
+    posted = "".join(s[2] for s in server.sent if s[0] == "POST")
+    assert "hunter2correct" not in posted and "idp-internal" not in posted
+    for name in held:
+        assert "The salt is" in rows[name]["reasoning"], name
+
+
 @pytest.mark.parametrize("change", [
     lambda a: a.pop("approval"),
     lambda a: a.update(description="another claim"),

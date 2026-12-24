@@ -276,8 +276,9 @@ def _rotated(now: tuple[K.Holder, ...]) -> None:
     say("A new key encrypts paths from here on. It was given to:")
     _have_it(now)
     say(f"Commit {PATH_KEY_FILE} by pull request. Then run 'mipiti-verify protect MODEL_ID' for "
-        "each model, which encrypts what it holds with the new key, and drop the earlier one "
-        "with 'mipiti-verify path-key retire'.")
+        "each model, which encrypts what it holds with the new key. Citations are encrypted "
+        "again by the next run on the default branch. Drop the earlier key after that run, with "
+        "'mipiti-verify path-key retire'.")
 
 
 @path_key.command(name="remove")
@@ -348,7 +349,9 @@ def path_key_retire(key_id: str, project_root: str) -> None:
     """Drop the earlier key KEY_ID.
 
     What it encrypted no longer opens: run 'mipiti-verify protect' on every
-    model first. Earlier versions of a model keep what they were written with.
+    model, and let CI run on the default branch, first. Earlier versions of a
+    model keep what they were written with, and so does a proposal not yet
+    decided.
     """
     with _told():
         _changed(project_root, lambda held, private: K.retire(held, private, key_id))
@@ -530,7 +533,9 @@ def protect(model_id: str, **options: Any) -> None:
     assertions, after one confirmation.
 
     Run it again after 'path-key rotate' or 'path-key remove': what an earlier
-    key encrypted is opened here and encrypted with the key in use.
+    key encrypted is opened here and encrypted with the key in use. A citation
+    is written again by the next run on the default branch that finds its
+    lines, since only that shows it is of the same code.
     """
     with _told():
         _apply(model_id, only_approve=False, **options)

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from mipiti_verify.approvals import Approver, Tie, problem, text_hash, tie_of
 from mipiti_verify.code_refs import PathKey, PathKeys, RefError
@@ -80,34 +83,29 @@ def test_a_key_is_asked_for_only_where_the_request_needs_it(root):
     _seal({"file_path": "src/auth.py"}, root, approval_key=_never)
 
 
-def test_a_quotation_of_the_models_own_text_is_given_back_as_it_is(root):
-    quote = {"kind": "quote", "source": "description", "text": "Read from src/auth.py."}
-    assert _seal({"citations": [quote]}, root) == {"citations": [quote]}
+SAID = "Read from src/auth.py."
+
+
+@pytest.mark.parametrize("sent", [
+    {"citations": [{"kind": "quote", "source": "description", "text": SAID}]},
+    {"items": [{"direction": "code_does_more", "quote": SAID}]},
+    {"edits": [{"trace": [{"quote": SAID}]}]},
+    {"unexpressed": [{"quote": SAID}]},
+    {"claim": {"path": "README.md", "quote": SAID}},
+    {"items": [{"path": "README.md", "lines": "1", "quote": SAID}]},
+    {"kind": "quote", "text": "ok", "source": "src/auth.py"}])
+def test_a_quote_is_a_text_like_any_other(root, sent):
+    """The server writes the words that are quoted, so one sent unread would
+    send whatever path stands in them."""
+    (root / "README.md").write_text("x\n")
     with pytest.raises(RefError, match="names a file"):
-        _seal({"note": quote["text"]}, root)
-    # Its text alone: what stands beside it is read as anything is.
-    assert _seal({**quote, "path": "src/auth.py"}, root) == {
-        **quote, "path": KEYS.seal_path("src/auth.py")}
-    with pytest.raises(RefError, match="source names a file"):
-        _seal({**quote, "source": "src/auth.py"}, root)
+        _seal(sent, root)
 
 
-def test_a_quote_is_the_models_own_only_where_no_place_stands_beside_it(root):
-    said = "Read from src/auth.py."
-    models_own = {"direction": "code_does_more", "quote": said}
-    assert _seal({"items": [models_own]}, root) == {"items": [models_own]}
-    trace = {"edits": [{"trace": [{"quote": said}]}], "unexpressed": [{"quote": said}]}
-    assert _seal(trace, root) == trace
-    for claim in ({"path": "README.md", "line": 1, "quote": said},
-                  {"path": "README.md", "quote": said}, {"quote": said}):
-        (root / "README.md").write_text("x\n")
-        with pytest.raises(RefError, match="claim.quote names a file"):
-            _seal({"claim": claim}, root)
-    for placed in ({"path": "README.md", "quote": said}, {"file_path": "README.md", "quote": said},
-                   {"path": "README.md", "lines": "1", "quote": said},
-                   {"cite": KEYS.seal_path("README.md"), "quote": said}):
-        with pytest.raises(RefError, match="quote names a file"):
-            _seal({"items": [placed]}, root)
+def test_a_quote_that_names_no_file_is_sent_word_for_word(root):
+    sent = {"citations": [{"kind": "quote", "source": "description", "text": "Read at the start."}],
+            "items": [{"quote": "checks the password", "claim": {"quote": "a login"}}]}
+    assert _seal(sent, root) == sent
 
 
 @pytest.mark.parametrize("field", ["repo", "repo_url"])
@@ -169,10 +167,15 @@ def test_what_the_server_sends_back_is_written_out_for_the_agent(root):
     foreign = OTHER.seal_path("a")
     params = KEYS.seal_params("sink_default_deny", {
         "mechanism": "src/auth.py::login", "scope": ["src/**"], "expected_hash": "a" * 64})
-    assert open_references({**sealed, "foreign": foreign, "params": params, "n": 1,
-                            "text": f"at {KEYS.seal_cite(code)}, or {foreign}"},
+    # A sentence is the server's: a line, a hash or a directory opened in it
+    # would be sent back by whoever repeats it, and nothing tells it is one.
+    said = {"text": f"at {KEYS.seal_cite(code)}, or {foreign}",
+            "note": f"{KEYS.seal_path('src/auth.py')}::login checks it",
+            "asked": f"in {KEYS.seal_path('src')} alone?"}
+    assert open_references({**sealed, **said, "foreign": foreign, "params": params, "n": 1,
+                            "named": f"{KEYS.seal_path('src/auth.py')}::login"},
                            lambda: KEYS) == {
-        **sent, "foreign": foreign, "n": 1, "text": f"at src/auth.py:1-2, or {foreign}",
+        **sent, **said, "foreign": foreign, "n": 1, "named": "src/auth.py::login",
         "params": {"mechanism": "src/auth.py::login", "scope": ["src/**"],
                    "expected_hash": "a" * 64}}
 
@@ -222,7 +225,7 @@ def test_what_cannot_be_sent_is_refused_with_the_reason(root, value, why):
 
 def test_a_word_is_a_file_only_where_the_repository_holds_it():
     assert named_files("Edit ./src/auth.py:3-9, then (README.md).", FILES) == \
-        ["./src/auth.py", "README.md"]
+        ["src/auth.py", "README.md"]
     assert named_files("Makefile and e.g. src/other.py or auth", FILES) == []
     # A link into the repository names the file; one elsewhere does not.
     inside = "https://github.com/Acme/app/blob/main/src/auth.py#L3"
@@ -245,6 +248,56 @@ def test_a_file_is_named_however_its_path_is_written():
     for said in ("Auth.py", "docs/My Notes.md", "ay/src/Auth.py", "pay/src", "src/Auth",
                  "https://example.com/services/pay/src/Auth.py", "/other/src/Auth.py"):
         assert named_files(f"see {said} there", files) == [], said
+
+
+TREE = ["src/billing/auth.py", "app/services/billing.py", "README.md", ".github/workflows/ci.yml",
+        "app/[id]/page.tsx", "app/(admin)/x#y/page.tsx", "package.json"]
+
+
+@pytest.mark.parametrize("said", [
+    "**src/billing/auth.py**", "*src/billing/auth.py*", "_src/billing/auth.py_",
+    "@src/billing/auth.py", "src/billing/auth.py\u2026", "a\u2192src/billing/auth.py\u2192b",
+    "src/billing/auth.py\u2014the check", "\u201csrc/billing/auth.py\u201d",
+    "\u2018src/billing/auth.py\u2019s", "src//billing/auth.py", "src/./billing/auth.py",
+    "src/billing/auth.py%23L3", "src%2Fbilling%2Fauth.py", "src/billing/auth.py/",
+    "src/billing/auth.py+x", "src/billing/auth.py@abc", "../billing/auth.py",
+    "(../billing/auth.py)", "app/[id]/page.tsx", "(app/(admin)/x#y/page.tsx)", "**README.md**",
+    "_README.md_", "README.md\u2019s", "\u5728src/billing/auth.py\u4e2d",
+    "vscode://file/home/me/src/billing/auth.py:3", "src/billing/\u200bauth.py",
+    "https://github.com/acme/app/blob/main/README.md**",
+    "https://github.com/acme/app/blob/main/src%2Fbilling/auth.py", "src/billing/auth.py.bak",
+    "x=src\\billing\\auth.py;", "`billing/auth.py`", ".github/workflows/ci.yml,"])
+def test_what_stands_around_a_path_does_not_hide_it(said):
+    assert named_files(f"see {said} there", TREE, "acme/app"), said
+
+
+@pytest.mark.parametrize("said", [
+    "docs-README.md", "README.md.bak", "auth.py", "x/billing/auth.py", "/billing/auth.py",
+    "https://github.com/o/x/blob/main/src/billing/auth.py", "src/billing", "and/or",
+    "my_src/billings/auth.py", "read/write.", "@/components/Other.tsx", "billing/auth.pyc",
+    "https://github.com/acme/app/issues/3"])
+def test_what_is_no_file_of_the_repository_is_not_taken_for_one(said):
+    assert named_files(f"see {said} there", TREE, "acme/app") == [], said
+
+
+#: What may stand beside a path in a sentence: whatever shows, is no letter or
+#: digit a name would go on with, and separates no directories.
+BESIDE = st.text(st.characters(exclude_categories=("L", "N", "M", "C", "Z"),
+                               exclude_characters="/\\%:"), max_size=4)
+STEP = st.from_regex(r"[a-z0-9_@(\[][a-z0-9_.()\[\]$#@+-]{0,8}[a-z0-9\])]", fullmatch=True)
+
+
+@settings(max_examples=400, deadline=None)
+@given(st.lists(STEP, min_size=2, max_size=4), BESIDE, BESIDE)
+def test_no_path_leaves_whatever_its_name_and_whatever_surrounds_it(parts, before, after):
+    path = "/".join(parts)
+    assert named_files(f"it is {before}{path}{after} that decides", [path])
+
+
+def test_a_long_text_is_read_in_a_moment():
+    began = time.monotonic()
+    named_files("./" * 20000 + "a.b-" * 20000, TREE)
+    assert time.monotonic() - began < 10
 
 
 def test_the_files_are_the_disks_where_git_cannot_list_them(tmp_path):
@@ -305,11 +358,11 @@ def test_a_model_is_protected_whole_and_only_where_something_changes():
 
 
 def test_after_a_rotation_everything_is_written_with_the_new_key():
-    """Whatever kind of thing it is; what is under the new key is left."""
+    """Whatever kind of thing is listed; what is under the new key is left."""
     first = {i.ref: i.now for i in read_items(_served(), KEYS, "m1", PRIVATE)}
     held = [{**s, **{k: v for k, v in first[s["ref"]].items() if k != "value"},
-             **({"cite" if s["kind"] == "cite" else "value": first[s["ref"]]["value"]}
-                if "value" in first[s["ref"]] else {})} for s in _served()[:5]]
+             **({"value": first[s["ref"]]["value"]} if "value" in first[s["ref"]] else {})}
+            for s in _served()[:4]]
     now = PathKeys((PathKey(b"n" * 64), *KEYS.keys))
     items = read_items(held, now, "m1", PRIVATE)
     assert [i.ref for i in items if i.now] == [s["ref"] for s in held]
@@ -319,8 +372,8 @@ def test_after_a_rotation_everything_is_written_with_the_new_key():
     assert problem(a1.now["approval"], APPROVERS, "m1", "file_exists", a1.now["params"],
                    "there") == ""
     done = [{**s, **{k: v for k, v in i.now.items() if k != "value"},
-             **({"cite" if s["kind"] == "cite" else "value": i.now["value"]}
-                if "value" in i.now else {})} for s, i in zip(held, items)]
+             **({"value": i.now["value"]} if "value" in i.now else {})}
+            for s, i in zip(held, items)]
     assert changes(read_items(done, now, "m1", PRIVATE)) == []
 
 

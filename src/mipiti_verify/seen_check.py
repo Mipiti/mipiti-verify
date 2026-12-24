@@ -18,6 +18,7 @@ component, nothing else.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -49,6 +50,8 @@ MAX_FILES = 1000
 
 #: How many path tokens one read of the marks names.
 MARKS_PAGE = 2000
+
+_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 class SeenError(RuntimeError):
@@ -126,8 +129,14 @@ def opened_state(seen_state: dict[str, Any], root: Path, repo: str) -> dict[str,
     holds one. A component of the model naming ``repo`` whose path does not
     open stops the check: without it the scope would be a guess. One of
     another model is left out, so its files count as in no model. A path the
-    model points at that does not open is another repository's."""
+    model points at that does not open is another repository's.
+
+    A baseline answers for a component where the component is now. One whose
+    path was encrypted again since is served beside the baseline as it was
+    recorded (``restated``), and only this checkout can tell that both are
+    one place: the baseline covers it where they are."""
     from .checkout import Checkout
+    from .code_refs import is_token, normalise
 
     checkout = Checkout(root)
 
@@ -154,7 +163,24 @@ def opened_state(seen_state: dict[str, Any], root: Path, repo: str) -> dict[str,
             named.append(checkout.keys.open_place(str(token)))
         except ValueError:
             continue
+    now = {str(c.get("id")): normalise(str(c["path"])) for c in comps if here(c)}
+
+    def same_place(cid: str, was: Any) -> bool:
+        try:
+            path = checkout.keys.open_path(str(was)) if is_token(was) else normalise(str(was))
+        except ValueError:
+            return False
+        return bool(path) and now.get(cid) == path
+
+    baselines = []
+    for b in seen_state.get("baselines") or []:
+        restated = b.get("restated") if isinstance(b, dict) else None
+        if isinstance(restated, dict):
+            b = {**b, "components": [*(b.get("components") or []),
+                                     *(c for c, was in restated.items() if same_place(c, was))]}
+        baselines.append(b)
     return {**seen_state, "components": comps, "other_components": others,
+            "baselines": baselines,
             "protected_paths": [p for p in named if p and not any(c in p for c in "*?[")]}
 
 
@@ -202,7 +228,10 @@ def _ok(root: Path, *args: str) -> bool:
 
 def has_commit(root: Path, sha: str) -> bool:
     """Whether the checkout holds commit ``sha``, fetching it (without
-    blobs) where it does not."""
+    blobs) where it does not. The server names it, so only a whole commit id
+    is given to git: anything else could be an option, or a ref to write."""
+    if not _COMMIT.fullmatch(sha):
+        return False
     if _ok(root, "cat-file", "-e", f"{sha}^{{commit}}"):
         return True
     _ok(root, "fetch", "--quiet", "--filter=blob:none", "origin", sha)

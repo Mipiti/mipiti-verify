@@ -182,6 +182,10 @@ class Outbound:
                       if str(p) != "."}
         self._tails = {"/".join(PurePosixPath(f).parts[i:]) for f in self._files
                        for i in range(1, len(PurePosixPath(f).parts) - 1)}
+        # What _PATHISH would cut in pieces is searched for as it is.
+        self._odd = [(p, mark) for held, mark in (
+            (self._files | self._tails | self._names, FILE), (self._dirs, DIRECTORY))
+            for p in held if not _PATHISH.fullmatch(p)]
 
     # -- what is removed
 
@@ -266,8 +270,10 @@ class Outbound:
             and text[end] in _QUOTES
 
     def _paths(self, text: str) -> list[tuple[int, int, str]]:
-        spans = [(m.start(), m.end(), FILE) for f in self._files if " " in f
-                 for m in re.finditer(re.escape(f), text)]
+        slashed = text.replace("\\", "/")
+        spans = [(m.start(), _AT_LINE.match(text, m.end()).end() if mark == FILE else m.end(),
+                  mark) for p, mark in self._odd if p in slashed
+                 for m in re.finditer(re.escape(p), slashed)]
         for m in _PATHISH.finditer(text):
             word = m.group().rstrip(".-")
             path = word.replace("\\", "/")

@@ -10,7 +10,7 @@ import platform
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
@@ -351,34 +351,25 @@ def _load_scope_inventory_source(project_root: Path, a_type: str,
     return f"{render_inventory(report)}\n\n{render_facts(report)}", to_result(report)
 
 
-def _load_pattern_source(project_root: Path, params: dict[str, Any]) -> str:
-    """Load source content for pattern-based tier-2 types.
+#: The most of the matched files a pattern-based review shows, in characters.
+_PATTERN_SHOWN = 16000
 
-    Globs ``params["pattern"]`` against ``project_root`` (recursive,
-    same glob semantics as tier-1's pattern verifiers), reads each
-    matched file, concatenates with a ``# === <relative_path> ===``
-    separator so the LLM can distinguish files in multi-match results,
-    and truncates the combined content to 16K chars to match the
-    truncation budget the rest of the tier-2 source-loading path uses.
 
-    Returns ``""`` when no files match, the pattern is empty, or every
-    read fails — the caller's pre-LLM fail-closed guard catches that
-    case before invoking the LLM.
-    """
+def _pattern_files(project_root: Path, params: dict[str, Any]) -> Iterator[tuple[str, str]]:
+    """``(path, content)`` of each file ``params["pattern"]`` matches
+    (recursive, same glob semantics as tier-1's pattern verifiers), in the
+    order they are shown."""
     from .verifiers import safe_glob
 
     pattern = (params.get("pattern") or "").strip()
     if not pattern:
-        return ""
+        return
     try:
         # Files under the project root alone: a pattern that would leave it
         # reads nothing (formal/RepoContainment.tla).
         matches = [str(p) for p in safe_glob(project_root, pattern)]
     except Exception:
-        return ""
-    if not matches:
-        return ""
-    parts: list[str] = []
+        return
     for match in sorted(matches):
         try:
             mpath = Path(match)
@@ -391,11 +382,39 @@ def _load_pattern_source(project_root: Path, params: dict[str, Any]) -> str:
             rel = str(mpath.relative_to(project_root))
         except ValueError:
             rel = match
-        parts.append(f"# === {rel} ===\n{content}")
-    combined = "\n".join(parts)
-    if len(combined) > 16000:
-        combined = combined[:16000] + "\n... (truncated)"
+        yield rel, content
+
+
+def _load_pattern_source(project_root: Path, params: dict[str, Any]) -> str:
+    """Load source content for pattern-based tier-2 types: the files the
+    pattern matches, each under a ``# === <relative_path> ===`` separator so
+    the LLM can distinguish files in multi-match results, truncated to 16K
+    chars to match the truncation budget the rest of the tier-2
+    source-loading path uses.
+
+    Returns ``""`` when no files match, the pattern is empty, or every
+    read fails: the caller's pre-LLM fail-closed guard catches that
+    case before invoking the LLM.
+    """
+    combined = "\n".join(f"# === {rel} ===\n{content}"
+                         for rel, content in _pattern_files(project_root, params))
+    if len(combined) > _PATTERN_SHOWN:
+        combined = combined[:_PATTERN_SHOWN] + "\n... (truncated)"
     return combined
+
+
+def _pattern_sources(project_root: Path, params: dict[str, Any]) -> list[tuple[str, bool]]:
+    """What :func:`_load_pattern_source` showed, a file at a time, each with
+    whether it is a configuration file: what the text filter compares an
+    explanation with."""
+    out, shown = [], 0
+    for rel, content in _pattern_files(project_root, params):
+        if shown >= _PATTERN_SHOWN:
+            break
+        content = content[:_PATTERN_SHOWN - shown]
+        shown += len(content)
+        out.append((content, outbound.is_config(rel)))
+    return out
 
 
 class AttestationRequiredError(RuntimeError):
@@ -1010,6 +1029,8 @@ class Runner:
         # tiers carries it, so a slow second tier is not taken for a later run
         # (formal/FiledStatuses.tla).
         began = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        # A list nobody can read stops the run here, before a judge is paid.
+        _ = self.checkout.approvers, self.checkout.readers
         self._found = {}
         self._served = {}
         self._repo_bound_assertions = 0
@@ -1446,10 +1467,14 @@ class Runner:
         sources: list[tuple[str, bool]] = []
         if not described:
             try:
-                sources = self.checkout.sources(opened.get("params") or {}, self.project_root)
+                params = opened.get("params") or {}
+                sources = self.checkout.sources(params, self.project_root)
+                if a_type in _PATTERN_GLOB_TYPES and not params.get("file"):
+                    sources += _pattern_sources(self.project_root, params)
                 if result.get("source"):
-                    named = str((opened.get("params") or {}).get("file") or "x.py")
-                    sources.append((result["source"], outbound.is_config(named)))
+                    # What the judge was shown, made of those files: held to
+                    # the stricter reading where any of them is configuration.
+                    sources.append((result["source"], any(config for _, config in sources)))
             except (OSError, ValueError):
                 sources = []
                 result = {**result, "unfiltered": True}

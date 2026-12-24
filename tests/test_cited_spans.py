@@ -244,6 +244,20 @@ def test_an_id_served_for_two_spans_is_reported_for_neither(tmp_path):
     assert len(notes) == 1 and "more than once" in notes[0] and notes[0].endswith(": b")
 
 
+def test_a_citation_an_earlier_key_made_is_written_again_where_its_lines_stand(tmp_path):
+    """Only a run can say that the new citation names the lines of the old."""
+    root, old = _repo(tmp_path), PathKeys((PathKey(b"k" * 64),))
+    keys = PathKeys((PathKey(b"n" * 64), *old.keys))
+    here = {"path": "src/auth.py", "lines": "3-5", "digest": digest_lines(CITED)}
+    got = cs.check_sealed(root, [
+        {"span_id": "same", "cite": old.seal_cite(here)},
+        {"span_id": "changed", "cite": old.seal_cite({**here, "digest": "0" * 64})},
+        {"span_id": "current", "cite": keys.seal_cite(here)}], keys, [])
+    assert got == [{"span_id": "same", "status": "unchanged", "cite": keys.seal_cite(here)},
+                   {"span_id": "changed", "status": "changed"},
+                   {"span_id": "current", "status": "unchanged"}]
+
+
 def _signing_runner(tmp_path, monkeypatch, sign):
     from mipiti_verify.runner import Runner
 

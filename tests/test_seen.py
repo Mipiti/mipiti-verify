@@ -700,6 +700,54 @@ def test_a_read_opens_with_this_repositorys_keys(repo):
             C.opened_state(s, repo, repo_id)
 
 
+def test_a_baseline_covers_a_component_written_again_only_where_it_is_the_same_place(repo):
+    """The server serves the path a baseline was taken in beside the one the
+    component has now; whether both are one place is read here."""
+    from mipiti_verify.code_refs import normalise
+
+    old = PathKeys((PathKey(b"k" * 64),))
+    keys = PathKeys((PathKey(b"n" * 64), *old.keys))
+    repo_id = "github.com/acme/shop"
+    cases = {"clear": ("src", True), "earlier key": (old.seal_path("src"), True),
+             "now": (keys.seal_path("src"), True), "elsewhere": (old.seal_path("web"), False),
+             "elsewhere, clear": ("web", False), "nothing": ("", False), "garbled": (7, False),
+             "lost key": (PathKeys((PathKey(b"x" * 64),)).seal_path("src"), False)}
+    (repo / ".mipiti").mkdir(exist_ok=True)
+    s = state("a" * 40, base_scope=())
+    s["components"][0]["path"] = keys.seal_path("src")
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr("mipiti_verify.checkout.Checkout.keys", keys)
+        for name, (was, covered) in cases.items():
+            s["baselines"][0]["restated"] = {"C1": was, "gone": was}
+            got = C.opened_state(s, repo, repo_id)["baselines"][0]
+            assert got["components"] == (["C1"] if covered else []), name
+        s["baselines"][0]["restated"] = "C1"
+        assert C.opened_state(s, repo, repo_id)["baselines"][0]["components"] == []
+    assert normalise("src") == "src"
+
+
+def test_only_a_whole_commit_id_of_the_servers_is_given_to_git(repo, tmp_path):
+    """The server names a baseline's commit: what is no commit id could be an
+    option of git's, or a branch here to write over."""
+    git(repo, "branch", "mine")
+    mine, ran = git(repo, "rev-parse", "mine"), tmp_path / "ran"
+    write(repo, "src/a.py", ["another"])
+    commit(repo, "another")
+    git(repo, "update-ref", "refs/pull/7/head", "HEAD")
+    git(repo, "remote", "set-url", "origin", str(repo))
+    asked = []
+    real = C._ok
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(C, "_ok", lambda root, *args: asked.append(args) or real(root, *args))
+        for sha in ("+refs/pull/7/head:refs/heads/mine", "refs/pull/7/head", "HEAD", "main", "",
+                    f"--upload-pack=touch {ran}; git-upload-pack", mine[:12], mine + "\n",
+                    mine.upper().replace("0", "O")):
+            assert C.has_commit(repo, sha) is False, sha
+            assert C.maximal_ancestors(repo, [sha], "HEAD") == []
+        assert asked == [] and git(repo, "rev-parse", "mine") == mine and not ran.exists()
+        assert C.has_commit(repo, mine) is True
+
+
 class _Client:
     """The platform as the seen command reads it: models, each one's read,
     and the reports it is sent."""
