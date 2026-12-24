@@ -103,7 +103,7 @@ def test_the_file_holds_what_an_approval_covers_and_nothing_else(tmp_path):
     assert keyless.read_pairs(path) == ("m1", checks)
 
 
-def test_from_model_is_gone_from_the_commands_that_run_tests():
+def test_a_command_that_runs_tests_takes_a_file_and_no_key():
     for command in ("attest-dependence", "attest-reach"):
         said = CliRunner().invoke(main, [command, "--help"]).output
         assert "--pairs-from" in said
