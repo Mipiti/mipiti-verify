@@ -7,13 +7,14 @@ server can neither add a key nor name a file CI did not find itself.
 
 from __future__ import annotations
 
+import json
 import re
 from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 from .approvals import APPROVERS_FILE, parse_approvers, problem
-from .code_refs import PathKeys, RefError
+from .code_refs import KINDS, TOKEN, PathKeys, RefError
 from .file_access import refusal, repository_files, repository_root
 from .originals import READERS_FILE, Reader, parse_readers
 from .outbound import Outbound, is_config
@@ -111,19 +112,32 @@ class Checkout:
 
     # -- what CI says
 
-    def outbound(self, assertion: dict[str, Any],
+    def outbound(self, served: dict[str, Any],
                  sources: list[tuple[str, bool]]) -> Outbound:
-        """The text filter of one result of ``assertion`` (its references
-        opened) over the texts its check read."""
-        params = assertion.get("params") or {}
-        stated = [str(assertion.get("description") or "")]
-        for name, value in params.items():
-            if name not in ("target_content", "file", "scope_file", "manifest", "scope",
-                            "expected_hash", "allowlist"):
-                stated.append(str(value))
+        """The text filter of one result of an assertion, as it was
+        ``served``, over the texts its check read. What it states is taken as
+        the server holds it, so a value it holds encrypted is never among
+        what may be repeated, and is one of those removed."""
+        params = {k: v for k, v in (served.get("params") or {}).items()
+                  if k != "target_content"}
+        stated = [str(served.get("description") or ""), *(str(v) for v in params.values())]
         if sum(len(text) for text, _ in sources) > MAX_SOURCE:
             raise RefError("too much source to compare the text with")
-        return Outbound(sources, stated=stated, files=self.files)
+        return Outbound(sources, stated=stated, files=self.files, hidden=self.hidden(served))
+
+    def hidden(self, served: dict[str, Any]) -> list[str]:
+        """Every value a served assertion holds as a token of this
+        repository's, opened: what the server is not to learn."""
+        found: list[str] = []
+        for token in dict.fromkeys(TOKEN.findall(json.dumps(served.get("params") or {}))):
+            for kind in KINDS:
+                if not self.keys.opens(token, kind):
+                    continue
+                if kind == "cite":
+                    found += self.keys.open_cite(token).values()
+                else:
+                    found.append(self.keys.open_text(token, kind))
+        return found
 
     def sources(self, params: dict[str, Any], root: Path) -> list[tuple[str, bool]]:
         """The texts of the files ``params`` (opened) names, for the filter.

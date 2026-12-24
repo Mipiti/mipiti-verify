@@ -18,7 +18,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from . import outbound
 from .checkout import Checkout
 from .client import MipitiClient
-from .code_refs import FINGERPRINT_PREFIX, RefError
+from .code_refs import RefError
 from .customer_dsse_signer import load_private_key
 from .customer_dsse_signer import sign_originals_statement as sign_own_originals
 from .customer_dsse_signer import (
@@ -27,6 +27,7 @@ from .customer_dsse_signer import (
 from .facts import facts, is_test_file
 from .originals import READERS_FILE, OriginalsError, Seal
 from .originals import context as originals_context
+from .reasons import REASONS, reason
 from .sigstore_signer import sign_originals_statement, sign_verification_statement
 from .tier2 import ABSENCE_TYPES, SUBJECT_FEATURE_DESCRIPTION, SUBJECT_REPOSITORY_FILE
 from .verifiers import get_verifier
@@ -1481,6 +1482,10 @@ class Runner:
         if tier == 1:
             row.update(facts(opened.get("params") or {}, self._components, self.checkout.keys,
                              self._prefix, self.test_file_pattern))
+            row["details"] = REASONS[reason(a_type, opened.get("params") or {},
+                                            self.project_root, result)]
+            row["reasoning"] = ""
+            return self._keyed(row, tier, served, opened)
         described = result.get("subject_kind") == SUBJECT_FEATURE_DESCRIPTION
         sources: list[tuple[str, bool]] = []
         if not described:
@@ -1495,23 +1500,23 @@ class Runner:
         try:
             if result.get("unfiltered"):
                 raise RefError("the source could not be read again")
+            allowed = self.checkout.outbound(served, sources)
             # A description check read the server's own text, and nothing here.
-            text = str if described else self.checkout.outbound(opened, sources).explanation
+            text = allowed.described if described else allowed.explanation
         except (OSError, ValueError):
             text = _withheld
         # A judgment made in this run keeps its text whole for the readers the
         # repository lists. One reused holds only what was sent before: it
         # names the seal of the run that made it, which holds its original.
-        if tier == 2 and row["reasoning"] and row["reviewer"] != "cache":
+        if row["reasoning"] and row["reviewer"] != "cache":
             self._originals[a_id] = {"reasoning": row["reasoning"], "details": row["details"],
                                      "params": {k: v for k, v in
                                                 (opened.get("params") or {}).items()
                                                 if k != "target_content"}}
         row["details"] = text(str(result.get("details_sent", row["details"])))
         row["reasoning"] = text(row["reasoning"])
-        held = served.get("tier2_cached") if tier == 2 else served
-        held = held if isinstance(held, dict) else {}
-        original = held.get("original")
+        held = served.get("tier2_cached")
+        original = held.get("original") if isinstance(held, dict) else None
         if row["reviewer"] == "cache" and isinstance(original, dict):
             row["original"] = {f: str(original.get(f) or "")
                                for f in ("seal", "commitment", "sha256", "signature_sha256")}
@@ -1519,14 +1524,23 @@ class Runner:
             row["tier2_evidence_hash"] = _verdict_digest(
                 row["tier2_evidence_hash"], a_id, row["result"],
                 row.get("tier2_consistency_n", 0), row["details"])
+        return self._keyed(row, tier, served, opened)
+
+    def _keyed(self, row: dict[str, Any], tier: int, served: dict[str, Any],
+               opened: dict[str, Any]) -> dict[str, Any]:
+        """A row with every fingerprint keyed, each saying which earlier one
+        of the same content it restates."""
+        a_id = served["id"]
+        held = served.get("tier2_cached") if tier == 2 else served
+        held = held if isinstance(held, dict) else {}
         for field in ("evidence_hash", "tier2_evidence_hash"):
             if not row.get(field):
                 continue
             keys = self.checkout.keys
             was = str(held.get("evidence_hash") or "")
             # The held fingerprint is of this very content, under an older
-            # key or none: the row says so, so the change of fingerprint is
-            # not read as a change of evidence.
+            # key: the row says so, so the change of fingerprint is not read
+            # as a change of evidence. A plain hash is never answered.
             if was and keys.same_fingerprint(was, row[field]) \
                     and was != keys.fingerprint(row[field]):
                 row["restates"] = was
@@ -1580,8 +1594,7 @@ class Runner:
                     out[count] = value
             return out
         except Exception as e:
-            return {"status": "fail", "details": f"Verifier error: {e}",
-                    "details_sent": f"Verifier error: {outbound.error(e)}"}
+            return {"status": "fail", "details": f"Verifier error: {e}", "stopped": True}
 
     def _own_verdict(self, cached: Any, a_id: str, ev_hash: str) -> bool:
         """Whether a stored verdict is one this repository's CI reached for
@@ -1591,8 +1604,7 @@ class Runner:
         if not isinstance(cached, dict) or cached.get("status") not in _REUSABLE_TIER2_STATUSES:
             return False
         held, n = cached.get("evidence_hash"), cached.get("consistency_n")
-        if not isinstance(held, str) or not held.startswith(FINGERPRINT_PREFIX) \
-                or type(n) is not int:
+        if not isinstance(held, str) or type(n) is not int:
             return False
         return self.checkout.keys.same_fingerprint(held, _verdict_digest(
             ev_hash, a_id, cached["status"], n, str(cached.get("reasoning") or "")))

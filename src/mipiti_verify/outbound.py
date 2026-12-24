@@ -1,9 +1,8 @@
-"""What a result's text may say once it leaves CI.
+"""What a judge's explanation may say once it leaves CI.
 
-A result carries text: a verifier's details and an AI judge's explanation.
-Either could quote the code it is about. Before a result is signed or sent,
-its text passes through :class:`Outbound`, which compares it with the source
-the check read and removes:
+It could quote the code it is about. Before a result is signed or sent, its
+text passes through :class:`Outbound`, which compares it with the source the
+check read and with what the server holds of the check, and removes:
 
 - **copied code**: four or more consecutive lexemes of the source with an
   operator, a bracket or a number among them, or eight or more of any kind
@@ -11,10 +10,12 @@ the check read and removes:
 - **literal values** of the source: quoted in the text, assigned to a name
   that suggests a secret, or not a plain lowercase word; numbers when quoted,
   secret-named or of four digits or more;
-- **paths** of the repository, and line numbers.
+- **paths** of the repository, and line numbers;
+- **what the server holds encrypted**: each such value of the check, however
+  it is spelled, whether or not it names anything that exists.
 
 Names of functions, classes and variables stay, and so does any value the
-assertion itself states. The comparison is deterministic, so the same text
+assertion states in clear. The comparison is deterministic, so the same text
 over the same source always leaves the same way. It removes copies: a
 paraphrase is not one.
 """
@@ -56,6 +57,11 @@ _LINES = re.compile(r"(?i)\b(?:lines?|ln\.?)\s*[:#]?\s*\d+(?:\s*(?:-|\u2013|to|a
 #: The line, or the line and column, written after a path.
 _AT_LINE = re.compile(r"(?::\d+(?:-\d+)?)*")
 _PATHISH = re.compile(r"[\w.@+~\-]+(?:[/\\][\w.@+~\-]+)*[/\\]?")
+#: What a path, a module or a glob is made of, and what stands between.
+_PART = re.compile(r"[^\s/\\.:*?\[\]{}(),;\"'`\u2018\u2019\u201c\u201d]+")
+_JOIN = re.compile(r"[/\\.:*?\[\]{}]+")
+_HEX = re.compile(r"(?i)[0-9a-f]{6,}")
+_SPAN = re.compile(r"\d+(?:-\d+)?")
 _PLAIN = re.compile(r"[a-z]+")
 _NAME = re.compile(r"[^\W\d]\w*")
 
@@ -103,16 +109,69 @@ class _Source:
         self.names = set() if config else set(_NAME.findall(bare_text))
 
 
+class _Hidden:
+    """The values the server holds encrypted, by how a text may spell them."""
+
+    def __init__(self, values: Iterable[str]) -> None:
+        #: Two parts that follow each other in a path, a module or a glob;
+        #: parts that say something alone; values with a space in them.
+        self.pairs: set[tuple[str, str]] = set()
+        self.alone: set[str] = set()
+        self.spaced: set[str] = set()
+        self.hashes: set[str] = set()
+        self.lines: set[str] = set()
+        for value in values:
+            text = str(value).strip().lower()
+            if _HEX.fullmatch(text) and len(text) >= 32:
+                self.hashes.add(text)
+                continue
+            if _SPAN.fullmatch(text):
+                self.lines.update((text, *text.split("-")))
+                continue
+            parts = _PART.findall(text)
+            self.pairs.update(zip(parts, parts[1:]))
+            self.alone.update(p for p in parts if len(p) > 2 and not _PLAIN.fullmatch(p))
+            if len(parts) == 1:
+                self.alone.update(parts)
+            if " " in text:
+                steps = text.replace("\\", "/").split("/")
+                self.spaced.update("/".join(steps[i:]) for i in range(len(steps))
+                                   if " " in "/".join(steps[i:]))
+
+    def spans(self, text: str, stated: set[str]) -> list[tuple[int, int, str]]:
+        low = text.lower()
+        # A letter whose lower case is longer would move what follows it.
+        if len(low) != len(text):
+            raise ValueError("a text whose lower case has another length")
+        out = [(m.start(), m.end(), FILE) for v in self.spaced
+               for m in re.finditer(re.escape(v), low)]
+        parts = [(m.start(), m.end(), m.group()) for m in _PART.finditer(low)]
+        for (a, b, one), (c, d, two) in zip(parts, parts[1:]):
+            if (one, two) in self.pairs and _JOIN.fullmatch(low, b, c):
+                out.append((a, d, FILE))
+        for a, b, part in parts:
+            if part in self.alone and part not in stated:
+                out.append((a, b, FILE))
+            if part in self.lines:
+                out.append((a, b, LINE))
+        for m in _HEX.finditer(low):
+            if any(m.group() in h for h in self.hashes):
+                out.append((*m.span(), VALUE))
+        return out
+
+
 class Outbound:
     """The text filter of one result.
 
     ``sources``: the texts the check read, each with whether it is a
     configuration file. ``stated``: texts whose values may be repeated (the
-    assertion's own parameters and description). ``files``: every path of the
-    repository."""
+    assertion's own parameters and description, as the server holds them).
+    ``files``: every path of the repository. ``hidden``: the values the server
+    holds encrypted."""
 
     def __init__(self, sources: Iterable[tuple[str, bool]] = (), stated: Iterable[str] = (),
-                 files: Iterable[str] = ()) -> None:
+                 files: Iterable[str] = (), hidden: Iterable[str] = ()) -> None:
+        self._hidden = _Hidden(hidden)
         self._sources = [_Source(text, config) for text, config in sources]
         self._stated = " \n ".join(str(s) for s in stated)
         self._stated_lexemes = set(_LEXEME.findall(self._stated))
@@ -234,8 +293,23 @@ class Outbound:
         another."""
         if not text:
             return text
-        spans = [*self._code(text), *self._literals(text), *self._paths(text),
-                 *((m.start(), m.end(), LINE) for m in _LINES.finditer(text))]
+        return self._without(text, [
+            *self._code(text), *self._literals(text), *self._paths(text), *self._unsaid(text),
+            *((m.start(), m.end(), LINE) for m in _LINES.finditer(text))])
+
+    def _unsaid(self, text: str) -> list[tuple[int, int, str]]:
+        return self._hidden.spans(text, {w.lower() for w in self._stated_lexemes})
+
+    def described(self, text: str) -> str:
+        """An explanation of the server's own text, the feature description:
+        only what the server holds encrypted is removed from it."""
+        try:
+            return self._without(text, self._unsaid(text))
+        except Exception:
+            return WITHHELD
+
+    @staticmethod
+    def _without(text: str, spans: list[tuple[int, int, str]]) -> str:
         order = {CODE: 0, VALUE: 1, FILE: 2, DIRECTORY: 3, LINE: 4}
         out, at = [], 0
         for start, end, mark in _merged(spans, order):

@@ -162,13 +162,13 @@ def test_a_new_first_key_encrypts_and_the_old_one_still_opens():
             OTHER.seal_params(type_, params)
 
 
-def test_a_fingerprint_is_keyed_and_a_plain_one_still_matches():
+def test_a_fingerprint_is_keyed_and_a_plain_one_is_never_answered():
     keyed = KEYS.fingerprint(DIGEST)
     assert DIGEST not in keyed and keyed == KEYS.fingerprint(DIGEST)
     assert KEYS.fingerprint(keyed) == keyed and KEYS.fingerprint("") == ""
     assert keyed != OTHER.fingerprint(DIGEST)
     both = PathKeys(OTHER.keys + KEYS.keys)
-    assert both.same_fingerprint(keyed, DIGEST) and both.same_fingerprint(DIGEST, DIGEST)
+    assert both.same_fingerprint(keyed, DIGEST) and not both.same_fingerprint(DIGEST, DIGEST)
     assert not both.same_fingerprint(keyed, "cd" * 32) and not both.same_fingerprint("", "")
 
 

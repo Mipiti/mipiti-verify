@@ -319,12 +319,10 @@ class PathKeys:
         return FINGERPRINT_PREFIX + mac.hexdigest()
 
     def same_fingerprint(self, held: str, digest: str) -> bool:
-        """Whether ``held`` (keyed under any of the keys, or a plain hash kept
-        from before) is the fingerprint of ``digest``."""
-        if not held or not digest:
+        """Whether ``held`` is the fingerprint of ``digest`` under any of the
+        keys. A plain hash is never one, so serving one tells nothing."""
+        if not held.startswith(FINGERPRINT_PREFIX) or not digest:
             return False
-        if not held.startswith(FINGERPRINT_PREFIX):
-            return hmac.compare_digest(held, digest)
         return any(hmac.compare_digest(held, PathKeys((k,)).fingerprint(digest))
                    for k in self.keys)
 

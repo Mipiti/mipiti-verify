@@ -737,6 +737,11 @@ def _less(part):
     return digest
 
 
+def _plain_too(self, held, digest, _real=PathKeys.same_fingerprint):
+    """Takes a fingerprint no key made."""
+    return held == digest or _real(self, held, digest)
+
+
 class _Any(str):
     """A repository told from no other."""
 
@@ -818,7 +823,7 @@ REGRESSIONS = {
                              check_file),
     "text_not_compared": (E, "tie_problem", _uncompared("changed since"), check_file),
     "first_lock_only": (O, "_mine", _first_only, check_among),
-    "print_unkeyed": (N, "FINGERPRINT_PREFIX", "", check_reuse),
+    "print_unkeyed": (PathKeys, "same_fingerprint", _plain_too, check_reuse),
     "evidence_not_in_print": (N, "_verdict_digest", _less(0), check_reuse),
     "check_not_in_print": (N, "_verdict_digest", _less(1), check_reuse),
     "status_not_in_print": (N, "_verdict_digest", _less(2), check_reuse),
