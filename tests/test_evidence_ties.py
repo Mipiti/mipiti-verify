@@ -28,7 +28,8 @@ def _signed(aid="a1", subject="CTRL-01", text=TEXT, result="pass", model="m1", *
     a["approval"] = approve(KEY, model, a["type"], a["params"], a["description"],
                             Tie(subject, text_hash(text)))
     return {"model_id": model, "assertions": [a],
-            "results": [{"assertion_id": aid, "tier": 1, "result": result}]}
+            "results": [{"assertion_id": aid, "tier": 1, "result": result,
+                         "signed_at": "2026-05-01T00:00:00+00:00"}]}
 
 
 def _pkg(section="controls", subject="CTRL-01", text=TEXT, **more):
@@ -133,7 +134,8 @@ def test_the_audit_says_which_evidence_is_filed_elsewhere_and_does_not_fail(
     stored = "sha256:" + hashlib.sha256(json.dumps(
         signed["results"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     pkg = {
-        **_pkg(subject=subject), "control_objectives": [], "assertions_by_control": {},
+        **_pkg(subject=subject, tier1_status="pass", tier1_run_id="r1",
+               tier2_status="pending"), "control_objectives": [], "assertions_by_control": {},
         "sufficiency": {}, "generated_at": "", "provenance": None,
         "verification_run": {
             "id": "r1", "pipeline": {"provider": "jenkins", "commit_sha": "abc123"},

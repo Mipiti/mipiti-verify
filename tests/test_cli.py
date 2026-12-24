@@ -1461,8 +1461,9 @@ class TestAuditPackageComprehensive:
         assert "asrt_1" in out_flat
         # Sufficiency caveat appears, no per-row sufficiency line.
         assert "Sufficiency does not apply" in out_flat
-        # The verdict tally separates control vs assumption assertions.
-        assert "1/1 assumption assertions pass" in out_flat
+        # The verdict tally separates control vs assumption assertions. Filed
+        # with no status and signed by nobody, it is shown by nothing.
+        assert "0/1 assumption assertions pass" in out_flat
         # Summary mode: the assumption appears as a one-line count and
         # the passing assertion's per-row detail is not enumerated.
         result_summary = runner.invoke(main, ["audit", pkg_path])
@@ -1470,8 +1471,8 @@ class TestAuditPackageComprehensive:
         summary_flat = " ".join(result_summary.output.split())
         assert "AS1" in summary_flat
         assert "1 assertion(s): 1 pass, 0 fail" in summary_flat
-        assert "asrt_1" not in summary_flat
-        assert "1/1 assumption assertions pass" in summary_flat
+        assert "asrt_1 Tier" not in summary_flat
+        assert "0/1 assumption assertions pass" in summary_flat
 
     def test_denormalised_control_id_drives_grouping_when_lookup_tables_empty(self, tmp_path):
         """The per-result ``control_id`` denorm field is the primary
@@ -5017,13 +5018,24 @@ class TestContributingRunsProvenance:
         control_ids = sorted({
             r["control_id"] for r in results if r.get("control_id")
         })
+        # Each status is filed with the run that determined it, as the
+        # platform files it; "" where no embedded run did.
+        run_of = {
+            aid: run["run_id"] for run in contributing_runs or []
+            if isinstance(run, dict) for aid in run.get("assertion_ids") or []
+        }
         pkg = {
             "model": {"id": "m1", "title": "t", "feature_description": "fd",
                       "version": 1, "assets": [], "attackers": [],
                       "trust_boundaries": []},
             "control_objectives": [],
             "controls": [
-                {"id": cid, "description": f"Control {cid}"}
+                {"id": cid, "description": f"Control {cid}", "assertions": [
+                    {"id": r["assertion_id"], "type": "function_exists",
+                     "tier1_status": r["result"],
+                     "tier1_run_id": run_of.get(r["assertion_id"], ""),
+                     "tier2_status": "pending", "tier2_run_id": ""}
+                    for r in results if r.get("control_id") == cid]}
                 for cid in control_ids
             ],
             "verification_run": {
@@ -5053,10 +5065,10 @@ class TestContributingRunsProvenance:
 
     # ----- Happy path -----
 
-    def test_two_verified_runs_reconstruct_state(self, tmp_path):
-        """Two runs, each signing its own canonical results; both
-        verify, the reconstructed state covers every assertion, and the
-        trust contract reports full run-level provenance."""
+    def test_two_platform_signed_runs_verify_and_show_no_pass(self, tmp_path):
+        """Two runs, each verifying under the platform's own signature. The
+        customer's side signed neither, so neither shows the passes the
+        package files: the verdict is partial."""
         k1, k2 = self._keypair(), self._keypair()
         run1 = self._signed_run(
             k1, "run-aaaa1111", [
@@ -5086,9 +5098,10 @@ class TestContributingRunsProvenance:
         assert "run run-aaaa" in out_flat
         assert "run run-bbbb" in out_flat
         assert out_flat.count("VERIFIED sigstore: no") == 2
-        assert "Reconstructed from verified runs: 2 assertion result(s)" in out_flat
-        assert "manifest-only" not in out_flat.lower()
-        assert "Run-level provenance: VERIFIED (2/2 run(s)" in out_flat
+        assert "Verdict: PARTIALLY VERIFIED" in out_flat
+        assert "Not shown: asrt_001" in out_flat and "Not shown: asrt_002" in out_flat
+        assert ("Run-level provenance: PARTIAL (2/2 run(s) verified, "
+                "2 assertion(s) not shown)") in out_flat
         # Per-run pipeline attribution is shown.
         assert "github/deadbeefcafe" in out_flat
         assert "gitlab/0123456789ab" in out_flat
@@ -5207,7 +5220,7 @@ class TestContributingRunsProvenance:
         assert result.exit_code == 0, result.output
         out_flat = " ".join(result.output.split())
         assert "UNVERIFIABLE SERIALIZATION" not in out_flat
-        assert "Run-level provenance: VERIFIED (2/2 run(s)" in out_flat
+        assert "Run-level provenance: PARTIAL (2/2 run(s) verified" in out_flat
 
     # ----- Unresolved / orphan key -----
 
@@ -5263,7 +5276,9 @@ class TestContributingRunsProvenance:
             "subject": [
                 {"name": "mipiti-verification", "digest": {"sha256": subject_hex}},
             ],
-            "predicate": predicate(rows, commit="deadbeefcafe", provider="github"),
+            "predicate": predicate(
+                rows, commit="deadbeefcafe", provider="github", assertions=[
+                    {"id": r["assertion_id"], "type": "function_exists"} for r in rows]),
         }
         fake_bundle = MagicMock()
         fake_bundle.signing_certificate = ci_certificate(commit="deadbeefcafe")
@@ -5381,18 +5396,17 @@ class TestContributingRunsProvenance:
     def test_sigstore_run_plus_unresolved_runs_agree_with_producer(
         self, tmp_path,
     ):
-        """Pinned production scenario: one Sigstore-attested run
-        (correctly bound and verified, determining 6 assertions) plus
-        two unresolved-key runs determining the remaining 50 of 56.
-        With the bundle bound against bundle_bind_hash the run
-        verifies, the auditor's not-verifiably-covered count equals
-        the producer's assertions_manifest_only (50), and no
+        """One Sigstore-attested run (correctly bound and verified, 6
+        assertions' statuses name it) plus two unresolved-key runs the
+        remaining 50 of 56 name. The auditor's count of passes not shown
+        equals the producer's assertions_manifest_only (50), and no
         disagreement is reported."""
         k1, k2, k3 = self._keypair(), self._keypair(), self._keypair()
         bind_hex = "cd" * 32
         run1 = self._signed_run(
             k1, "run-aaaa1111", [
-                {"assertion_id": f"asrt_{i:03d}", "result": "pass", "tier": 1}
+                {"assertion_id": f"asrt_{i:03d}", "result": "pass", "tier": 1,
+                 "signed_at": "2026-07-01T12:00:00+00:00"}
                 for i in range(1, 7)
             ],
         )
@@ -5440,26 +5454,27 @@ class TestContributingRunsProvenance:
         out_flat = " ".join(result.output.split())
         assert "VERIFIED sigstore: yes" in out_flat
         assert out_flat.count("UNRESOLVED KEY") >= 2
-        # 9 + 41 determinations across the two non-verified runs.
-        assert (
-            "50 assertion(s) are determined by embedded runs that could "
-            "not be fully verified" in out_flat
-        )
-        assert "disagreement" not in out_flat.lower()
+        # 9 + 41 filed as passing in the two non-verified runs.
+        assert "6/56 control assertions pass" in out_flat
+        assert "(50 assertion(s) shown by no signed run)" in out_flat
+        assert "AGREES" in out_flat and "disagreement" not in out_flat.lower()
         assert "TAMPER" not in out_flat
 
-    # ----- Manifest-only cross-check -----
+    # ----- Passes no signed run shows -----
 
-    def test_manifest_only_assertions_reported_with_hint(self, tmp_path):
-        """Assertions carried by the report's records but determined by
-        no embedded run are manifest-only provenance; the count matches
+    def test_a_pass_that_names_no_run_is_reported_with_a_hint(self, tmp_path):
+        """A pass filed with no run is the platform's word; the count matches
         the producer's provenance_health disclosure."""
         k1 = self._keypair()
+        bind_hex = "cd" * 32
         run1 = self._signed_run(
             k1, "run-aaaa1111", [
-                {"assertion_id": "asrt_001", "result": "pass", "tier": 1},
+                {"assertion_id": "asrt_001", "result": "pass", "tier": 1,
+                 "signed_at": "2026-07-01T12:00:00+00:00"},
             ],
         )
+        run1["content_integrity"]["bundle_bind_hash"] = f"sha256:{bind_hex}"
+        run1["provenance"] = {"bundle": "{}"}
         results = [
             {"assertion_id": "asrt_001", "result": "pass", "tier": 1,
              "control_id": "c1"},
@@ -5473,53 +5488,42 @@ class TestContributingRunsProvenance:
             "runs_embedded": 1,
             "runs_orphan_key": 0,
             "runs_unverifiable_serialization": 0,
-            "runs_sigstore": 0,
-            "resolution_window_truncated": False,
+            "runs_sigstore": 1,
             "warnings": [],
         }
         path, _ = self._build_pkg(
             tmp_path, contributing_runs=[run1], results=results,
             provenance_health=health,
         )
-        runner = CliRunner()
-        result = runner.invoke(main, ["audit", path, "--full"])
+        hint = "Have the project's CI run verification again, signing its results"
+        named = "Not shown: asrt_002 under c1: its tier-1 result names no run"
+        bp, vp = self._patch_sigstore_statement(
+            bind_hex, __import__("json").loads(run1["results_canonical"]))
+        with bp, vp:
+            runner = CliRunner()
+            result = runner.invoke(main, ["audit", path, "--full"])
+            result_summary = runner.invoke(main, ["audit", path])
         assert result.exit_code == 0, result.output
         out_flat = " ".join(result.output.split())
         assert "Provenance health (producer disclosure)" in out_flat
-        assert "1 manifest-only assertion(s)" in out_flat
-        assert "asrt_002" in out_flat
-        assert (
-            "re-run verification in CI to restore end-to-end run provenance"
-            in out_flat
-        )
-        # Producer disclosure and cross-check agree — no disagreement note.
-        assert "disagreement" not in out_flat.lower()
+        assert named in out_flat and hint in out_flat
+        assert "1/2 assertion(s) are filed as passing and shown" in out_flat
         assert "Run-level provenance: PARTIAL" in out_flat
-        # Summary mode: the manifest-only count surfaces as a caveat
-        # with the same remediation hint, and the cross-check section
-        # states the agreement explicitly.
-        result_summary = runner.invoke(main, ["audit", path])
+        # Summary mode says the same, counts it as a caveat, and states
+        # that the producer's own count agrees.
         assert result_summary.exit_code == 0, result_summary.output
         summary_flat = " ".join(result_summary.output.split())
-        assert "1 manifest-only assertion(s)" in summary_flat
-        assert "asrt_002" in summary_flat
-        assert (
-            "re-run verification in CI to restore end-to-end run provenance"
-            in summary_flat
-        )
+        assert named in summary_flat and hint in summary_flat
+        assert "1 assertion(s) are filed as passing, or with no status" in summary_flat
         assert "AGREES" in summary_flat
         assert "disagreement" not in summary_flat.lower()
         assert "Run-level provenance: PARTIAL" in summary_flat
 
     def test_unresolved_runs_crosscheck_matches_producer(self, tmp_path):
-        """The cross-check uses the producer's semantics: an assertion
-        is run-covered only when its status-determining run passed
-        auditor-side verification. With every embedded run failing key
-        resolution, the producer's `assertions_manifest_only` (all
-        verified assertions lack an auditor-verifiable run) agrees
-        with the auditor's finding — no disagreement is reported —
-        and the unverified-determination summary sums determinations
-        across ALL non-verified runs."""
+        """A pass is shown only by a run that passed auditor-side
+        verification. With every embedded run failing key resolution,
+        the producer's `assertions_manifest_only` (all of them) agrees
+        with the auditor's finding."""
         k1, k2 = self._keypair(), self._keypair()
         run1 = self._signed_run(
             k1, "run-aaaa1111", [
@@ -5560,13 +5564,10 @@ class TestContributingRunsProvenance:
         assert result.exit_code == 0, result.output
         out_flat = " ".join(result.output.split())
         assert out_flat.count("UNRESOLVED KEY") >= 2
-        # Determinations summed across BOTH non-verified runs (2 + 3).
-        assert (
-            "5 assertion(s) are determined by embedded runs that could "
-            "not be fully verified" in out_flat
-        )
-        # Producer and auditor agree under matching semantics.
-        assert "disagreement" not in out_flat.lower()
+        # Those of BOTH non-verified runs (2 + 3).
+        assert "0/5 control assertions pass" in out_flat
+        assert "(5 assertion(s) shown by no signed run)" in out_flat
+        assert "AGREES" in out_flat and "disagreement" not in out_flat.lower()
 
     def test_genuine_disagreement_with_unresolved_runs_still_flagged(
         self, tmp_path,
@@ -5639,8 +5640,8 @@ class TestContributingRunsProvenance:
 
     def test_old_envelope_without_contributing_runs_graceful(self, tmp_path):
         """Envelopes that predate the contributing-runs keys verify
-        exactly as before, with run-level coverage reported as unknown
-        — never a failure."""
+        with run-level coverage reported as unknown, which is no failure:
+        the passes no signed run shows leave the verdict partial."""
         results = [
             {"assertion_id": "asrt_001", "result": "pass", "tier": 1,
              "control_id": "c1"},
@@ -5653,7 +5654,7 @@ class TestContributingRunsProvenance:
         assert "Contributing runs" not in out_flat
         assert "Run-level provenance: UNKNOWN" in out_flat
         assert "report predates run-level provenance disclosure" in out_flat
-        assert "Verdict: VERIFIED" in result.output
+        assert "Verdict: PARTIALLY VERIFIED" in result.output
 
     def test_empty_contributing_runs_reported_not_unknown(self, tmp_path):
         """A present-but-empty contributing_runs list is a disclosure
@@ -5982,8 +5983,8 @@ class TestAuditSummaryMode:
         # Per-control count line, not per-assertion enumeration.
         assert "CTRL-A 2 assertion(s): 2 pass, 0 fail" in out_flat
         assert "Sufficiency: pending" in out_flat
-        assert "asrt_ok_1" not in out_flat
-        assert "asrt_ok_2" not in out_flat
+        assert "asrt_ok_1 Tier" not in out_flat
+        assert "asrt_ok_2 Tier" not in out_flat
         assert "checked the invariant" not in out_flat
 
     def test_summary_expands_failed_assertion_detail(self, tmp_path):
@@ -5996,7 +5997,7 @@ class TestAuditSummaryMode:
         assert "Tier 2 FAIL" in out_flat
         assert "the guard clause is missing entirely." in out_flat
         # ...while passing assertions stay collapsed.
-        assert "asrt_ok_1" not in out_flat
+        assert "asrt_ok_1 Tier" not in out_flat
         assert "CTRL-B 1 assertion(s): 0 pass, 1 fail" in out_flat
 
     def test_full_shows_passing_detail(self, tmp_path):

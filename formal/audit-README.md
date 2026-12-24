@@ -207,6 +207,8 @@ audit to upstream evidence the platform cannot forge.
   a CI service that does not host the repository its certificate names.
 - A run signed with an attacker-held key in the customer key's place.
 - A model, pipeline or result shown otherwise than the run signed it.
+- A status filed with an assertion that the runs in the package do not show
+  or deny (`FiledStatuses.tla`, not this module).
 - Cross-model substitution (real audit for a different model).
 - Replay (real audit from an older verification run / different commit).
 - Issuer self-attestation (bundle declaring its own issuer to bypass the pin).

@@ -281,7 +281,7 @@ def shipped_contributing_ok(r) -> bool:
         entry["results_canonical"] = canonical
     with cli.console.capture() as captured:
         cli._verify_contributing_runs(
-            [entry], {"a1"}, None, key_url="", expected_ci_identity=None,
+            [entry], key_url="", expected_ci_identity=None,
             expected_issuer=None, sigstore_tuf_url=None, sigstore_trust_config_path=None,
             workspace_pq_pin=FP[KP])
     # The pin's own verdict on the run, as the run's notes report it.

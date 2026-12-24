@@ -37,9 +37,32 @@ def _rows_hash(rows) -> str:
         rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _check(aid: str) -> dict:
+    """The check an assertion id stands for, as it is signed and as filed."""
+    return {"id": aid, "type": "function_exists", "description": f"{aid} is there",
+            "params": {"file": "app.py", "name": aid}}
+
+
 def _statement(rows=ROWS, model_id="m1", pipeline=PIPELINE, tier=1) -> str:
     return sign_run(KEY, model_id=model_id, tier=tier, content_hash=BIND, pipeline=pipeline,
-                    assertions=[], results=rows)
+                    assertions=[_check(a) for a in dict.fromkeys(
+                        r["assertion_id"] for r in rows)], results=rows)
+
+
+def _filed(rows, run_id="r1") -> list:
+    """The assertions as a package files them: each tier's result in ``rows``
+    and the run it is of."""
+    out: dict = {}
+    for r in rows:
+        a = out.setdefault(r["assertion_id"], {
+            **_check(r["assertion_id"]), "deleted": False, "superseded": False,
+            "tier1_status": "pending", "tier1_run_id": "",
+            "tier2_status": "pending", "tier2_run_id": ""})
+        if r.get("not_run"):
+            a.update(not_run=r["not_run"], not_run_run_id=run_id)
+        else:
+            a.update({f"tier{r['tier']}_status": r["result"], f"tier{r['tier']}_run_id": run_id})
+    return list(out.values())
 
 
 def _entry(keyless: bool, bundle: str, rows) -> dict:
@@ -53,12 +76,12 @@ def _entry(keyless: bool, bundle: str, rows) -> dict:
 
 
 def _package(keyless: bool, *, shown=ROWS, bundle: str = "", model_id="m1", pipeline=PIPELINE,
-             contributing: dict | None = None) -> dict:
+             contributing: dict | None = None, filed: list | None = None) -> dict:
     bundle = bundle or _statement()
     return {
         "model": {"id": model_id, "title": "t"},
         "controls": [{"id": "C1", "description": "d",
-                      "assertions": [{"id": r["assertion_id"]} for r in ROWS]}],
+                      "assertions": _filed(ROWS if filed is None else filed)}],
         "assertions_by_control": {}, "sufficiency": {"C1": {"status": "sufficient"}},
         "verification_run": {"id": "r1", "pipeline": pipeline, "submitted_at": "",
                              "results": [{**r, "control_id": "C1"} for r in shown]},
@@ -93,10 +116,10 @@ def _audit(tmp_path, package, *pins, cert=None, keyless_pin=False):
     return got.exit_code, " ".join(got.output.split())
 
 
-def _pinned(tmp_path, keyless, package, **kw):
+def _pinned(tmp_path, keyless, package, *options, **kw):
     if keyless:
-        return _audit(tmp_path, package, keyless_pin=True, **kw)
-    return _audit(tmp_path, package, "--expected-workspace-key", FINGERPRINT, **kw)
+        return _audit(tmp_path, package, *options, keyless_pin=True, **kw)
+    return _audit(tmp_path, package, "--expected-workspace-key", FINGERPRINT, *options, **kw)
 
 
 def _tampered(out: str) -> bool:
@@ -105,15 +128,18 @@ def _tampered(out: str) -> bool:
 
 @pytest.mark.parametrize("keyless", [False, True])
 def test_a_package_that_shows_what_was_signed_is_not_told_as_altered(tmp_path, keyless):
-    passing = [{**r, "result": "pass"} for r in ROWS[:2]] + [ROWS[2]]
+    passing = [{**r, "result": "pass", "signed_at": ROWS[1]["signed_at"]} for r in ROWS[:2]]
     _, out = _pinned(tmp_path, keyless, _package(keyless))
     assert "As signed: YES" in out and not _tampered(out)
     assert "TAMPER" not in out and "NOT SATISFIED" not in out
     # The same run, every check of it passed: nothing else holds the audit back.
     code, out = _pinned(tmp_path, keyless, _package(
-        keyless, shown=passing[:2], bundle=_statement(passing[:2]),
+        keyless, shown=passing, bundle=_statement(passing), filed=passing,
         contributing={"assertion_ids": ["a1", "a2"]}))
-    assert code == 0, out
+    assert code == 0 and "Verdict: VERIFIED" in out, out
+    assert "2/2 assertion(s) are filed as passing and shown" in out, out
+    # The run is verified by its own statement, whatever the platform adds.
+    assert "Run-level provenance: VERIFIED (1/1 run(s)" in out, out
 
 
 CHANGES = {

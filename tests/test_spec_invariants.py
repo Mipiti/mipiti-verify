@@ -2176,9 +2176,11 @@ def test_post_quantum_regression_is_caught(mutant):
 # signature valid or not, audited by the real `audit` command under every
 # auditor setting the module ranges over (the platform key set's pairing,
 # the companion's pin, the requirement on or off, the customer's key
-# pinned or not). The command's verdict must be the module's: VERIFIED
-# where `PackageAccept` holds (`formal/check_post_quantum.py`,
-# `package_accept`, transcribes it), FAILED otherwise.
+# pinned or not). The command's verdict must be the module's: FAILED
+# unless `PackageAccept` holds (`formal/check_post_quantum.py`,
+# `package_accept`, transcribes it), and then VERIFIED, or PARTIALLY
+# VERIFIED where a row carries no statement of the customer's
+# (`formal/FiledStatuses.tla`).
 #
 # Apart from a DSSE row's signature, the classical side is held at one
 # point every row passes (a valid ECDSA signature by an embedded key,
@@ -2272,7 +2274,8 @@ def _pq_row(checker, keys: _PqKeys, kind: str, state: str, dsse: str, aid: str) 
     ECDSA signature made not to verify where ``dsse`` is ``invalid``."""
     from mipiti_verify.customer_dsse_signer import compute_pae, sign_verification_statement
 
-    canonical = json.dumps([{"assertion_id": aid, "tier": 1, "result": "pass"}],
+    canonical = json.dumps([{"assertion_id": aid, "tier": 1, "result": "pass",
+                             "signed_at": "2026-05-01T00:00:00+00:00"}],
                            sort_keys=True, separators=(",", ":"))
     h = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
     if kind == "cdsse":
@@ -2315,7 +2318,10 @@ def _pq_package(checker, keys, latest: tuple, contributing: tuple) -> dict:
                   "assets": [], "attackers": [], "trust_boundaries": []},
         "control_objectives": [],
         "controls": [{"id": "C1", "description": "d",
-                      "assertions": [{"id": "a1"}, {"id": "a2"}]}],
+                      "assertions": [
+                          {"id": aid, "tier1_status": "pass", "tier1_run_id": run,
+                           "tier2_status": "pending", "tier2_run_id": ""}
+                          for aid, run in (("a1", "r1"), ("a2", "r2"))]}],
         "verification_run": {"id": "r1", "pipeline": {"provider": "jenkins"},
                              "results": json.loads(canonical), "submitted_at": "",
                              "results_canonical": canonical},
@@ -2357,8 +2363,12 @@ def _pq_sweep(tmp: str) -> tuple:
             aud = {"pairing": pairing, "pin": pin, "require": require, "custKey": cust_key}
             accepted = checker.package_accept(module_rows, aud)
             got = _classify(CliRunner().invoke(main, args))
+            # The row that stands for a keyless one carries no statement of
+            # the customer's, so no signed run shows what it passed.
+            shown = "keyless" not in (latest[0], contributing[0])
             rows.append(({"latest": latest, "contributing": contributing}, aud,
-                         "VERIFIED" if accepted else "FAILED", got))
+                         "FAILED" if not accepted else "VERIFIED" if shown
+                         else "PARTIALLY_VERIFIED", got))
     return rows, time.monotonic() - start
 
 
@@ -2385,4 +2395,5 @@ def test_post_quantum_bfs_reaches_both_verdicts(pq_sweep):
         for ck in PQ_KINDS:
             seen = {got for pkg, _p, _e, got in rows
                     if pkg["latest"][0] == lk and pkg["contributing"][0] == ck}
-            assert seen == ({"VERIFIED", "FAILED"} if lk == ck else {"FAILED"}), (lk, ck, seen)
+            accepted = "VERIFIED" if lk == "cdsse" else "PARTIALLY_VERIFIED"
+            assert seen == ({accepted, "FAILED"} if lk == ck else {"FAILED"}), (lk, ck, seen)

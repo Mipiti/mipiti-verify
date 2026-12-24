@@ -26,6 +26,7 @@ from mipiti_verify.runner import Runner
 from mipiti_verify.workspace_key_signer import WorkspacePQSigner, results_hash
 
 CONTENT_HASH = "sha256:" + "ab" * 32
+BEGAN = "2026-05-01T00:00:00.000000+00:00"
 ROWS = [{"assertion_id": "a1", "tier": 1, "result": "pass", "details": "ok"}]
 
 
@@ -103,7 +104,7 @@ def test_a_workspace_submission_carries_both_signatures_over_one_message(tmp_pat
                      workspace_pq_signing_key_path=str(pq_path))
     runner.client.submit_results.return_value = {"run_id": "r1"}
     runner._submit_tier("m1", 1, [{"id": "a1", "type": "function_exists"}], ROWS,
-                        {"provider": "jenkins"})
+                        {"provider": "jenkins"}, BEGAN)
     sent = runner.client.submit_results.call_args.kwargs
     # The bundle holds both; nothing is sent beside it.
     assert not {"signature", "signed_hash", "pq_signature"} & set(sent)
@@ -121,7 +122,7 @@ def test_without_a_companion_the_submission_carries_none(tmp_path):
     runner = _runner(workspace_signing_key_path=str(ec_path))
     runner.client.submit_results.return_value = {"run_id": "r1"}
     runner._submit_tier("m1", 1, [{"id": "a1", "type": "function_exists"}], ROWS,
-                        {"provider": "jenkins"})
+                        {"provider": "jenkins"}, BEGAN)
     sent = runner.client.submit_results.call_args.kwargs
     assert "pq_signature" not in sent and "pq_signature" not in json.loads(sent["dsse_bundle"])
 
@@ -141,7 +142,7 @@ def test_a_keyless_run_carries_the_companion_s_signature_over_its_results_hash(t
     with patch("mipiti_verify.runner.sign_verification_statement",
                return_value='{"mediaType":"sigstore-bundle"}'):
         runner._submit_tier("m1", 1, [{"id": "a1", "type": "function_exists"}], ROWS,
-                            {"provider": "github_actions"})
+                            {"provider": "github_actions"}, BEGAN)
     sent = client.submit_results.call_args.kwargs
     assert sent["bundle"] == '{"mediaType":"sigstore-bundle"}' and not sent["dsse_bundle"]
     assert sent["signed_hash"] == results_hash(ROWS)
@@ -160,7 +161,7 @@ def test_a_keyless_run_without_a_companion_names_no_results_hash(tmp_path):
     with patch("mipiti_verify.runner.sign_verification_statement",
                return_value='{"mediaType":"sigstore-bundle"}'):
         runner._submit_tier("m1", 1, [{"id": "a1", "type": "function_exists"}], ROWS,
-                            {"provider": "github_actions"})
+                            {"provider": "github_actions"}, BEGAN)
     sent = client.submit_results.call_args.kwargs
     assert not {"signed_hash", "pq_signature"} & set(sent)
 

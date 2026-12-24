@@ -154,7 +154,8 @@ def code_submissions(sizes) -> list:
         return "", ""
     runner._choose_attestation = attest
     with _bound(BOUND * SCALE):
-        runner._submit_tier("m1", 1, assertions, results, {"run_id": "1"})
+        runner._submit_tier("m1", 1, assertions, results, {"run_id": "1"},
+                            "2026-01-01T00:00:00.000000+00:00")
     out = []
     for call, ids in zip(client.submit_results.call_args_list, attested):
         mine = call.kwargs["results"]

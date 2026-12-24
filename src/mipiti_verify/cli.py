@@ -144,9 +144,9 @@ _HINT_NO_SIGSTORE = (
     "Ask the issuer to enable OIDC attestation in the CI job, or use "
     "the offline DSSE attestation path."
 )
-_HINT_MANIFEST_ONLY = (
-    "Ask the issuer to re-run verification in CI to restore "
-    "end-to-end run provenance."
+_HINT_NOT_SHOWN = (
+    "Have the project's CI run verification again, signing its results, and "
+    "ask for a new report."
 )
 _HINT_BUNDLE_UNBOUND = (
     "Ask the report issuer to re-export the report from a current "
@@ -3802,6 +3802,46 @@ def _commitments_summary_lines(report) -> list[str]:
     return lines
 
 
+def _standing_lines(report, pinned: bool) -> list[str]:
+    """What the package files of each assertion, and what shows it."""
+    from rich.markup import escape
+
+    lines = [f"  {len(report.passing)}/{len(report.filed)} assertion(s) are filed as passing "
+             "and shown by the signed run each status names"]
+    if report.failing:
+        lines.append(f"  [red]{len(report.failing)} filed as failed, undecided or not run: "
+                     + escape(", ".join(sorted({f[0] for f in report.failing})[:10])) + "[/red]")
+    if report.pending:
+        lines.append(f"  [yellow]{len(report.pending)} filed with a tier still pending"
+                     "[/yellow]")
+    for colour, word, found in (("red", "Contradicted", report.contradicted),
+                                ("red" if pinned else "yellow", "Not shown", report.not_shown)):
+        for f in found[:_STANDING_SHOWN]:
+            lines.append(f"  [{colour}]{word}: "
+                         + escape(f.assertion_id + (f" under {f.subject}" if f.subject else "")
+                                  + f": {f.problem}")
+                         + f"[/{colour}]")
+        if len(found) > _STANDING_SHOWN:
+            lines.append(f"  [{colour}]{word}: {len(found) - _STANDING_SHOWN} more[/{colour}]")
+    return lines
+
+
+#: How many filings of each kind are named; the count says the rest.
+_STANDING_SHOWN = 20
+
+
+def _render_standing(report, *, pinned: bool) -> None:
+    """Render the filed statuses held to the signed results
+    (``evidence_ties.standing``)."""
+    if not (report.filed or report.not_shown):
+        return
+    console.print("\n[bold]Filed statuses (held to the signed runs they name)[/bold]")
+    for line in _standing_lines(report, pinned):
+        console.print(line)
+    if report.not_shown:
+        _remediation_hint(_HINT_NOT_SHOWN)
+
+
 def _ties_line(report) -> str:
     """How many assertions are filed as the customer's side approved them."""
     line = (f"  {len(report.confirmed)}/{report.total} assertion(s) are filed under what a "
@@ -3869,6 +3909,7 @@ _MANIFEST_SECTIONS: tuple[str, ...] = (
     "verification_run",
     "composition",
     "functional_tests",
+    "node_assertions",
     "findings",
     "assertions_by_functional_test",
     "contributing_runs",
@@ -4291,12 +4332,6 @@ def _render_provenance_health(ph: dict) -> None:
             "Attestations expired:         ", "attestations_expired",
             warn_when_positive=True,
         )
-    if ph.get("resolution_window_truncated"):
-        console.print(
-            "  [yellow]Resolution window truncated — the embedded run "
-            "history does not reach back to every assertion's "
-            "status-determining run.[/yellow]"
-        )
     warnings = ph.get("warnings")
     if isinstance(warnings, list):
         for w in warnings:
@@ -4321,12 +4356,6 @@ def _provenance_health_caveats(ph: dict) -> list[tuple[str, str | None]]:
         for w in warnings:
             if isinstance(w, str) and w.strip():
                 out.append((f"Producer warning: {w}", None))
-    if ph.get("resolution_window_truncated"):
-        out.append((
-            "Resolution window truncated — the embedded run history does "
-            "not reach back to every assertion's status-determining run.",
-            None,
-        ))
     near_expiry = ph.get("attestations_near_expiry")
     if isinstance(near_expiry, int) and near_expiry > 0:
         out.append((f"{near_expiry} attestation(s) near expiry.", None))
@@ -4683,8 +4712,6 @@ def _dsse_pq_fields(bundle_raw) -> tuple:
 
 def _verify_contributing_runs(
     runs: list,
-    envelope_assertion_ids: set,
-    provenance_health: dict | None,
     *,
     key_url: str,
     expected_ci_identity: str | None,
@@ -4697,9 +4724,11 @@ def _verify_contributing_runs(
     model_id: str = "",
     signed: list | None = None,
 ) -> dict:
-    """Verify each ``contributing_runs`` entry independently and
-    reconstruct the report's verification state from the verified runs.
-    What the customer's side signed in each is added to ``signed``.
+    """Verify each ``contributing_runs`` entry independently.
+    What the customer's side signed in each is added to ``signed``, as
+    ``(run id, predicate)``; what the package files is held to it by
+    ``evidence_ties.standing``. A run whose customer statement verifies is
+    verified by it, with no signature of the platform's needed beside it.
 
     Where the customer's side signed the run, what the entry shows of it (its
     results, its pipeline, the assertions it is said to determine) is held to
@@ -4738,18 +4767,16 @@ def _verify_contributing_runs(
     reported distinctly from a hash mismatch and never fails the
     verdict.
 
-    Returns a summary dict: per-status counts, the set of assertion
-    ids determined by verified runs, the manifest-only assertion set,
-    and ``failed`` (True for tamper-shaped outcomes, and for a run of the
-    customer's own key audited with no key pinned).
+    Returns a summary dict: per-status counts and ``failed`` (True for
+    tamper-shaped outcomes, and for a run of the customer's own key audited
+    with no key pinned).
     """
     import hashlib as _hashlib
 
     console.print(f"\n[bold]Contributing runs ({len(runs)})[/bold]")
     console.print(
-        "  [dim]Each assertion's current status was earned by its most "
-        "recent (status-determining) run; each entry below is verified "
-        "independently.[/dim]"
+        "  [dim]Each assertion's filed status names the run it is of; each "
+        "entry below is verified independently.[/dim]"
     )
 
     from cryptography.hazmat.primitives import hashes, serialization
@@ -4769,9 +4796,6 @@ def _verify_contributing_runs(
     }
     malformed = 0
     sigstore_verified_count = 0
-    run_covered_aids: set = set()
-    verified_covered_aids: set = set()
-    reconstructed: dict = {}
     # One entry per well-formed run, mirroring the printed one-liner +
     # notes. The summary output mode re-renders runs from this list.
     display_rows: list[dict] = []
@@ -4797,7 +4821,6 @@ def _verify_contributing_runs(
             a for a in (aids_raw if isinstance(aids_raw, list) else [])
             if isinstance(a, str) and a
         ]
-        run_covered_aids.update(aids)
 
         rci_raw = entry.get("content_integrity")
         rci = rci_raw if isinstance(rci_raw, dict) else {}
@@ -5038,13 +5061,15 @@ def _verify_contributing_runs(
                               _HINT_RUN_TAMPER))
             tamper = True
         if not tamper and signed is not None:
-            signed.extend(predicates)
+            signed.extend((run_id, predicate) for predicate in predicates)
 
         # Status resolution (worst-first).
         if tamper:
             status = _RUN_STATUS_TAMPER
         elif unpinned:
             status = _RUN_STATUS_UNPINNED
+        elif predicates and (dsse_ok or sigstore_ok):
+            status = _RUN_STATUS_VERIFIED
         elif not rci and not bundle_json:
             status = _RUN_STATUS_UNSIGNED
             notes.append((
@@ -5103,84 +5128,12 @@ def _verify_contributing_runs(
             "notes": [(m, h, note_style) for m, h in notes],
         })
 
-        if status == _RUN_STATUS_VERIFIED:
-            verified_covered_aids.update(aids)
-            for r in run_rows or []:
-                if isinstance(r, dict) and r.get("assertion_id"):
-                    reconstructed[str(r["assertion_id"])] = r.get("result", "")
-
-    # Reconstructed model verification state from verified runs.
-    if reconstructed:
-        rec_pass = sum(1 for v in reconstructed.values() if v == "pass")
-        console.print(
-            f"\n  Reconstructed from verified runs: "
-            f"{len(reconstructed)} assertion result(s) "
-            f"([green]{rec_pass} pass[/green], "
-            f"[red]{len(reconstructed) - rec_pass} fail[/red])"
-        )
-
-    # Cross-check: an assertion counts as run-covered only when its
-    # status-determining run passed the auditor-side verification
-    # above — an embedded run that failed verification (unresolved
-    # key, unverifiable serialization, tamper, unsigned) provides no
-    # auditor-verifiable coverage. Three derived views:
-    #
-    #   manifest_only          — envelope assertions with NO embedded
-    #                            determining run at all (state asserted
-    #                            by the signed report body only).
-    #   unverified_determined  — determinations by embedded runs that
-    #                            did not pass verification, summed
-    #                            across ALL such runs.
-    #   not_verifiably_covered — envelope assertions not covered by
-    #                            any VERIFIED run. This matches the
-    #                            producer's `assertions_manifest_only`
-    #                            semantics (assertions lacking an
-    #                            auditor-verifiable run), so it is the
-    #                            value the disclosure cross-check
-    #                            compares against.
-    manifest_only = envelope_assertion_ids - run_covered_aids
-    unverified_determined = run_covered_aids - verified_covered_aids
-    not_verifiably_covered = envelope_assertion_ids - verified_covered_aids
-    if manifest_only:
-        sample = ", ".join(sorted(manifest_only)[:10])
-        suffix = ", …" if len(manifest_only) > 10 else ""
-        console.print(
-            f"\n  [yellow]{len(manifest_only)} manifest-only "
-            f"assertion(s) — present in the report's assertion records "
-            f"but not determined by any embedded run: {sample}{suffix}[/yellow]"
-        )
-        _remediation_hint(_HINT_MANIFEST_ONLY, indent="    ")
-    if unverified_determined:
-        console.print(
-            f"  [yellow]{len(unverified_determined)} assertion(s) are "
-            "determined by embedded runs that could not be fully verified "
-            "(see run statuses above).[/yellow]"
-        )
-    if provenance_health is not None:
-        claimed_mo = provenance_health.get("assertions_manifest_only")
-        if (
-            isinstance(claimed_mo, int)
-            and claimed_mo != len(not_verifiably_covered)
-        ):
-            console.print(
-                f"  [yellow]Producer disclosure disagreement: "
-                f"provenance_health.assertions_manifest_only = {claimed_mo}, "
-                f"but cross-referencing the embedded runs the auditor could "
-                f"verify finds {len(not_verifiably_covered)} assertion(s) "
-                f"without auditor-verifiable run coverage.[/yellow]"
-            )
-
     return {
         "total": len(runs),
         "counts": counts,
         "malformed": malformed,
         "display_rows": display_rows,
         "sigstore_verified": sigstore_verified_count,
-        "verified_assertion_ids": verified_covered_aids,
-        "manifest_only": manifest_only,
-        "unverified_determined": unverified_determined,
-        "not_verifiably_covered": not_verifiably_covered,
-        "reconstructed": reconstructed,
         "failed": (counts[_RUN_STATUS_TAMPER] > 0 or counts[_RUN_STATUS_UNPINNED] > 0
                    or malformed > 0),
     }
@@ -7333,6 +7286,18 @@ def _audit_impl(
     assertions_by_ctrl = assertions_by_ctrl_raw if isinstance(assertions_by_ctrl_raw, dict) else {}
     assertions_by_asm_raw = pkg.get("assertions_by_assumption")
     assertions_by_asm = assertions_by_asm_raw if isinstance(assertions_by_asm_raw, dict) else {}
+    # A functional test's, and those about a node of the model's tree: no
+    # result names its parent, so it is found here.
+    functional_map = {
+        str(f["id"]): f for section in ("functional_tests", "node_assertions")
+        for f in (pkg[section] if isinstance(pkg.get(section), list) else [])
+        if isinstance(f, dict) and f.get("id")
+    }
+    by_fn_raw = pkg.get("assertions_by_functional_test")
+    assertions_by_fn = {
+        **{fid: f.get("assertions") for fid, f in functional_map.items()},
+        **(by_fn_raw if isinstance(by_fn_raw, dict) else {}),
+    }
     sufficiency_raw = pkg.get("sufficiency")
     sufficiency_map = sufficiency_raw if isinstance(sufficiency_raw, dict) else {}
 
@@ -7357,6 +7322,7 @@ def _audit_impl(
     #      it as a data-integrity issue rather than mis-grouping it.
     by_ctrl: dict = {}
     by_asm: dict = {}
+    by_fn: dict = {}
     unmapped_results: list = []
     malformed_count = 0
     for r in results:
@@ -7392,10 +7358,15 @@ def _audit_impl(
                         as_id = asid
                         break
 
+        ft_id = "" if ctrl_id or as_id else next(
+            (fid for fid, asserts in assertions_by_fn.items() if _aid_in(asserts)), "")
+
         if ctrl_id:
             by_ctrl.setdefault(ctrl_id, []).append(r)
         elif as_id:
             by_asm.setdefault(as_id, []).append(r)
+        elif ft_id:
+            by_fn.setdefault(ft_id, []).append(r)
         else:
             unmapped_results.append(r)
 
@@ -7416,19 +7387,21 @@ def _audit_impl(
         )
         has_failure = True
 
-    ctrl_count = len(by_ctrl)
+    # The controls evidence is filed under, whichever of them the latest run
+    # reported on.
+    evidenced = set(by_ctrl) | {
+        cid for cid, asserts in assertions_by_ctrl.items() if asserts} | {
+        cid for cid, c in controls_map.items()
+        if isinstance(c, dict) and c.get("assertions") and not c.get("deleted")}
+    ctrl_count = len(evidenced)
     asm_count = len(by_asm)
-    ctrl_pass = sum(1 for rs in by_ctrl.values() for r in rs if r.get("result") == "pass")
-    asm_pass = sum(1 for rs in by_asm.values() for r in rs if r.get("result") == "pass")
-    ctrl_assertion_total = sum(len(rs) for rs in by_ctrl.values())
-    asm_assertion_total = sum(len(rs) for rs in by_asm.values())
     suff_count = sum(
-        1 for cid, _ in by_ctrl.items()
+        1 for cid in evidenced
         if isinstance(sufficiency_map.get(cid), dict)
         and sufficiency_map[cid].get("status") == "sufficient"
     )
     insuff_count = sum(
-        1 for cid, _ in by_ctrl.items()
+        1 for cid in evidenced
         if isinstance(sufficiency_map.get(cid), dict)
         and sufficiency_map[cid].get("status") == "insufficient"
     )
@@ -7502,6 +7475,14 @@ def _audit_impl(
             status_marker = f" [dim]({status})[/dim]" if status and status != "active" else ""
             console.print(f"\n  [bold]{as_id}[/bold]{marker}{status_marker}  {desc}")
             for r in as_results:
+                _render_assertion_result(r)
+
+    if by_fn:
+        console.print("\n[bold]Functional tests and models[/bold]")
+        for ft_id, ft_results in sorted(by_fn.items()):
+            desc = functional_map.get(ft_id, {}).get("description", "")
+            console.print(f"\n  [bold]{ft_id}[/bold]  {desc}")
+            for r in ft_results:
                 _render_assertion_result(r)
 
     if unmapped_results:
@@ -7599,18 +7580,10 @@ def _audit_impl(
     )
     if isinstance(provenance_health_raw, dict):
         _render_provenance_health(provenance_health_raw)
+    signed_runs: list = [(str(vr.get("id") or ""), p) for p in signed_predicates]
     if isinstance(contributing_runs_raw, list) and contributing_runs_raw:
-        envelope_assertion_ids = {
-            r.get("assertion_id")
-            for r in results
-            if isinstance(r, dict) and r.get("assertion_id")
-        }
         run_prov = _verify_contributing_runs(
             contributing_runs_raw,
-            envelope_assertion_ids,
-            provenance_health_raw
-            if isinstance(provenance_health_raw, dict)
-            else None,
             key_url=key_url,
             expected_ci_identity=expected_ci_identity,
             expected_issuer=expected_issuer,
@@ -7621,7 +7594,7 @@ def _audit_impl(
             key_pin=key_pin,
             model_id=str((pkg.get("model") or {}).get("id") or "")
             if isinstance(pkg.get("model"), dict) else "",
-            signed=signed_predicates,
+            signed=signed_runs,
         )
         if run_prov["failed"]:
             has_failure = True
@@ -7634,6 +7607,19 @@ def _audit_impl(
             "embeds no contributing runs.[/yellow]"
         )
 
+    # --- What the package files, held to what was signed ---
+    # Every status names the run it is of. One a signed result denies fails
+    # the audit. A pass no signed result shows is the platform's word alone:
+    # it fails under a pinned identity, and keeps the verdict partial without.
+    from .evidence_ties import standing as _standing
+
+    filed_report = _standing(pkg, signed_runs, reported=[
+        r["assertion_id"] for rs in (*by_ctrl.values(), *by_asm.values()) for r in rs])
+    _render_standing(filed_report, pinned=bool(expected_ci_identity or key_pin))
+    if filed_report.contradicted or filed_report.failing or (
+            filed_report.not_shown and (expected_ci_identity or key_pin)):
+        has_failure = True
+
     # --- What the evidence was approved for ---
     # Each assertion as the package files it, against the approvals the
     # verified runs signed. A difference is a caveat, not a failure: a control
@@ -7642,7 +7628,7 @@ def _audit_impl(
 
     from .evidence_ties import check as _ties_check
 
-    ties_report = _ties_check(pkg, signed_predicates)
+    ties_report = _ties_check(pkg, [p for _run, p in signed_runs])
     if ties_report is not None:
         _render_ties(ties_report)
 
@@ -7812,17 +7798,18 @@ def _audit_impl(
                     f"{_tamper} tamper-mismatch"
                     + (f", {_unpinned} key not pinned" if _unpinned else "") + ")"
                 )
-            elif _ver == _total and not run_prov["manifest_only"]:
+            elif _ver == _total and not (filed_report.not_shown
+                                         or filed_report.contradicted):
                 console.print(
                     f"  Run-level provenance:   [green]VERIFIED[/green] "
                     f"({_ver}/{_total} run(s), full assertion coverage)"
                 )
             else:
-                _mo = len(run_prov["manifest_only"])
-                _mo_part = f", {_mo} manifest-only assertion(s)" if _mo else ""
+                _ns = len(filed_report.not_shown)
+                _ns_part = f", {_ns} assertion(s) not shown" if _ns else ""
                 console.print(
                     f"  Run-level provenance:   [yellow]PARTIAL[/yellow] "
-                    f"({_ver}/{_total} run(s) verified{_mo_part})"
+                    f"({_ver}/{_total} run(s) verified{_ns_part})"
                 )
         elif run_disclosure_present:
             console.print(
@@ -7873,16 +7860,19 @@ def _audit_impl(
 
     # --- Verdict ---
     # Emit a verdict that accurately describes what was actually
-    # verified. Tally control- and assumption-bound assertion results
-    # separately: assumptions are external trust statements (sufficiency
-    # doesn't apply) but their CI verdicts are still observable evidence
-    # the auditor cares about.
+    # verified. The counts are of the assertions the package files, never of
+    # the latest run's rows, which may be a part of them. Control- and
+    # assumption-bound ones are told apart: assumptions are external trust
+    # statements, which sufficiency does not apply to.
     def _assertion_breakdown() -> str:
         parts = []
-        if ctrl_assertion_total or not asm_assertion_total:
-            parts.append(f"{ctrl_pass}/{ctrl_assertion_total} control assertions pass")
-        if asm_assertion_total:
-            parts.append(f"{asm_pass}/{asm_assertion_total} assumption assertions pass")
+        for section, word in (("controls", "control"), ("assumptions", "assumption"),
+                              ("functional_tests", "functional-test"),
+                              ("node_assertions", "model")):
+            total = sum(1 for f in filed_report.filed if f[1] == section)
+            if total or (section == "controls" and not filed_report.filed):
+                passing = sum(1 for f in filed_report.passing if f[1] == section)
+                parts.append(f"{passing}/{total} {word} assertions pass")
         if unmapped_results:
             unmapped_pass = sum(1 for r in unmapped_results if r.get("result") == "pass")
             parts.append(f"{unmapped_pass}/{len(unmapped_results)} unmapped pass")
@@ -7949,7 +7939,8 @@ def _audit_impl(
                 f"This package contains no cryptographic evidence of authenticity. "
                 f"{_assertion_breakdown()}"
             )
-        elif ctrl_count > 0 and suff_count < ctrl_count:
+        elif filed_report.not_shown or (ctrl_count > 0 and suff_count < ctrl_count):
+            # A pass no signed run shows is the platform's word alone.
             # Any non-sufficient control (insufficient OR pending) demotes
             # the verdict to PARTIALLY VERIFIED. "Pending" means the
             # sufficiency evaluation hasn't completed yet (e.g. the
@@ -7967,6 +7958,9 @@ def _audit_impl(
             # so the auditor can act.
             pending_count = ctrl_count - suff_count - insuff_count
             breakdown_parts = []
+            if filed_report.not_shown:
+                breakdown_parts.append(f"{len(filed_report.not_shown)} assertion(s) shown by "
+                                       "no signed run")
             if insuff_count > 0:
                 breakdown_parts.append(f"{insuff_count} insufficient")
             if pending_count > 0:
@@ -8016,23 +8010,16 @@ def _audit_impl(
                 provenance_health_raw
             ):
                 render.caveat(message, hint)
+        if filed_report.not_shown:
+            render.caveat(
+                f"{len(filed_report.not_shown)} assertion(s) are filed as passing, or with no "
+                "status, and no signed run in the package shows it (see Filed statuses).",
+                _HINT_NOT_SHOWN,
+            )
+        if filed_report.pending:
+            render.caveat(f"{len(filed_report.pending)} assertion(s) are filed with a tier "
+                          "still pending: the report claims nothing of it.")
         if run_prov is not None:
-            manifest_only = run_prov["manifest_only"]
-            if manifest_only:
-                sample = ", ".join(sorted(manifest_only)[:10])
-                suffix = ", …" if len(manifest_only) > 10 else ""
-                render.caveat(
-                    f"{len(manifest_only)} manifest-only assertion(s) — "
-                    f"present in the report's assertion records but not "
-                    f"determined by any embedded run: {sample}{suffix}",
-                    _HINT_MANIFEST_ONLY,
-                )
-            if run_prov["unverified_determined"]:
-                render.caveat(
-                    f"{len(run_prov['unverified_determined'])} assertion(s) "
-                    "are determined by embedded runs that could not be "
-                    "fully verified (see run statuses above)."
-                )
             # Notes attached to VERIFIED runs (e.g. an unbindable
             # bundle on a run that still verified via hash+signature)
             # are not shown under the run line in summary mode — they
@@ -8114,15 +8101,6 @@ def _audit_impl(
                 for message, hint, style in row["notes"]:
                     console.print(f"      [{style}]{message}[/{style}]")
                     _remediation_hint(hint)
-        reconstructed = run_prov["reconstructed"]
-        if reconstructed:
-            rec_pass = sum(1 for v in reconstructed.values() if v == "pass")
-            console.print(
-                f"  Reconstructed from verified runs: "
-                f"{len(reconstructed)} assertion result(s) "
-                f"([green]{rec_pass} pass[/green], "
-                f"[red]{len(reconstructed) - rec_pass} fail[/red])"
-            )
 
     def _print_disclosure_crosscheck() -> None:
         if run_prov is None:
@@ -8134,7 +8112,8 @@ def _audit_impl(
             else None
         )
         claimed_mo = ph.get("assertions_manifest_only") if ph else None
-        computed = len(run_prov["not_verifiably_covered"])
+        computed = len({f.assertion_id for f in filed_report.not_shown}
+                       - {f[0] for f in filed_report.failing})
         if not isinstance(claimed_mo, int):
             console.print(
                 "  [yellow]No producer disclosure to cross-check "
@@ -8240,6 +8219,15 @@ def _audit_impl(
             for r in as_results:
                 if r.get("result") != "pass":
                     _print_assertion_summary_row(r)
+        for ft_id, ft_results in sorted(by_fn.items()):
+            n_pass = sum(1 for r in ft_results if r.get("result") == "pass")
+            n_fail = len(ft_results) - n_pass
+            fail_disp = f"[red]{n_fail} fail[/red]" if n_fail else f"{n_fail} fail"
+            console.print(f"  [bold]{ft_id}[/bold]  {len(ft_results)} assertion(s): "
+                          f"{n_pass} pass, {fail_disp}  (functional test or model)")
+            for r in ft_results:
+                if r.get("result") != "pass":
+                    _print_assertion_summary_row(r)
         if unmapped_results:
             console.print("\n[yellow bold]Unmapped results[/yellow bold]")
             console.print(
@@ -8262,6 +8250,7 @@ def _audit_impl(
         _print_verdict()
         _print_trust_contract()
         _print_runs_summary()
+        _render_standing(filed_report, pinned=bool(expected_ci_identity or key_pin))
         _print_disclosure_crosscheck()
         _print_caveats()
         _print_results_summary()

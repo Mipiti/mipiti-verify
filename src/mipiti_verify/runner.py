@@ -587,6 +587,9 @@ class Runner:
         #: CI does not run it. The served form is what is signed and sent.
         self._opened: dict[str, dict[str, Any] | None] = {}
         self._not_run: dict[str, tuple[str, str]] = {}
+        #: assertion id -> the keyed fingerprint of the evidence this run's
+        #: first tier found, "" where it named none.
+        self._found: dict[str, str] = {}
         #: assertion id -> its tier-2 judgment's text as the judge wrote it.
         self._originals: dict[str, dict[str, Any]] = {}
         #: The model's components (id and path token), and the directory a
@@ -1073,6 +1076,11 @@ class Runner:
 
     def run(self, model_id: str) -> dict[str, Any]:
         """Execute full verification pipeline. Returns summary report."""
+        # Read once, before anything to check is asked for: every row of both
+        # tiers carries it, so a slow second tier is not taken for a later run
+        # (formal/FiledStatuses.tla).
+        began = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        self._found = {}
         self._resolve_component_path(model_id)
         self._repo_bound_assertions = 0
         details: list[dict[str, Any]] = []
@@ -1091,7 +1099,8 @@ class Runner:
 
         t1_run_ids: list[str] = []
         if t1_results and not self.dry_run and not self._developer_key:
-            t1_run_ids = self._submit_tier(model_id, 1, t1_assertions, t1_results, pipeline)
+            t1_run_ids = self._submit_tier(
+                model_id, 1, t1_assertions, t1_results, pipeline, began)
 
         # --- Tier 2 ---
         t2_results, t2_details, t2_assertions = self._run_tier(model_id, tier=2)
@@ -1099,7 +1108,8 @@ class Runner:
 
         t2_run_ids: list[str] = []
         if t2_results and not self.dry_run and not self._developer_key:
-            t2_run_ids = self._submit_tier(model_id, 2, t2_assertions, t2_results, pipeline)
+            t2_run_ids = self._submit_tier(
+                model_id, 2, t2_assertions, t2_results, pipeline, began)
 
         # --- Sufficiency ---
         # Evaluated server-side at assertion submission. Fetch for display.
@@ -1163,6 +1173,7 @@ class Runner:
         assertions: list[dict[str, Any]],
         results: list[dict[str, Any]],
         pipeline: dict[str, Any],
+        signed_at: str,
     ) -> list[str]:
         """Submit a tier's results, in as many submissions as their attested
         payload needs (:func:`result_chunks`), each with its own content hash
@@ -1171,11 +1182,10 @@ class Runner:
         the results already submitted stand, and the next run submits every
         result again.
 
-        Every row says when it was signed and at which commit. An earlier
-        run's rows are as genuine as this one's: by these the platform takes
-        neither an older run after a newer one nor a run said to be of
-        another commit."""
-        signed_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        Every row says when its run began (``signed_at``) and at which commit.
+        An earlier run's rows are as genuine as this one's: by these the
+        platform takes neither an older run after a newer one nor a run said
+        to be of another commit."""
         for row in results:
             row.update(signed_at=signed_at, commit=str(pipeline.get("commit_sha") or ""))
         chunks = result_chunks(assertions, results)
@@ -1521,7 +1531,21 @@ class Runner:
                     and was != keys.fingerprint(row[field]):
                 row["restates"] = was
             row[field] = keys.fingerprint(row[field])
+        if tier == 1:
+            self._found[a_id] = row.get("evidence_hash", "")
+        elif found := self._evidence_found(a_id, opened):
+            # What this verdict is of: a pass counts for no other evidence.
+            row["evidence_hash"] = found
         return row
+
+    def _evidence_found(self, a_id: str, opened: dict[str, Any]) -> str:
+        """The fingerprint of the evidence this run's first tier found for an
+        assertion. A run that judges without having run it runs it here, and
+        sends no first-tier row for it."""
+        if a_id not in self._found:
+            found = self._verify_tier1(opened).get("evidence_hash", "")
+            self._found[a_id] = self.checkout.keys.fingerprint(found) if found else ""
+        return self._found[a_id]
 
     def _verify_tier1(self, assertion: dict) -> dict[str, Any]:
         """Run Tier 1 mechanical verification."""

@@ -274,6 +274,12 @@ jobs:
         if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
         run: python formal/check_path_key_copies.py
 
+      - name: Formal verification (an audit passes only what was signed, FiledStatuses.tla)
+        # Every package of the module through the shipped audit, every run of
+        # it through the shipped runner, and the regressions it must catch.
+        if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
+        run: python formal/check_filed_statuses.py
+
       - name: Formal verification (a machine keeps one key, OneMachineKey.tla)
         # Every state of the module, with a real key file and a keychain that
         # answers, is silent or is absent, and two regressions.
@@ -409,6 +415,21 @@ jobs:
                 -e '/^INVARIANTS/,$d' PathKeyCopies.cfg > pk_check.cfg
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> pk_check.cfg
             expect_violation pk_check.cfg PathKeyCopies.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: FiledStatuses, any package (FiledIsSigned, NothingShownDenies, JudgedWhatWasFound) ---"
+          tlc -config FiledStatuses_any.cfg FiledStatuses.tla
+          echo "--- TLC: FiledStatuses, an honest server (HonestPasses) ---"
+          tlc -config FiledStatuses_honest.cfg FiledStatuses.tla
+          for pair in time_per_tier:NothingShownDenies judged_unsaid:JudgedWhatWasFound \
+                      result_unread:FiledIsSigned later_unread:NothingShownDenies \
+                      not_run_unread:NothingShownDenies evidence_unread:JudgedWhatWasFound \
+                      unfiled_unsaid:FiledIsSigned missing_unsaid:FiledIsSigned \
+                      check_unread:FiledIsSigned none:WitPasses none:WitTwoRuns \
+                      none:WitRestated none:WitNotRunSince none:WitContradicted; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' FiledStatuses_any.cfg > fs_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> fs_check.cfg
+            expect_violation fs_check.cfg FiledStatuses.tla "$p" "$m" || exit 1
           done
           echo "--- TLC: OneMachineKey (OneForEver, OneHeld) ---"
           tlc -config OneMachineKey.cfg OneMachineKey.tla
