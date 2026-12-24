@@ -128,10 +128,13 @@ def roster_line(name: str, public: bytes) -> str:
 # --- sealing and opening ---------------------------------------------------------
 
 
-def as_reported(got: Any) -> tuple[dict[str, Any], str, set[str]]:
+def as_reported(got: Any, *, model_id: str, repo: str,
+                ref: str) -> tuple[dict[str, Any], str, set[str]]:
     """A standing report as the server sent it: its body, its signature and
     the units marked since. One of another shape is refused whole, since what
-    it lists could not be told."""
+    it lists could not be told. So is one of another model, repository or
+    ref than was asked for: its signature would be its own repository's, and
+    say nothing of this one."""
     got = got if isinstance(got, dict) else {"report": got}
     body = got.get("report")
     body = {} if body is None else body
@@ -141,6 +144,9 @@ def as_reported(got: Any) -> tuple[dict[str, Any], str, set[str]]:
             isinstance(units, list) and all(isinstance(u, dict) and str(
                 u.get("unit_token", "")).isascii() for u in units) for units in unseen.values()):
         raise LocationsError("the server's answer is not a report this version reads")
+    for what, asked in (("model_id", model_id), ("repo", repo), ("ref", ref)):
+        if str(body.get(what) or "") != asked:
+            raise LocationsError(f"the server's answer is a report of another {what} than asked")
     marked = got.get("marked")
     return body, str(got.get("sigstore_bundle") or ""), {
         m for m in (marked if isinstance(marked, list) else []) if isinstance(m, str)}
@@ -302,6 +308,13 @@ def agent_line(name: str, env: dict[str, str] | None = None) -> tuple[str, str]:
 
 _OID_SOURCE_REPO_URI = "1.3.6.1.4.1.57264.1.12"
 _OID_SOURCE_REPO_DIGEST = "1.3.6.1.4.1.57264.1.13"
+_OID_SOURCE_REPO_REF = "1.3.6.1.4.1.57264.1.14"
+
+
+def same_ref(signed: str, said: str) -> bool:
+    """Whether a certificate's ref is the one a report names. GitLab names a
+    branch or a tag to its jobs without the ``refs/`` it certifies."""
+    return bool(said) and signed in (said, f"refs/heads/{said}", f"refs/tags/{said}")
 
 
 def _extension(cert: Any, oid: str) -> str:
@@ -328,7 +341,7 @@ def signature_problem(bundle_json: str, body: dict[str, Any], verifier: Any = No
     """Why a report's signature is not CI's for it, or ``""``: the bundle
     verifies against the Sigstore trust root, under the seen report's own
     predicate type, over exactly this body, by a CI identity of the body's
-    own repository at its own commit."""
+    own repository at its own commit, on its own ref."""
     from sigstore.models import Bundle  # noqa: PLC0415
     from sigstore.verify import policy  # noqa: PLC0415
 
@@ -359,10 +372,13 @@ def signature_problem(bundle_json: str, body: dict[str, Any], verifier: Any = No
         return "signed at another commit"
     if _repo_of(_extension(cert, _OID_SOURCE_REPO_URI)) != str(body.get("repo", "")).lower():
         return "signed by another repository"
+    if not same_ref(_extension(cert, _OID_SOURCE_REPO_REF), str(body.get("ref", ""))):
+        return "signed on another branch"
     return ""
 
 
 __all__ = ["AGENTS_FILE", "Agent", "LocationsError", "agent_line", "as_reported",
            "associated_data",
-           "load_agent_key", "open_sealed", "padded_size", "parse_roster", "roster_line", "seal",
+           "load_agent_key", "open_sealed", "padded_size", "parse_roster", "roster_line",
+           "same_ref", "seal",
            "signature_problem", "unit_order"]

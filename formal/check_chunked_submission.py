@@ -128,7 +128,10 @@ def _results(sizes) -> tuple[list, list]:
     records = {r["id"]: r for r in R.attestation_assertion_records(assertions)}
     results = []
     for i, s in enumerate(sizes, start=1):
-        bare = {"assertion_id": f"a{i:02d}", "tier": 1, "result": "pass", "details": ""}
+        # The time and the commit every row is signed with are part of its
+        # size: the runner writes its own, of the same length.
+        bare = {"assertion_id": f"a{i:02d}", "tier": 1, "result": "pass", "details": "",
+                "signed_at": "2026-01-01T00:00:00.000000+00:00", "commit": ""}
         base = R.payload_cost(bare, records[bare["assertion_id"]])
         result = {**bare, "details": "x" * (s * SCALE - base)}
         assert R.payload_cost(result, records[result["assertion_id"]]) == s * SCALE

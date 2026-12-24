@@ -21,7 +21,7 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
-from .approvals import SERVER_PARAMS, tie_problem
+from .approvals import approved_params, tie_problem
 
 #: The most a signed statement's rows may unpack to.
 MAX_ROWS_BYTES = 64 * 1024 * 1024
@@ -73,8 +73,7 @@ def rows(predicate: Any) -> tuple[list, list]:
 def _content(a: dict) -> tuple:
     params = a.get("params") if isinstance(a.get("params"), dict) else {}
     return (a.get("type"), a.get("description") or "",
-            json.dumps({k: v for k, v in params.items() if k not in SERVER_PARAMS},
-                       sort_keys=True))
+            json.dumps(approved_params(params), sort_keys=True))
 
 
 def check(pkg: Any, predicates: Iterable[Any]) -> Optional[Report]:

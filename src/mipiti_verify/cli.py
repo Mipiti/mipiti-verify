@@ -2102,7 +2102,7 @@ def _seen_open(root, model_id: str, ref: str | None, allow_unsigned: bool, outpu
                    "this server does not track the code a model has seen.", err=True)
         return 1
     try:
-        body, signature, marked = as_reported(got)
+        body, signature, marked = as_reported(got, model_id=model_id, repo=repo, ref=ref)
     except LocationsError as e:
         click.echo(f"Error: {e}", err=True)
         return 1

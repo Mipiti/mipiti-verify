@@ -156,6 +156,17 @@ def test_a_run_key_the_server_made_is_refused_before_it_is_used_or_passed_on():
         _open(rows, body, ALICE)
 
 
+def test_a_key_put_beside_a_genuine_one_keeps_nobody_from_opening_the_run():
+    rows, body = _sealed()
+    alice, ctx = _reader("alice", ALICE), body["context"]
+    genuine, = body["locks"]
+    planted = [lock(b"\x01" * 32, alice, ctx), lock(b"short", alice, ctx),
+               {**genuine, "wrapped_key": "AAAA"}, {**genuine, "type": "later-v2"}]
+    for bad in planted:
+        for locks in ([bad, genuine], [genuine, bad]):
+            assert _open(rows, {**body, "locks": locks}, ALICE) == {"reasoning": "first"}
+
+
 def _flipped(text):
     raw = bytearray(base64.b64decode(text))
     raw[-1] ^= 1
@@ -186,7 +197,7 @@ def test_a_shared_result_opens_with_its_signature_and_no_other():
     ctx = body["context"]
     run_key = open_run_key(body["locks"], ALICE, ctx, rows[0]["original"]["commitment"])
     locks = [*body["locks"], share(run_key, ctx, [("a0", 2)], _reader("bob", BOB, True))]
-    keys, signature = shared_keys(locks, BOB, ctx)
+    (keys, signature), = shared_keys(locks, BOB, ctx)
     assert set(keys) == {("a0", 2)}
     text = open_text(keys[("a0", 2)], ctx, rows[0], body["originals"][0]["ciphertext"])
     inner = json.loads(open_signature(signature, ctx, rows[0], body["signature"]))

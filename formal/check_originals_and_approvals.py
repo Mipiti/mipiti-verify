@@ -20,7 +20,15 @@ ciphertexts and signatures, and the code's answer must be the module's:
   approved what, and who is listed;
 - **file**: ``evidence_ties.check`` over what a run signed, whether the check
   ran, and where the package files it. A signature that is not the reader's
-  own CI's gives it no statement to read, as in ``mipiti-verify audit``.
+  own CI's gives it no statement to read, as in ``mipiti-verify audit``;
+- **reuse**: ``Runner._own_verdict`` over a served verdict, its fingerprint
+  and what the runner asks about, each part of the answer changed in turn;
+- **report**: ``seen_locations.as_reported`` and ``signature_problem`` over a
+  report's signer, the ref its certificate names, what its body says and what
+  was asked for.
+
+A genuine run is also opened with every set of other keys locked to the same
+reader, before the genuine one and after it (``GenuineShown``).
 
 Then regressions of the code, each of which must be caught.
 
@@ -54,9 +62,13 @@ from mipiti_verify import evidence_ties as E  # noqa: E402
 from mipiti_verify import originals as O  # noqa: E402
 from mipiti_verify import privacy_cli as P  # noqa: E402
 from mipiti_verify import reading as R  # noqa: E402
+from mipiti_verify import runner as N  # noqa: E402
+from mipiti_verify import seen_locations as S  # noqa: E402
+from mipiti_verify.code_refs import PathKey, PathKeys  # noqa: E402
 from mipiti_verify.customer_dsse_signer import _bundle, build_statement_bytes  # noqa: E402
 from mipiti_verify.customer_dsse_verifier import key_fingerprint  # noqa: E402
 from mipiti_verify.runner import compute_content_hash  # noqa: E402
+from mipiti_verify.sigstore_signer import SEEN_PREDICATE_TYPE, seen_content_hash  # noqa: E402
 
 OWN, EVE, NO_ONE = "own", "eve", "no_one"
 MAKERS, RUNS = (OWN, EVE, NO_ONE), ("r1", "r2")
@@ -65,7 +77,8 @@ GENUINE = (OWN, ASKED, WANTED)
 RUN_KEYS = tuple(itertools.product(MAKERS, RUNS))
 REPO = {OWN: "https://github.com/acme/app", EVE: "https://github.com/eve/app"}
 #: TLC's distinct states at each view's constants.
-STATES = {"read": 273_312, "prove": 1200, "give": 27, "admit": 98_304, "file": 2624}
+STATES = {"read": 273_312, "prove": 1200, "give": 27, "admit": 98_304, "file": 2624,
+          "reuse": 24_576, "report": 192}
 
 
 # --- the module, transcribed -----------------------------------------------------------
@@ -127,8 +140,9 @@ def check_space():
 
 
 def runs(c):
-    work, _added, by, over, listed = c
-    return by in listed and over == work
+    work, added, by, over, listed = c
+    # Parameters 1 name a target, a text the server holds.
+    return by in listed and over == work and (not added or work[2] == 1)
 
 
 def filing_space():
@@ -143,6 +157,30 @@ def filing_space():
 def confirms(f):
     at, held, by, ran, row, said, _given, _approved = f
     return by == OWN and ran and row == held and said == at
+
+
+ANSWERS = tuple(itertools.product((0, 1), repeat=3))
+
+
+def verdict_states():
+    """How many states the module holds: what CI reached is the module's
+    ground truth, which no code sees."""
+    reached = 2 ** len(ANSWERS)
+    return len(ANSWERS) ** 2 * (reached + reached // 2)
+
+
+def reuses(by, over, now):
+    return by == OWN and over == now
+
+
+def report_space():
+    """``(by, on, repo, ref, model, want_ref, want_model)``."""
+    return itertools.product(MAKERS, (0, 1), (OWN, EVE), *[(0, 1)] * 4)
+
+
+def opens(r):
+    by, on, repo, ref, model, want_ref, want_model = r
+    return by == repo == OWN and on == ref == want_ref and model == want_model
 
 
 # --- the world the code is given -------------------------------------------------------
@@ -266,14 +304,13 @@ class Verifier:
 def _certificates():
     from sigstore.models import Bundle
 
-    from mipiti_verify import seen_locations as S
-
     def load(text):
         held = json.loads(text)
         return types.SimpleNamespace(signing_certificate=held, payload=held["payload"].encode())
 
     def extension(cert, oid):
-        return REPO[cert["by"]] if oid == S._OID_SOURCE_REPO_URI else cert["commit"]
+        return {S._OID_SOURCE_REPO_URI: REPO[cert["by"]],
+                S._OID_SOURCE_REPO_REF: cert.get("ref", "")}.get(oid, cert["commit"])
 
     with patch.object(Bundle, "from_json", load), patch.object(S, "_extension", extension):
         yield
@@ -409,7 +446,8 @@ _APPROVALS: dict = {}
 
 def _work(work, added=0):
     model, type_, params, description = work
-    held = {"name": f"f{params}", **({"target_content": "served"} if added else {})}
+    held = {**({"target": "feature_description"} if params else {"name": "f"}),
+            **({"target_content": "served"} if added else {})}
     return f"m{model}", ("function_exists", "class_exists")[type_], held, f"d{description}"
 
 
@@ -471,13 +509,79 @@ def check_file():
             yield f"file {f}: confirmed={got}, the module {confirms(f)}"
 
 
+def check_among():
+    """The genuine run, with every set of other keys locked to its reader."""
+    for via, n, first in itertools.product(("run", "share"), range(len(RUN_KEYS) + 1),
+                                           (True, False)):
+        served = (OWN, ASKED, (OWN, ASKED), GENUINE, via, (OWN, ASKED), GENUINE)
+        body = sealed(served, GENUINE_INNER, "dsse")
+        for others in itertools.combinations(RUN_KEYS, n):
+            planted = [locked(via, k) for k in others]
+            locks = planted + body["locks"] if first else body["locks"] + planted
+            got = R.open_sealed_run({**body, "locks": locks}, READER, **_asked("dsse"))
+            if [o.original for o in got] != [text_of(GENUINE).original]:
+                yield f"among {via} {others} first={first}: not shown"
+
+
+PATH_KEYS = {OWN: PathKeys((PathKey(b"\x01" * 64),)), NO_ONE: PathKeys((PathKey(b"\x02" * 64),))}
+#: The answer 0 and, for each part of one, the answer 1 that differs in it.
+SAID = [(("pass", 3, "why"), other) for other in
+        (("fail", 3, "why"), ("pass", 5, "why"), ("pass", 3, "why not"))]
+
+
+def check_reuse():
+    runner = object.__new__(N.Runner)
+    runner.checkout = types.SimpleNamespace(keys=PATH_KEYS[OWN])
+    for by, over, now, said in itertools.product((OWN, NO_ONE), ANSWERS, ANSWERS, SAID):
+        evidence, check, answer = over
+        # Made by the code at hand, as the run that reached it would.
+        digest = N._verdict_digest(f"sha256:{evidence}", f"a{check}", *said[answer])
+        prints = [PATH_KEYS[by].fingerprint(digest)]
+        if by == NO_ONE:
+            # Whoever has no key can still hash what is served.
+            prints += [digest, ""]
+        status, n, text = said[now[2]]
+        for held in prints:
+            got = runner._own_verdict(
+                {"status": status, "consistency_n": n, "reasoning": text, "evidence_hash": held},
+                f"a{now[1]}", f"sha256:{now[0]}")
+            if got != reuses(by, over, now):
+                yield (f"reuse {by} over={over} now={now} {said[1]}: reused={got}, the module "
+                       f"{reuses(by, over, now)}")
+
+
+REFS = ("refs/heads/main", "refs/pull/7/merge")
+
+
+def check_report():
+    for r in report_space():
+        by, on, repo, ref, model, want_ref, want_model = r
+        body = {"model_id": f"m{model}", "repo": REPO[repo].split("://")[1], "ref": REFS[ref],
+                "commit": "c" * 40, "unseen": {}}
+        payload = json.dumps({"predicateType": SEEN_PREDICATE_TYPE, "subject": [
+            {"digest": {"sha256": seen_content_hash(body).split(":", 1)[1]}}]})
+        bundle = json.dumps({"by": by, "commit": "c" * 40, "ref": REFS[on], "payload": payload})
+        try:
+            got_body, signature, _ = S.as_reported(
+                {"report": body, "sigstore_bundle": bundle}, model_id=f"m{want_model}",
+                repo=REPO[OWN].split("://")[1], ref=REFS[want_ref])
+            got = S.signature_problem(signature, got_body, Verifier()) == ""
+        except S.LocationsError:
+            got = False
+        if got != opens(r):
+            yield f"report {r}: opened={got}, the module {opens(r)}"
+
+
 def problems():
     for route in ("dsse", "sigstore"):
         yield from check_read(route)
         yield from check_prove(route)
+    yield from check_among()
     yield from check_give()
     yield from check_admit()
     yield from check_file()
+    yield from check_reuse()
+    yield from check_report()
 
 
 # --- regressions -----------------------------------------------------------------------
@@ -532,8 +636,43 @@ def _uncompared(part):
     return tie_problem
 
 
+def _unfilled(params):
+    """Leaves out what the server filled in whether or not a target is named."""
+    return {k: v for k, v in (params or {}).items() if k not in A.SERVER_PARAMS}
+
+
 def _anyone(approval, approvers, *work, _real=A.problem):
     return _real(approval, list(LISTED.values()), *work)
+
+
+def _first_only(locks, private, scope, *, _real=O._mine):
+    return _real(locks, private, scope)[:1]
+
+
+def _less(part):
+    """A fingerprint that leaves one part of a verdict out."""
+    def digest(*parts, _real=N._verdict_digest):
+        held = list(parts)
+        held[part] = type(held[part])()
+        return _real(*held)
+    return digest
+
+
+class _Any(str):
+    """A repository told from no other."""
+
+    def __ne__(self, other):
+        return False
+
+    __hash__ = str.__hash__
+
+
+def _unasked(part):
+    """Takes the body's own word for one part of what was asked."""
+    def as_reported(got, _real=S.as_reported, **asked):
+        body = got["report"]
+        return _real(got, **{**asked, part: body[part]})
+    return as_reported
 
 
 #: What a regression replaces, and the check that must catch it.
@@ -559,12 +698,25 @@ REGRESSIONS = {
     "description_not_signed": (A, "signed_bytes", _without(3), check_admit),
     "subject_not_signed": (A, "signed_bytes", _without(4), check_admit),
     "text_not_signed": (A, "signed_bytes", _without(5), check_admit),
+    "added_anywhere": (A, "approved_params", _unfilled, check_admit),
     "added_is_signed": (A, "SERVER_PARAMS", frozenset(), check_admit),
     "not_run_counts": (E, "_RAN", frozenset({"pass", "fail", "skipped"}), check_file),
     "another_check_counts": (E, "_content", lambda a: (), check_file),
     "subject_not_compared": (E, "tie_problem", _uncompared("approved as evidence for"),
                              check_file),
     "text_not_compared": (E, "tie_problem", _uncompared("changed since"), check_file),
+    "first_lock_only": (O, "_mine", _first_only, check_among),
+    "print_unkeyed": (N, "FINGERPRINT_PREFIX", "", check_reuse),
+    "evidence_not_in_print": (N, "_verdict_digest", _less(0), check_reuse),
+    "check_not_in_print": (N, "_verdict_digest", _less(1), check_reuse),
+    "status_not_in_print": (N, "_verdict_digest", _less(2), check_reuse),
+    "count_not_in_print": (N, "_verdict_digest", _less(3), check_reuse),
+    "words_not_in_print": (N, "_verdict_digest", _less(4), check_reuse),
+    "report_signer_unchecked": (S, "_repo_of", _Any, check_report),
+    "report_ref_uncertified": (S, "same_ref", lambda signed, said: True, check_report),
+    "report_repo_not_asked": (S, "as_reported", _unasked("repo"), check_report),
+    "report_ref_not_asked": (S, "as_reported", _unasked("ref"), check_report),
+    "report_model_not_asked": (S, "as_reported", _unasked("model_id"), check_report),
 }
 
 
@@ -575,7 +727,8 @@ def main() -> int:
         "prove": sum(1 for _ in statement_space(("a", "b"))) * len(texts(("a", "b"))),
         "give": 3 * len(STANDINGS) ** 2,
         "admit": sum(1 for _ in check_space()),
-        "file": sum(1 for _ in filing_space())}
+        "file": sum(1 for _ in filing_space()),
+        "reuse": verdict_states(), "report": sum(1 for _ in report_space())}
     found = [f"the {view} view has {n} states here, {STATES[view]} in the module"
              for view, n in counts.items() if n != STATES[view]]
     caught = 0
@@ -593,7 +746,7 @@ def main() -> int:
     for p in found[:40]:
         print("  " + p)
     if not found:
-        print("READING, GIVING ACCESS, APPROVALS AND FILING ARE THE MODULE")
+        print("READING, GIVING ACCESS, APPROVALS, FILING, REUSE AND REPORTS ARE THE MODULE")
     return 1 if found else 0
 
 

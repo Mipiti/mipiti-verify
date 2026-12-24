@@ -20,6 +20,8 @@ from mipiti_verify.tier2 import (
     resolved_model,
 )
 
+from ._stored_verdict import keyed, stored
+
 
 def test_a_run_naming_no_model_is_asked_with_the_provider_default():
     assert resolved_model("openai", None) == DEFAULT_MODELS["openai"]
@@ -117,9 +119,9 @@ def _verify(tmp_path, monkeypatch, model, cached=None):
 
     (tmp_path / "svc.py").write_text(
         "import os\n\n\ndef _guard():\n    return check()\n", encoding="utf-8")
-    runner = Runner(client=MagicMock(), project_root=str(tmp_path),
-                    tier2_provider="openai", tier2_model=model, repo="acme/widgets",
-                    tier2_consistency_n=1)
+    runner = keyed(Runner(client=MagicMock(), project_root=str(tmp_path),
+                          tier2_provider="openai", tier2_model=model, repo="acme/widgets",
+                          tier2_consistency_n=1))
     asked = []
 
     def fake_get_provider(name, model=None, **kw):
@@ -166,13 +168,10 @@ def test_a_verdict_the_earlier_default_gave_is_judged_again(tmp_path, monkeypatc
     # The same inputs, keyed as the earlier releases keyed a default's verdict.
     earlier = real(*args[:5], "", **kwargs)
     assert earlier != current
-    stored = {"status": "pass", "reasoning": "", "consistency_n": 1}
 
-    reused, asked = _verify(tmp_path, monkeypatch, None,
-                            cached=dict(stored, evidence_hash=current))
+    reused, asked = _verify(tmp_path, monkeypatch, None, cached=stored(current, n=1))
     assert reused["reviewer"] == "cache" and asked == []
-    rejudged, asked = _verify(tmp_path, monkeypatch, None,
-                              cached=dict(stored, evidence_hash=earlier))
+    rejudged, asked = _verify(tmp_path, monkeypatch, None, cached=stored(earlier, n=1))
     assert rejudged["reviewer"] != "cache" and asked == [DEFAULT_MODELS["openai"]]
 
 

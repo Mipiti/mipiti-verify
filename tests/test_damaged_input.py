@@ -388,13 +388,13 @@ def test_a_reports_signature(monkeypatch):
 
     from mipiti_verify.sigstore_signer import SEEN_PREDICATE_TYPE, seen_content_hash
 
-    body = {"commit": "c", "repo": "github.com/a/b"}
+    body = {"commit": "c", "repo": "github.com/a/b", "ref": "refs/heads/x"}
     statement = {"predicateType": SEEN_PREDICATE_TYPE, "subject": [
         {"digest": {"sha256": seen_content_hash(body).split(":")[1]}}]}
     monkeypatch.setattr(Bundle, "from_json", lambda text: types.SimpleNamespace(
         text=text, signing_certificate=None))
     monkeypatch.setattr(seen_locations, "_extension", lambda cert, oid: {
-        "12": "https://github.com/a/b", "13": "c"}[oid[-2:]])
+        "12": "https://github.com/a/b", "13": "c", "14": "refs/heads/x"}[oid[-2:]])
     verifier = types.SimpleNamespace(verify_dsse=lambda bundle, policy: ("", bundle.text.encode()))
 
     def problem(s, body=body):
@@ -428,3 +428,9 @@ def test_a_standing_report(monkeypatch, tmp_path, capsys, output):
     assert read(whole) == 0
     assert "a.py" in capsys.readouterr().out
     answered(damaged(whole), read)
+    # A report of anything else than was asked for is refused, whoever signed it.
+    for what, other in (("repo", "theirs"), ("ref", "refs/heads/y"), ("model_id", "m2")):
+        capsys.readouterr()
+        assert read({**whole, "report": {**body, what: other}}) == 1
+        said = capsys.readouterr()
+        assert f"another {what}" in said.err and "a.py" not in said.out

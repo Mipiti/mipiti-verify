@@ -221,15 +221,20 @@ def _mine(locks: Iterable[dict[str, Any]], private: mlkem.MLKEM1024PrivateKey,
 def open_run_key(locks: Iterable[dict[str, Any]], private: mlkem.MLKEM1024PrivateKey,
                  ctx: dict[str, Any], committed: str) -> bytes:
     """The run key, checked against the commitment a signed result names: a
-    key the server put there is refused, never read with or passed on."""
-    entries = _mine(locks, private, "run")
-    if not entries:
-        raise OriginalsError("this key is not among the run's readers: ask someone who can "
+    key someone else put there is refused, never read with or passed on, and
+    keeps no genuine one beside it from opening the run."""
+    problem = OriginalsError("this key is not among the run's readers: ask someone who can "
                              "open it to run 'mipiti-verify readers add'")
-    run_key = _unlock(entries[0], private, ctx, "run")
-    if len(run_key) != 32 or not _same(commitment(run_key, ctx), committed):
-        raise OriginalsError("the run's key is not the one its signed results name")
-    return run_key
+    for entry in _mine(locks, private, "run"):
+        try:
+            run_key = _unlock(entry, private, ctx, "run")
+        except OriginalsError as e:
+            problem = e
+            continue
+        if len(run_key) == 32 and _same(commitment(run_key, ctx), committed):
+            return run_key
+        problem = OriginalsError("the run's key is not the one its signed results name")
+    raise problem
 
 
 # --- what CI signs of a text -----------------------------------------------------
@@ -406,25 +411,26 @@ def share(run_key: bytes, ctx: dict[str, Any], results: list[tuple[str, int]],
 
 
 def shared_keys(locks: Iterable[dict[str, Any]], private: mlkem.MLKEM1024PrivateKey,
-                ctx: dict[str, Any]) -> tuple[dict[tuple[str, int], bytes], bytes]:
-    """The keys of the results shared with this reader, by result, and the
-    inner signature's. Each time results were shared is a locked key of its
-    own. A key the server made opens nothing the signed rows name."""
-    entries = _mine(locks, private, "results")
-    if not entries:
-        raise OriginalsError("nothing of this run was shared with this key")
-    found: dict[tuple[str, int], bytes] = {}
-    signature = b""
-    for entry in entries:
-        opened = _unlock(entry, private, ctx, "results")
+                ctx: dict[str, Any]) -> list[tuple[dict[tuple[str, int], bytes], bytes]]:
+    """What was shared with this reader, each time it was: the keys of the
+    results, by result, and the inner signature's. Kept apart, because one
+    someone else put there opens nothing the signed rows name and must not
+    stand in for a genuine one."""
+    problem = OriginalsError("nothing of this run was shared with this key")
+    found = []
+    for entry in _mine(locks, private, "results"):
         try:
-            held = json.loads(opened)
-            for aid, tier, key in held["results"]:
-                found.setdefault((str(aid), int(tier)), _unb64(key, "a key"))
-            signature = signature or _unb64(held["signature"], "a key")
-        except (ValueError, KeyError, TypeError, RecursionError) as e:
-            raise OriginalsError("altered: the shared keys cannot be read") from e
-    return found, signature
+            held = json.loads(_unlock(entry, private, ctx, "results"))
+            found.append(({(str(aid), int(tier)): _unb64(key, "a key")
+                           for aid, tier, key in held["results"]},
+                          _unb64(held["signature"], "a key")))
+        except OriginalsError as e:
+            problem = e
+        except (ValueError, KeyError, TypeError, RecursionError):
+            problem = OriginalsError("altered: the shared keys cannot be read")
+    if not found:
+        raise problem
+    return found
 
 
 __all__ = ["LOCK_TYPE", "MAX_ORIGINAL", "MAX_READERS", "OriginalsError", "PREDICATE_TYPE",

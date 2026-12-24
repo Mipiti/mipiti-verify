@@ -12,6 +12,7 @@ import json
 import re
 import subprocess
 import sys
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
 import httpx
@@ -115,6 +116,9 @@ class Server:
                 for b in self.runs if b.get("originals")]
             if request.url.params["bodies"] == "false":
                 sealed = [{k: v for k, v in s.items() if k != "originals"} for s in sealed]
+            # A lock stands unless a test says it does not.
+            sealed = [{**s, "locks": [{"stands": True, **e} for e in s["locks"]]}
+                      for s in sealed]
             at = int(request.url.params.get("cursor") or 0)
             more = at + 1 < len(sealed)
             return httpx.Response(200, json={"runs": sealed[at:at + 1],
@@ -570,11 +574,16 @@ def test_a_rotated_key_restates_the_fingerprint_and_asks_the_judge_nothing(repo,
     judge = Judge("YES\nThe comparison is constant time.")
     _ci(repo, judge)
     first = _rows(server, 2)["a1"]
-    field = "tier2_evidence_hash" if first.get("tier2_evidence_hash") else "evidence_hash"
+    field = "tier2_evidence_hash"
     assert first[field].startswith("hk1:") and "restates" not in first
-    server.assertions["a1"]["tier2_cached"] = {
-        "evidence_hash": first[field], "status": first["result"],
-        "reasoning": first["reasoning"], "consistency_n": 10, "original": first["original"]}
+
+    def keep(row):
+        # As the platform keeps a verdict: the text is the row's details.
+        server.assertions["a1"]["tier2_cached"] = {
+            "evidence_hash": row[field], "status": row["result"], "reasoning": row["details"],
+            "consistency_n": row["tier2_consistency_n"], "original": row["original"]}
+
+    keep(first)
     _cli(repo, "path-key", "rotate")
     server.runs.clear()
     asked = len(judge.shown)
@@ -584,6 +593,24 @@ def test_a_rotated_key_restates_the_fingerprint_and_asks_the_judge_nothing(repo,
     assert len(judge.shown) == asked and again["reviewer"] == "cache"
     assert again["restates"] == first[field] != again[field]
     assert again["original"] == first["original"]
+    # Reused, kept as it was sent and reused again: the same answer each time.
+    assert again["details"] == first["details"]
+    keep(again)
+    server.runs.clear()
+    _ci(repo, judge)
+    third = _rows(server, 2)["a1"]
+    assert len(judge.shown) == asked and third["reviewer"] == "cache"
+    assert third[field] == again[field] and "restates" not in third
+
+
+def test_every_row_says_when_and_at_which_commit_it_was_signed(repo, server, monkeypatch):
+    _protected(repo)
+    monkeypatch.setenv("SOURCE_REVISION", "r77")
+    _ci(repo, Judge("YES\nIt is."))
+    rows = [r for b in server.runs for r in b["results"]]
+    assert len(rows) == 4 and {r["commit"] for r in rows} == {"r77"}
+    for r in rows:
+        assert datetime.fromisoformat(r["signed_at"]).utcoffset() == timedelta(0)
 
 
 def _fetched(repo, monkeypatch):
@@ -797,6 +824,11 @@ def test_a_reader_added_later_and_one_shared_with(judged, server, origin, monkey
     # Added whole, from the repository's reviewed file.
     monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "home"))
     origin(line + "\n")
+    assert "1 more" in _cli(judged, "readers", "add", "bob", "m1", *trusted)
+    assert "0 more" in _cli(judged, "readers", "add", "bob", "m1", *trusted)
+    # One the server does not hold to stand keeps nobody from giving access.
+    sealed, = (b["originals"] for b in server.runs if b.get("originals"))
+    sealed["locks"][-1]["stands"] = False
     assert "1 more" in _cli(judged, "readers", "add", "bob", "m1", *trusted)
     assert "0 more" in _cli(judged, "readers", "add", "bob", "m1", *trusted)
     assert json.dumps([b["originals"]["originals"] for b in server.runs

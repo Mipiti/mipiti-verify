@@ -679,8 +679,11 @@ class _Opening:
         scope = "results" if chosen else "run"
         for sealed in map(as_served, self.client.sealed_runs(model_id, self.repo, bodies=False)):
             ctx = sealed["context"]
+            # ``stands``: the server would store no other beside it for this
+            # caller. A key it holds from a CI job alone keeps no person from
+            # adding theirs.
             if not chosen and any(e.get("key_id") == reader.key_id and e.get("scope") == scope
-                                  for e in sealed["locks"]):
+                                  and e.get("stands") is True for e in sealed["locks"]):
                 continue
             try:
                 rows = signed_rows(sealed["run"], ctx, repo=self.repo,

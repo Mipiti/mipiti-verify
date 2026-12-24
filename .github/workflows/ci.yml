@@ -321,7 +321,9 @@ jobs:
           expect_violation() {  # cfg module property label
             local out rc
             out=$(tlc -config "$1" "$2" 2>&1); rc=$?
-            if echo "$out" | grep -q "Invariant $3 is violated"; then
+            # The second is how TLC says it of a property that reads no
+            # variable, which it evaluates before exploring anything.
+            if echo "$out" | grep -qE "Invariant $3 is violated|invariant of $3 is equal to FALSE"; then
               echo "  $4: $3 violated, as it must be"; return 0
             fi
             if echo "$out" | grep -q "Model checking completed. No error has been found"; then
@@ -365,11 +367,13 @@ jobs:
           done
           echo "--- TLC: OriginalsAndApprovals (what a reader is shown, who is given access, what CI runs, what evidence is for) ---"
           for view in \
-            "originals_read signer_unchecked:OnlyAskedDecrypted run_unchecked:OnlyAskedDecrypted hash_unchecked:OnlyAskedDecrypted commitment_unchecked:OnlyRunKeyPassedOn no_signature_binds:ShownIsSigned none:WitSharedShown none:WitForgedOpens" \
+            "originals_read signer_unchecked:OnlyAskedDecrypted run_unchecked:OnlyAskedDecrypted hash_unchecked:OnlyAskedDecrypted commitment_unchecked:OnlyRunKeyPassedOn no_signature_binds:ShownIsSigned first_lock_only:GenuineShown none:WitSharedShown none:WitForgedOpens" \
             "originals_prove inner_unchecked:ProvenAlone inner_signer_unchecked:ProvenAlone inner_run_unchecked:ProvenAlone inner_result_unchecked:ProvenAlone inner_text_unchecked:ProvenAlone" \
             "originals_give seal_results_only:OnlyListedGiven add_results_only:OnlyListedGiven list_from_working_tree:OnlyListedGiven share_unlisted:OnlyListedGiven none:WitResultsOnly" \
-            "approvals_admit unapproved_runs:OnlyApprovedRuns approver_unlisted:OnlyApprovedRuns model_not_signed:OnlyApprovedRuns type_not_signed:OnlyApprovedRuns params_not_signed:OnlyApprovedRuns description_not_signed:OnlyApprovedRuns subject_not_signed:OnlyApprovedRuns text_not_signed:OnlyApprovedRuns added_is_signed:AddedDecidesNothing none:WitRuns none:WitRemoved" \
-            "approvals_file row_signer_unchecked:ConfirmedAsApproved not_run_counts:ConfirmedAsApproved another_check_counts:ConfirmedAsApproved subject_not_compared:ConfirmedAsApproved text_not_compared:ConfirmedAsApproved none:WitConfirmed none:WitMoved"; do
+            "approvals_admit unapproved_runs:OnlyApprovedRuns approver_unlisted:OnlyApprovedRuns model_not_signed:OnlyApprovedRuns type_not_signed:OnlyApprovedRuns params_not_signed:OnlyApprovedRuns description_not_signed:OnlyApprovedRuns subject_not_signed:OnlyApprovedRuns text_not_signed:OnlyApprovedRuns added_anywhere:AddedOnlyToTargets added_is_signed:AddedDecidesNothing none:WitRuns none:WitFilledIn none:WitRemoved" \
+            "approvals_file row_signer_unchecked:ConfirmedAsApproved not_run_counts:ConfirmedAsApproved another_check_counts:ConfirmedAsApproved subject_not_compared:ConfirmedAsApproved text_not_compared:ConfirmedAsApproved none:WitConfirmed none:WitMoved" \
+            "verdict_reuse print_unkeyed:OnlyReachedReused evidence_not_in_print:OnlyReachedReused check_not_in_print:OnlyReachedReused answer_not_in_print:OnlyReachedReused none:WitReused none:WitJudgedAgain" \
+            "report_open report_signer_unchecked:OnlyAskedReportOpened report_ref_uncertified:OnlyAskedReportOpened report_repo_not_asked:OnlyAskedReportOpened report_ref_not_asked:OnlyAskedReportOpened report_model_not_asked:OnlyAskedReportOpened none:WitOpened"; do
             cfg=${view%% *}
             tlc -config "$cfg.cfg" OriginalsAndApprovals.tla
             for pair in ${view#* }; do

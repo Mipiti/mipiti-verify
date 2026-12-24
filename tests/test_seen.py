@@ -879,6 +879,30 @@ def test_signature_problem_refuses_what_is_not_cis_report():
     assert L.signature_problem("not a bundle", {}).startswith("the signature does not verify")
 
 
+@pytest.mark.parametrize("part, said, why", [
+    ("commit", "d" * 40, "another commit"), ("repo", "github.com/a/c", "another repository"),
+    ("ref", "refs/heads/main", "another branch"), ("ref", "", "another branch"),
+    ("ref", "y", "another branch"), ("ref", "x", ""), ("ref", "refs/heads/x", "")])
+def test_a_report_is_cis_only_for_the_commit_repository_and_ref_certified(
+        monkeypatch, part, said, why):
+    from types import SimpleNamespace
+
+    from sigstore.models import Bundle
+
+    from mipiti_verify.sigstore_signer import SEEN_PREDICATE_TYPE, seen_content_hash
+
+    body = {"commit": "c" * 40, "repo": "github.com/a/b", "ref": "refs/heads/x", part: said}
+    payload = json.dumps({"predicateType": SEEN_PREDICATE_TYPE, "subject": [
+        {"digest": {"sha256": seen_content_hash(body).split(":")[1]}}]}).encode()
+    monkeypatch.setattr(Bundle, "from_json", lambda text: SimpleNamespace(
+        signing_certificate=None))
+    monkeypatch.setattr(L, "_extension", lambda cert, oid: {
+        "12": "https://github.com/a/b", "13": "c" * 40, "14": "refs/heads/x"}[oid[-2:]])
+    verifier = SimpleNamespace(verify_dsse=lambda bundle, policy: ("", payload))
+    got = L.signature_problem("signed", body, verifier)
+    assert (why in got) if why else got == ""
+
+
 @pytest.mark.parametrize("length", [1, 127, 128, 255, 256, 300])
 def test_a_certificates_text_is_read_whole_whatever_its_length(length):
     """A repository's address of 128 bytes or more is encoded with a longer

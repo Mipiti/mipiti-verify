@@ -230,6 +230,20 @@ def test_the_run_reports_every_span_and_counts_them(tmp_path):
                    "refused": 1, "unverifiable": 0, "unchecked": 0, "unconfirmed": ["Q2"]}
 
 
+def test_an_id_served_for_two_spans_is_reported_for_neither(tmp_path):
+    root, keys = _repo(tmp_path), PathKeys((PathKey(b"k" * 64),))
+
+    def served(sid, lines):
+        return {"span_id": sid, "cite": keys.seal_cite(
+            {"path": "src/auth.py", "lines": lines, "digest": digest_lines(CITED)})}
+
+    notes = []
+    got = cs.check_sealed(root, [served("a", "3-5"), served("b", "3-5"), served("b", "1-3")],
+                          keys, notes)
+    assert got == [{"span_id": "a", "status": "unchanged"}]
+    assert len(notes) == 1 and "more than once" in notes[0] and notes[0].endswith(": b")
+
+
 def _signing_runner(tmp_path, monkeypatch, sign):
     from mipiti_verify.runner import Runner
 

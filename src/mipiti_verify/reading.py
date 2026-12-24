@@ -265,19 +265,49 @@ def open_sealed_run(sealed: dict[str, Any], private: Any, *, repo: str, pinned: 
         return [Opened(aid, tier, commit, problem=str(e))
                 for aid, tier in sorted(held) or [("", 0)]]
     run_key: bytes | None = None
-    shared: dict[tuple[str, int], bytes] = {}
-    signed_with = b""
+    shared: list[tuple[dict[tuple[str, int], bytes], bytes]] = []
     try:
         run_key, why = run_key_of(sealed, rows, private), ""
-        signed_with = signature_key(run_key, ctx)
     except OriginalsError as e:
         why = str(e)
         try:
-            shared, signed_with = shared_keys(sealed["locks"], private, ctx)
+            shared = shared_keys(sealed["locks"], private, ctx)
             why = "this result was not shared with this key"
         except OriginalsError as e2:
             why = why if "nothing of this run" in str(e2) else str(e2)
+
+    def keys_for(aid: str, tier: int) -> list[tuple[bytes, bytes]]:
+        """The keys this reader may open a result with, each beside the one
+        its signature opens with."""
+        if run_key:
+            return [(result_key(run_key, ctx, aid, tier), signature_key(run_key, ctx))]
+        return [(held[(aid, tier)], signs) for held, signs in shared if (aid, tier) in held]
+
+    # One signature for the seal, verified once: every row names the same.
     inner: dict[str, Any] | OriginalsError | None = None
+
+    def opened(row: dict[str, Any], ciphertext: Any) -> dict[str, Any]:
+        nonlocal inner
+        aid, tier = row["assertion_id"], row["tier"]
+        problem = OriginalsError(why)
+        for key, signs in keys_for(aid, tier):
+            try:
+                text = open_text(key, ctx, row, ciphertext)
+                if inner is None:
+                    signature = open_signature(signs, ctx, row, sealed.get("signature"))
+                    try:
+                        inner = inner_statement(signature, ctx, repo=repo, pinned=pinned,
+                                                verifier=verifier)
+                    except OriginalsError as e:
+                        inner = e
+                if isinstance(inner, OriginalsError):
+                    raise inner
+                check_text(inner, ctx, aid, tier, text)
+                return text.original
+            except OriginalsError as e:
+                problem = e
+        raise problem
+
     out = []
     for row in rows:
         named = row.get("original")
@@ -290,22 +320,7 @@ def open_sealed_run(sealed: dict[str, Any], private: Any, *, repo: str, pinned: 
         try:
             if ciphertext is None:
                 raise OriginalsError("the server did not serve this original")
-            key = result_key(run_key, ctx, aid, tier) if run_key else shared.get((aid, tier))
-            if key is None:
-                raise OriginalsError(why)
-            text = open_text(key, ctx, row, ciphertext)
-            if inner is None:
-                # One signature for the seal: every row names the same.
-                try:
-                    inner = inner_statement(
-                        open_signature(signed_with, ctx, row, sealed.get("signature")), ctx,
-                        repo=repo, pinned=pinned, verifier=verifier)
-                except OriginalsError as e:
-                    inner = e
-            if isinstance(inner, OriginalsError):
-                raise inner
-            check_text(inner, ctx, aid, tier, text)
-            got.original = text.original
+            got.original = opened(row, ciphertext)
         except OriginalsError as e:
             got.problem = str(e)
     out += [Opened(aid, tier, commit, problem="altered: no signed result names this original")

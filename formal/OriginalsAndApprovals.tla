@@ -6,7 +6,7 @@
 (* reader's public key. It holds no signing key of the repository's CI, no *)
 (* reader's private key and no approver's key.                             *)
 (*                                                                         *)
-(* Five views, each its own specification over one variable:               *)
+(* Seven views, each its own specification over one variable:              *)
 (*                                                                         *)
 (*  - read: one result's original as `reading.open_sealed_run` opens it:   *)
 (*    the outer signature over the run's rows, the run key it commits to   *)
@@ -18,7 +18,11 @@
 (*    `readers add`, `share`);                                             *)
 (*  - admit: whether CI runs a check it is served (`Checkout.admit`);      *)
 (*  - file: whether an audit says evidence is filed as it was approved     *)
-(*    (`evidence_ties.check`, `approvals.tie_problem`).                    *)
+(*    (`evidence_ties.check`, `approvals.tie_problem`);                    *)
+(*  - reuse: whether CI takes a verdict the server kept instead of judging *)
+(*    again (`Runner._own_verdict`);                                       *)
+(*  - report: whether a report of the code a model has not seen is opened  *)
+(*    as CI's (`seen_locations.as_reported`, `signature_problem`).         *)
 (*                                                                         *)
 (* Who made a thing is the ground truth (`by`); what it says it is of (a   *)
 (* run, a result) is written by its maker. A signature verifies under a    *)
@@ -44,6 +48,7 @@ CONSTANTS
     Approvers,  \* the keys approvals are made with
     Values,     \* what a field of a check may say
     Unset,      \* what the server adds to a check, where it adds nothing
+    Targets,    \* the parameters that name a text the server holds
     Mutant
 
 ASSUME Domain ==
@@ -105,6 +110,12 @@ Proves(i, t) ==
 
 Shows(s, i) == Decrypts(s) /\ Proves(i, s.cipher)
 
+\* A reader may be served several keys locked to them: the genuine one and
+\* any others, which a server, or anyone CI's credential reaches, may add.
+\* The keys tried, where the others come first or last.
+Tried(others, first, genuine) ==
+    IF M("first_lock_only") /\ first /\ others # {} THEN others ELSE others \cup {genuine}
+
 (***************************************************************************)
 (* Giving access. A repository's list has a line for whole runs, one for   *)
 (* shared results only, or none, in the version that was reviewed (the     *)
@@ -125,8 +136,9 @@ Gives(g) ==
 (***************************************************************************)
 (* Admitting a check. Its work is the model, type, parameters and          *)
 (* description, and what its approval says it is evidence for: a subject   *)
-(* and that subject's text. `added` is what the server says beside it: the *)
-(* parameters it fills in, and where it files the check now.               *)
+(* and that subject's text. `added` is what the server fills in: the text  *)
+(* a target names. A check that names none reads the repository's own      *)
+(* files, and a text added to it would be judged in their place.           *)
 (***************************************************************************)
 Fields == {"model", "type", "params", "description", "subject", "text"}
 Work == [Fields -> Values]
@@ -140,6 +152,7 @@ Runs_(c) ==
     \/ M("unapproved_runs")
     \/ /\ c.by \in c.listed \/ (M("approver_unlisted") /\ c.by \in Approvers)
        /\ \A f \in Fields : c.work[f] = c.over[f] \/ M(NotSigned[f])
+       /\ c.added = Unset \/ c.work.params \in Targets \/ M("added_anywhere")
        /\ M("added_is_signed") => c.added = Unset
 
 (***************************************************************************)
@@ -164,10 +177,42 @@ Confirms(f) ==
     /\ f.said.text = f.at.text \/ M("text_not_compared")
 
 (***************************************************************************)
+(* Reusing a verdict. CI asks about a check over the evidence it has now.  *)
+(* The server serves an answer it says CI reached, with a fingerprint `by` *)
+(* made over `over`: CI alone holds the key that makes one, and makes one  *)
+(* only over an answer it reached. `reached` is the ground truth.          *)
+(***************************************************************************)
+Answers == [evidence : Values, check : Values, said : Values]
+VerdictSpace ==
+    {v \in [by : {Own, NoOne}, over : Answers, now : Answers, reached : SUBSET Answers] :
+        v.by = Own => v.over \in v.reached}
+\* `now` is the evidence and the check at hand, and the answer as served.
+Reuses(v) ==
+    /\ v.by = Own \/ M("print_unkeyed")
+    /\ v.over.evidence = v.now.evidence \/ M("evidence_not_in_print")
+    /\ v.over.check = v.now.check \/ M("check_not_in_print")
+    /\ v.over.said = v.now.said \/ M("answer_not_in_print")
+
+(***************************************************************************)
+(* Opening a report. A reader asks for the report of their repository on a *)
+(* ref, for a model. The body served says which repository, ref and model  *)
+(* it is of; whoever signed it wrote that. The certificate says what is    *)
+(* true: whose CI signed (`by`) and on which ref it ran (`on`).            *)
+(***************************************************************************)
+ReportSpace == [by : Makers, on : Values, repo : Signers, ref : Values, model : Values,
+                wantRef : Values, wantModel : Values]
+Opens(r) ==
+    /\ r.by = r.repo \/ (M("report_signer_unchecked") /\ r.by \in Signers)
+    /\ r.on = r.ref \/ M("report_ref_uncertified")
+    /\ r.repo = Own \/ M("report_repo_not_asked")
+    /\ r.ref = r.wantRef \/ M("report_ref_not_asked")
+    /\ r.model = r.wantModel \/ M("report_model_not_asked")
+
+(***************************************************************************)
 (* The specifications: no step changes what was received.                  *)
 (***************************************************************************)
-VARIABLES served, inner, text, grant, check, filing
-vars == <<served, inner, text, grant, check, filing>>
+VARIABLES served, inner, text, grant, check, filing, verdict, report
+vars == <<served, inner, text, grant, check, filing, verdict, report>>
 
 GenuineServed == [outBy |-> Own, outRun |-> Asked, commit |-> [by |-> Own, run |-> Asked],
                   named |-> Genuine, via |-> "run", key |-> [by |-> Own, run |-> Asked],
@@ -180,21 +225,36 @@ UnsetTie == [subject |-> Unset, text |-> Unset]
 DefaultFiling == [at |-> UnsetTie, held |-> Unset, by |-> Own, ran |-> TRUE, row |-> Unset,
                   said |-> UnsetTie, given |-> UnsetTie, approved |-> Unset]
 
+UnsetAnswer == [evidence |-> Unset, check |-> Unset, said |-> Unset]
+DefaultVerdict == [by |-> NoOne, over |-> UnsetAnswer, now |-> UnsetAnswer, reached |-> {}]
+DefaultReport == [by |-> Own, on |-> Unset, repo |-> Own, ref |-> Unset, model |-> Unset,
+                  wantRef |-> Unset, wantModel |-> Unset]
+NoVerdictNorReport == verdict = DefaultVerdict /\ report = DefaultReport
+NothingRead == served = GenuineServed /\ inner = GenuineInner /\ text = Genuine
+
 Init_read ==
     /\ served \in ServedSpace /\ inner \in StatementSpace /\ text = served.cipher
     /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing = DefaultFiling
+    /\ NoVerdictNorReport
 Init_prove ==
     /\ served = GenuineServed /\ inner \in StatementSpace /\ text \in Texts
     /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing = DefaultFiling
+    /\ NoVerdictNorReport
 Init_give ==
-    /\ served = GenuineServed /\ inner = GenuineInner /\ text = Genuine
+    /\ NothingRead /\ NoVerdictNorReport
     /\ grant \in Grants /\ check = DefaultCheck /\ filing = DefaultFiling
 Init_admit ==
-    /\ served = GenuineServed /\ inner = GenuineInner /\ text = Genuine
+    /\ NothingRead /\ NoVerdictNorReport
     /\ grant = DefaultGrant /\ check \in Checks /\ filing = DefaultFiling
 Init_file ==
-    /\ served = GenuineServed /\ inner = GenuineInner /\ text = Genuine
+    /\ NothingRead /\ NoVerdictNorReport
     /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing \in FilingSpace
+Init_reuse ==
+    /\ NothingRead /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing = DefaultFiling
+    /\ verdict \in VerdictSpace /\ report = DefaultReport
+Init_report ==
+    /\ NothingRead /\ grant = DefaultGrant /\ check = DefaultCheck /\ filing = DefaultFiling
+    /\ verdict = DefaultVerdict /\ report \in ReportSpace
 Next == UNCHANGED vars
 
 Spec_read  == Init_read  /\ [][Next]_vars
@@ -202,10 +262,13 @@ Spec_prove == Init_prove /\ [][Next]_vars
 Spec_give  == Init_give  /\ [][Next]_vars
 Spec_admit == Init_admit /\ [][Next]_vars
 Spec_file  == Init_file  /\ [][Next]_vars
+Spec_reuse == Init_reuse /\ [][Next]_vars
+Spec_report == Init_report /\ [][Next]_vars
 
 TypeOK ==
     /\ served \in ServedSpace /\ inner \in StatementSpace /\ text \in Texts
     /\ grant \in Grants /\ check \in Checks /\ filing \in FilingSpace
+    /\ verdict \in VerdictSpace /\ report \in ReportSpace
 
 (***************************************************************************)
 (* Properties.                                                             *)
@@ -220,8 +283,12 @@ ProvenAlone == Proves(inner, text) => text = Genuine
 \* What is shown is the text the reader's own CI signed. Either signature
 \* gives it: only with neither bound to the signer is it lost.
 ShownIsSigned == Shows(served, inner) => served.cipher = Genuine
-\* What CI made is shown.
-GenuineShown == Shows(GenuineServed, GenuineInner)
+\* What CI made is shown, by the run's key or a shared result's, whatever
+\* other keys were locked to the same reader, before it or after.
+GenuineShown ==
+    \A others \in SUBSET RunKeys, first \in BOOLEAN, via \in {"run", "share"} :
+        \E k \in Tried(others, first, [by |-> Own, run |-> Asked]) :
+            Shows([GenuineServed EXCEPT !.via = via, !.key = k], GenuineInner)
 
 \* Whoever is given a whole run is listed for whole runs where it was
 \* reviewed; whoever is shown chosen results is listed there, either way.
@@ -232,14 +299,28 @@ OnlyListedGiven ==
 \* CI runs only the work a key the repository lists approved, all of it.
 OnlyApprovedRuns ==
     Runs_(check) => check.by \in check.listed /\ check.over = check.work
-\* What the server adds decides nothing.
+\* The server adds a text only to a check whose approver named that text.
+AddedOnlyToTargets ==
+    Runs_(check) /\ check.added # Unset => check.over.params \in Targets
+\* There, what it adds decides nothing about whether the check runs.
 AddedDecidesNothing ==
-    \A v \in Values : Runs_(check) = Runs_([check EXCEPT !.added = v])
+    check.work.params \in Targets =>
+        \A v \in Values : Runs_(check) = Runs_([check EXCEPT !.added = v])
 
 \* Evidence said to be filed as it was approved is that check, approved for
 \* that subject with the text the subject has now.
 ConfirmedAsApproved ==
     Confirms(filing) => filing.given = filing.at /\ filing.approved = filing.held
+
+\* A verdict taken without judging again is one CI reached: that answer, for
+\* that check, over that evidence.
+OnlyReachedReused == Reuses(verdict) => verdict.now \in verdict.reached
+
+\* A report opened as CI's was made by the reader's own repository's CI, on
+\* the ref they asked about, for the model they asked about.
+OnlyAskedReportOpened ==
+    Opens(report) => /\ report.by = Own /\ report.on = report.wantRef
+                     /\ report.model = report.wantModel
 
 (***************************************************************************)
 (* Witnesses: each must be reachable (TLC finds it violated).              *)
@@ -253,6 +334,8 @@ WitForgedOpens == ~(served.cipher.by = NoOne /\ served.key.by = NoOne
 WitResultsOnly == ~(Gives(grant) /\ grant.reviewed = "results")
 \* An approved check runs.
 WitRuns == ~Runs_(check)
+\* An approved check the server filled in runs.
+WitFilledIn == ~(Runs_(check) /\ check.added # Unset)
 \* A check approved by a key since removed does not run.
 WitRemoved == ~(check.by \in Approvers /\ check.over = check.work /\ ~Runs_(check))
 \* Evidence is confirmed; and evidence that ran as approved, moved to another
@@ -260,4 +343,10 @@ WitRemoved == ~(check.by \in Approvers /\ check.over = check.work /\ ~Runs_(chec
 WitConfirmed == ~Confirms(filing)
 WitMoved == ~(filing.by = Own /\ filing.ran /\ filing.row = filing.held
               /\ filing.given.subject # filing.at.subject)
+\* A verdict is reused; and one CI reached is judged again once the evidence
+\* moves.
+WitReused == ~Reuses(verdict)
+WitJudgedAgain == ~(verdict.by = Own /\ verdict.over.evidence # verdict.now.evidence)
+\* A report is opened.
+WitOpened == ~Opens(report)
 =============================================================================

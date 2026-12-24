@@ -8,6 +8,7 @@ import os
 import re
 import platform
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from . import outbound
 from .checkout import Checkout
 from .client import MipitiClient
-from .code_refs import RefError
+from .code_refs import FINGERPRINT_PREFIX, RefError
 from .customer_dsse_signer import load_private_key
 from .customer_dsse_signer import sign_originals_statement as sign_own_originals
 from .customer_dsse_signer import (
@@ -1179,7 +1180,15 @@ class Runner:
         and attestation over exactly its own assertions and results; returns
         the run id of each. A submission the platform refuses stops the rest:
         the results already submitted stand, and the next run submits every
-        result again."""
+        result again.
+
+        Every row says when it was signed and at which commit. A workspace
+        key's signature covers the rows alone, and an earlier run's rows are
+        as genuine as this one's: by these the platform takes neither an
+        older run after a newer one nor a run said to be of another commit."""
+        signed_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        for row in results:
+            row.update(signed_at=signed_at, commit=str(pipeline.get("commit_sha") or ""))
         chunks = result_chunks(assertions, results)
         if self.verbose and len(chunks) > 1:
             console.print(f"  [dim]Tier {tier}: {len(results)} results in "
@@ -1511,6 +1520,10 @@ class Runner:
         if row["reviewer"] == "cache" and isinstance(original, dict):
             row["original"] = {f: str(original.get(f) or "")
                                for f in ("seal", "commitment", "sha256", "signature_sha256")}
+        if row.get("tier2_evidence_hash"):
+            row["tier2_evidence_hash"] = _verdict_digest(
+                row["tier2_evidence_hash"], a_id, row["result"],
+                row.get("tier2_consistency_n", 0), row["details"])
         for field in ("evidence_hash", "tier2_evidence_hash"):
             if not row.get(field):
                 continue
@@ -1561,12 +1574,19 @@ class Runner:
             return {"status": "fail", "details": f"Verifier error: {e}",
                     "details_sent": f"Verifier error: {outbound.error(e)}"}
 
-    def _same_evidence(self, held: Any, digest: str) -> bool:
-        """Whether a stored verdict's fingerprint is of this evidence. One
-        kept from before fingerprints were keyed is compared as it is."""
-        held = str(held or "")
-        return held == digest or (bool(held) and held.startswith("hk1:")
-                                  and self.checkout.keys.same_fingerprint(held, digest))
+    def _own_verdict(self, cached: Any, a_id: str, ev_hash: str) -> bool:
+        """Whether a stored verdict is one this repository's CI reached for
+        this assertion over this evidence, exactly as it is served. The server
+        keeps it, and holds no key that makes its fingerprint: a verdict it
+        made or changed, or one of another assertion, is judged anew."""
+        if not isinstance(cached, dict) or cached.get("status") not in _REUSABLE_TIER2_STATUSES:
+            return False
+        held, n = cached.get("evidence_hash"), cached.get("consistency_n")
+        if not isinstance(held, str) or not held.startswith(FINGERPRINT_PREFIX) \
+                or type(n) is not int:
+            return False
+        return self.checkout.keys.same_fingerprint(held, _verdict_digest(
+            ev_hash, a_id, cached["status"], n, str(cached.get("reasoning") or "")))
 
     def _verify_tier2(self, assertion: dict,
                       shown: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1626,7 +1646,7 @@ class Runner:
         # No truncation — content must match what Tier 1 verified via
         # resolve_content(). If it exceeds the provider's context window,
         # the provider will fail naturally with an informative error.
-        if not source_file and params.get("target_content"):
+        if not source_file and params.get("target") and params.get("target_content"):
             # The mechanical tier evaluates its predicate over the
             # SCOPED region of the target content — the same
             # ``scope_start`` / ``scope_end`` slice it applies to a
@@ -1952,16 +1972,14 @@ class Runner:
             cached = assertion.get("tier2_cached") if isinstance(assertion, dict) else None
             a_id = str(assertion.get("id", "")) if isinstance(assertion, dict) else ""
             if (
-                isinstance(cached, dict)
-                and self._same_evidence(cached.get("evidence_hash"), ev_hash)
-                and cached.get("status") in _REUSABLE_TIER2_STATUSES
+                self._own_verdict(cached, a_id, ev_hash)
                 # A verdict earned over at least as many judgments as this run
                 # asks for already clears the bar being asked about, so a run
                 # wanting less scrutiny reuses it rather than re-judging at a
                 # weaker one. A run wanting MORE gets what it paid for: judged
                 # again at the higher count, and the stored verdict replaced
                 # with that answer whatever it turns out to be.
-                and int(cached.get("consistency_n", 0) or 0) >= self.tier2_consistency_n
+                and cached["consistency_n"] >= self.tier2_consistency_n
                 # An operator can name an assertion to judge again. It is the
                 # one route past a stored verdict without the evidence changing,
                 # and deliberately per-assertion: a blanket form would sit in a
@@ -1972,10 +1990,12 @@ class Runner:
                 reused = {
                     "status": cached["status"],
                     "details": "Reused the stored tier-2 verdict; the evidence is unchanged.",
-                    "reasoning": str(cached.get("reasoning", "")),
+                    # What the server keeps stays the verdict's own text.
+                    "details_sent": str(cached.get("reasoning") or ""),
+                    "reasoning": str(cached.get("reasoning") or ""),
                     "reviewer": "cache",
                     "tier2_evidence_hash": ev_hash,
-                    "tier2_consistency_n": int(cached.get("consistency_n", 0) or 0),
+                    "tier2_consistency_n": cached["consistency_n"],
                 }
                 if cached["status"] == "skipped":
                     # A stored `skipped` is only ever an undecided verdict
@@ -2298,6 +2318,14 @@ def _tier2_evidence_hash(a_type, a_params, source_code, subject_kind, provider_n
     }
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _verdict_digest(ev_hash: str, a_id: str, status: str, consistency_n: int, text: str) -> str:
+    """What a tier-2 verdict's fingerprint is made over: the evidence, and the
+    whole answer as it is sent."""
+    import hashlib
+    said = json.dumps([ev_hash, a_id, status, consistency_n, text], separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(said.encode("ascii")).hexdigest()
 
 
 def _result_row(a_id: str, a_type: str, tier: int, result: dict) -> dict:

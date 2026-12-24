@@ -24,6 +24,7 @@ from mipiti_verify.originals import (
     Reader,
     Seal,
     context,
+    lock,
     share,
 )
 from mipiti_verify.runner import compute_content_hash
@@ -194,6 +195,18 @@ def test_someone_not_listed_opens_only_what_was_shared(sigstore):
     first, second = _open(sealed, sigstore(), BOB)
     assert first.original is None and "not shared" in first.problem
     assert second.original["reasoning"] == "second"
+    # A key of nothing, or one that says it opens the same result, put beside
+    # it keeps no result shut.
+    ctx, bob = sealed["context"], _reader("bob", BOB)
+    genuine = sealed["locks"].pop()
+    planted = [share(b"\x01" * 32, ctx, [("a1", 2)], bob),
+               lock(b"[]", bob, ctx, "results"),
+               {**genuine, "wrapped_key": "AAAA"}]
+    for bad in planted:
+        for shared in ([bad, genuine], [genuine, bad]):
+            _, second = _open({**sealed, "locks": [*sealed["locks"], *shared]}, sigstore(), BOB)
+            assert second.original["reasoning"] == "second", second.problem
+        _refused({**sealed, "locks": [*sealed["locks"], bad]}, sigstore(), "", key=BOB)
 
 
 def test_a_run_signed_with_a_workspace_key_needs_the_readers_own_copy_of_it(tmp_path):

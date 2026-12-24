@@ -25,9 +25,21 @@ BY DEF StatementSpace, Statements, Proves, Genuine
 
 LEMMA GenuineLemma ==
     /\ GenuineServed \in ServedSpace /\ GenuineInner \in StatementSpace
-    /\ Genuine \in Texts /\ Shows(GenuineServed, GenuineInner)
+    /\ Genuine \in Texts
 BY Domain DEF GenuineServed, GenuineInner, Genuine, ServedSpace, Served, StatementSpace,
-              Statements, Texts, RunKeys, Makers, Shows, Decrypts, Trusted, RunKeyOK, Proves
+              Statements, Texts, RunKeys, Makers
+
+LEMMA GenuineShownLemma == GenuineShown
+<1> DEFINE G == [by |-> Own, run |-> Asked]
+<1> SUFFICES ASSUME NEW others \in SUBSET RunKeys, NEW first \in BOOLEAN,
+                    NEW via \in {"run", "share"}
+             PROVE \E k \in Tried(others, first, G) :
+                       Shows([GenuineServed EXCEPT !.via = via, !.key = k], GenuineInner)
+  BY DEF GenuineShown
+<1>1. G \in Tried(others, first, G) BY DEF Tried
+<1>2. Shows([GenuineServed EXCEPT !.via = via, !.key = G], GenuineInner)
+  BY DEF GenuineServed, GenuineInner, Genuine, Shows, Decrypts, Trusted, RunKeyOK, Proves
+<1> QED BY <1>1, <1>2
 
 LEMMA GivesLemma ==
     \A g \in Grants : Gives(g) =>
@@ -45,12 +57,42 @@ LEMMA AdmitLemma ==
 <1> QED BY <1>1, <1>2, <1>3
 
 LEMMA AddedLemma ==
-    \A c \in Checks, v \in Values : Runs_(c) = Runs_([c EXCEPT !.added = v])
+    \A c \in Checks : c.work.params \in Targets =>
+        \A v \in Values : Runs_(c) = Runs_([c EXCEPT !.added = v])
 BY DEF Checks, Runs_
+
+LEMMA AddedToLemma ==
+    \A c \in Checks : Runs_(c) /\ c.added # Unset => c.over.params \in Targets
+<1> SUFFICES ASSUME NEW c \in Checks, Runs_(c), c.added # Unset
+             PROVE c.over.params \in Targets
+  OBVIOUS
+<1>1. c.work.params \in Targets BY DEF Runs_
+<1> QED BY <1>1, AdmitLemma
 
 LEMMA FilingLemma ==
     \A f \in FilingSpace : Confirms(f) => f.given = f.at /\ f.approved = f.held
 BY DEF FilingSpace, Ties, Confirms
+
+LEMMA ReuseLemma ==
+    \A v \in VerdictSpace : Reuses(v) => v.now \in v.reached
+<1> SUFFICES ASSUME NEW v \in VerdictSpace, Reuses(v) PROVE v.now \in v.reached
+  OBVIOUS
+<1>1. v.over \in Answers /\ v.now \in Answers BY DEF VerdictSpace
+<1>2. v.over = v.now BY <1>1 DEF Reuses, Answers
+<1>3. v.over \in v.reached BY DEF Reuses, VerdictSpace
+<1> QED BY <1>2, <1>3
+
+LEMMA ReportLemma ==
+    \A r \in ReportSpace :
+        Opens(r) => r.by = Own /\ r.on = r.wantRef /\ r.model = r.wantModel
+BY DEF ReportSpace, Opens
+
+LEMMA DefaultServedLemma == DefaultVerdict \in VerdictSpace /\ DefaultReport \in ReportSpace
+<1>1. DefaultVerdict \in VerdictSpace
+  BY Domain DEF DefaultVerdict, UnsetAnswer, VerdictSpace, Answers
+<1>2. DefaultReport \in ReportSpace
+  BY Domain DEF DefaultReport, ReportSpace, Makers
+<1> QED BY <1>1, <1>2
 
 LEMMA DefaultLemma ==
     DefaultGrant \in Grants /\ DefaultCheck \in Checks /\ DefaultFiling \in FilingSpace
@@ -63,29 +105,36 @@ LEMMA DefaultLemma ==
 Inv ==
     /\ TypeOK
     /\ OnlyAskedDecrypted /\ OnlyRunKeyPassedOn /\ ProvenAlone /\ ShownIsSigned
-    /\ GenuineShown /\ OnlyListedGiven /\ OnlyApprovedRuns /\ AddedDecidesNothing
-    /\ ConfirmedAsApproved
+    /\ GenuineShown /\ OnlyListedGiven /\ OnlyApprovedRuns /\ AddedOnlyToTargets
+    /\ AddedDecidesNothing /\ ConfirmedAsApproved /\ OnlyReachedReused /\ OnlyAskedReportOpened
 
 LEMMA TypeGives == TypeOK => Inv
-BY DecryptsLemma, PassesOnLemma, ProvesLemma, GenuineLemma, GivesLemma, AdmitLemma, AddedLemma,
-   FilingLemma
+BY DecryptsLemma, PassesOnLemma, ProvesLemma, GenuineShownLemma, GivesLemma, AdmitLemma,
+   AddedLemma, AddedToLemma, FilingLemma, ReuseLemma, ReportLemma
    DEF Inv, TypeOK, OnlyAskedDecrypted, OnlyRunKeyPassedOn, ProvenAlone, ShownIsSigned,
-       Shows, GenuineShown, OnlyListedGiven, OnlyApprovedRuns, AddedDecidesNothing,
-       ConfirmedAsApproved
+       Shows, OnlyListedGiven, OnlyApprovedRuns, AddedOnlyToTargets,
+       AddedDecidesNothing, ConfirmedAsApproved, OnlyReachedReused, OnlyAskedReportOpened
 
 LEMMA StepLemma == TypeOK /\ [Next]_vars => TypeOK'
 BY DEF TypeOK, Next, vars
 
 LEMMA ReadInit == Init_read => TypeOK
-BY DefaultLemma DEF Init_read, TypeOK, ServedSpace, Served
+BY DefaultLemma, DefaultServedLemma DEF Init_read, NoVerdictNorReport, TypeOK, ServedSpace, Served
 LEMMA ProveInit == Init_prove => TypeOK
-BY DefaultLemma, GenuineLemma DEF Init_prove, TypeOK
+BY DefaultLemma, DefaultServedLemma, GenuineLemma DEF Init_prove, NoVerdictNorReport, TypeOK
 LEMMA GiveInit == Init_give => TypeOK
-BY DefaultLemma, GenuineLemma DEF Init_give, TypeOK
+BY DefaultLemma, DefaultServedLemma, GenuineLemma
+   DEF Init_give, NothingRead, NoVerdictNorReport, TypeOK
 LEMMA AdmitInit == Init_admit => TypeOK
-BY DefaultLemma, GenuineLemma DEF Init_admit, TypeOK
+BY DefaultLemma, DefaultServedLemma, GenuineLemma
+   DEF Init_admit, NothingRead, NoVerdictNorReport, TypeOK
 LEMMA FileInit == Init_file => TypeOK
-BY DefaultLemma, GenuineLemma DEF Init_file, TypeOK
+BY DefaultLemma, DefaultServedLemma, GenuineLemma
+   DEF Init_file, NothingRead, NoVerdictNorReport, TypeOK
+LEMMA ReuseInit == Init_reuse => TypeOK
+BY DefaultLemma, DefaultServedLemma, GenuineLemma DEF Init_reuse, NothingRead, TypeOK
+LEMMA ReportInit == Init_report => TypeOK
+BY DefaultLemma, DefaultServedLemma, GenuineLemma DEF Init_report, NothingRead, TypeOK
 
 THEOREM ReadSafety == Spec_read => []Inv
 BY ReadInit, StepLemma, TypeGives, PTL DEF Spec_read
@@ -97,4 +146,8 @@ THEOREM AdmitSafety == Spec_admit => []Inv
 BY AdmitInit, StepLemma, TypeGives, PTL DEF Spec_admit
 THEOREM FileSafety == Spec_file => []Inv
 BY FileInit, StepLemma, TypeGives, PTL DEF Spec_file
+THEOREM ReuseSafety == Spec_reuse => []Inv
+BY ReuseInit, StepLemma, TypeGives, PTL DEF Spec_reuse
+THEOREM ReportSafety == Spec_report => []Inv
+BY ReportInit, StepLemma, TypeGives, PTL DEF Spec_report
 =============================================================================

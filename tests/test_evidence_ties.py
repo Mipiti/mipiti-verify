@@ -54,9 +54,12 @@ def _said(pkg, *predicates):
 @pytest.mark.parametrize("section", ["controls", "assumptions", "functional_tests"])
 def test_evidence_filed_as_it_was_approved_is_confirmed(section):
     assert _said(_pkg(section), _signed()) == (["a1"], [], [])
-    # What the server filled in since is not a difference.
+    # A text the server filled in is a difference where no target names one.
     held = _pkg(section, params={**PARAMS, "target_content": "x"})
-    assert _said(held, _signed()) == (["a1"], [], [])
+    assert _said(held, _signed()) == ([], [], ["a1"])
+    target = {"target": "feature_description", "pattern": "x"}
+    held = _pkg(section, params={**target, "target_content": "x"})
+    assert _said(held, _signed(params=target)) == (["a1"], [], [])
 
 
 def test_evidence_moved_or_whose_control_was_reworded_is_said():

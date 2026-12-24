@@ -9,10 +9,11 @@ assertion without one.
 What is signed is the model, the type, the parameters (references encrypted,
 as they are sent), the description, and what the assertion was submitted as
 evidence for: the id of the control, assumption or functional test, and a hash
-of its text then. The parameters the server fills in by itself are left out
-(:data:`SERVER_PARAMS`): they select no file and run nothing. The repository is
-not named, since a reference opens only with the key of the repository it was
-made for.
+of its text then. An assertion about a text the server holds names it in
+``target``, and what the server then fills in (:data:`SERVER_PARAMS`) is left
+out. One that names no target is signed whole: a text added to it would be
+judged in place of the repository's own files. The repository is not named,
+since a reference opens only with the key of the repository it was made for.
 
 The approval carries what it was given for (:func:`tie_of`), so evidence filed
 elsewhere since, or under a control reworded since, is told apart
@@ -43,7 +44,8 @@ APPROVERS_FILE = ".mipiti/approvers"
 ALGORITHM = "ed25519"
 VERSION = 1
 MAX_APPROVERS = 50
-#: Parameters the server adds to an assertion it serves.
+#: Parameters the server adds to an assertion that names a ``target``, a text
+#: the server holds. Any other assertion carrying one is not as approved.
 SERVER_PARAMS = frozenset({"target_content", "target_model_version", "submitted_at_version"})
 _DOMAIN = b"mipiti assertion approval v1\0"
 
@@ -126,12 +128,20 @@ def parse_approvers(text: str | bytes | None) -> list[Approver]:
     return found
 
 
+def approved_params(params: dict[str, Any] | None) -> dict[str, Any]:
+    """The parameters an approval speaks of: all of them, less what the
+    server fills in for a ``target``."""
+    held = dict(params or {})
+    if held.get("target"):
+        held = {k: v for k, v in held.items() if k not in SERVER_PARAMS}
+    return held
+
+
 def signed_bytes(model_id: str, type_: str, params: dict[str, Any] | None,
                  description: str, tie: Tie) -> bytes:
     """The bytes an approval covers."""
-    held = {k: v for k, v in (params or {}).items() if k not in SERVER_PARAMS}
     return _DOMAIN + json.dumps(
-        {"v": VERSION, "model_id": model_id, "type": type_, "params": held,
+        {"v": VERSION, "model_id": model_id, "type": type_, "params": approved_params(params),
          "description": description or "", "for": {"id": tie.subject, "text": tie.text}},
         sort_keys=True, separators=(",", ":"), ensure_ascii=False,
         allow_nan=False).encode("utf-8")
@@ -205,5 +215,5 @@ def tie_problem(approval: Any, subject: str, text: str) -> str:
 
 
 __all__ = ["APPROVERS_FILE", "ApprovalError", "Approver", "SERVER_PARAMS", "Tie", "approve",
-           "approver_line", "parse_approvers", "problem", "signed_bytes", "text_hash",
-           "tie_of", "tie_problem"]
+           "approved_params", "approver_line", "parse_approvers", "problem", "signed_bytes",
+           "text_hash", "tie_of", "tie_problem"]

@@ -49,10 +49,20 @@ def test_anything_changed_since_is_refused(changed):
     assert "changed" in problem(approve(ALICE, *ONE), _listed(alice=ALICE), *changed)
 
 
-def test_what_the_server_fills_in_is_not_part_of_it():
-    served = (*ONE[:2], {**ONE[2], "submitted_at_version": 7, "target_content": "text",
-                         "target_model_version": 7}, ONE[3])
-    assert problem(approve(ALICE, *ONE), _listed(alice=ALICE), *served) == ""
+@pytest.mark.parametrize("name", ["submitted_at_version", "target_content",
+                                  "target_model_version"])
+def test_what_the_server_fills_in_is_left_out_only_where_a_target_is_named(name):
+    """The server holds the text a target names. Given to a check of the
+    repository's own files, it would be judged in their place."""
+    filled = (*ONE[:2], {**ONE[2], name: "text"}, ONE[3])
+    assert "changed" in problem(approve(ALICE, *ONE), _listed(alice=ALICE), *filled)
+    of_target = {"target": "feature_description", "pattern": "x"}
+    approval = approve(ALICE, *ONE[:2], of_target, *ONE[3:])
+    assert problem(approval, _listed(alice=ALICE), *ONE[:2],
+                   {**of_target, name: "text"}, ONE[3]) == ""
+    # Nor can the server name the target itself.
+    named = (*ONE[:2], {**ONE[2], "target": "feature_description", name: "text"}, ONE[3])
+    assert "changed" in problem(approve(ALICE, *ONE), _listed(alice=ALICE), *named)
 
 
 @pytest.mark.parametrize("approval", [None, "", "v1", "v2.a.b.c.d", 7, "v1....", "v1.a.b.c.d",

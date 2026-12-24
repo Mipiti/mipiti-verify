@@ -32,6 +32,7 @@ trailing whitespace stripped.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -113,14 +114,22 @@ def check_sealed(root: Path, spans: list[dict[str, Any]], keys: PathKeys,
     """The report of the spans a model holds for this repository, each served
     as ``{span_id, cite}`` with the citation encrypted. One that does not open
     with this repository's keys is another repository's, and is not reported:
-    its own run answers for it. A moved span comes back as a new citation."""
+    its own run answers for it. A moved span comes back as a new citation. An
+    id served twice names no one span, so nothing is reported under it."""
     opened: list[dict[str, Any]] = []
     cites: dict[str, dict[str, str]] = {}
     foreign = 0
+    named = Counter(str(s.get("span_id", "")) for s in spans if isinstance(s, dict))
+    twice = sorted(sid for sid, n in named.items() if n > 1)
+    if twice and notes is not None:
+        notes.append(f"{len(twice)} span id(s) were served more than once and were not "
+                     f"reported: {', '.join(twice[:5])}")
     for s in spans:
         if not isinstance(s, dict):
             continue
         sid = str(s.get("span_id", ""))
+        if named[sid] > 1:
+            continue
         try:
             held = keys.open_cite(str(s.get("cite") or ""))
         except RefError:
