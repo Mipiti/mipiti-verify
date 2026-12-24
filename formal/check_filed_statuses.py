@@ -215,6 +215,7 @@ class Checkout:
     """A repository whose CI takes the check in the tiers the run is made of."""
 
     readers: list = []
+    below = ""
 
     def __init__(self, made) -> None:
         self.made, self.tier = made, 0
@@ -269,7 +270,6 @@ def rows_of(made) -> tuple[Client, dict]:
     runner.checkout = checkout
     runner._choose_attestation = lambda **kw: ("", "")
     runner._report_cited_spans = lambda *a: {}
-    runner._resolve_component_path = lambda model_id: None
     evidence = {"evidence_hash": CONTENT[made[2]]} if made[2] != NONE else {}
 
     def judged(opened, shown):

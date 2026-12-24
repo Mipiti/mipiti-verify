@@ -6,9 +6,9 @@ files the source digest hashes, and the code a model's answers cite. A file
 the rule refuses is never opened, hashed or sent.
 
 1. **Inside its root.** The path, and what it resolves to through any link,
-   lies under the root it is taken from: the repository's root for cited code
-   and a component's directory, else the project root or that directory. A
-   file over the reader's size cap is not read.
+   lies under the root it is taken from: the repository's root for cited
+   code, else the project root. A file over the reader's size cap is not
+   read.
 2. **Not a secret-bearing file.** :data:`REFUSED` names the files that hold
    credentials by convention (``.env`` and every ``.env*`` beside it, key and
    keystore files, SSH private keys, package-registry and cloud credential

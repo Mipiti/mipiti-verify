@@ -120,7 +120,7 @@ So that no person has to be the only reader, a key can be held wrapped by your c
 
 One rule covers every file the verifier reads because the platform named it: an assertion's file, a scope's files, a glob's matches, a mechanism's file, the files the source digest hashes, and the code an answer cites (`run`, and `cite` on your machine). A file the rule refuses is never opened, hashed or sent.
 
-1. **Inside its root.** The path, and what it resolves to through any link, lies under the root it is taken from. Cited code and a component's directory are taken from the root of the repository. An assertion's files are taken from that component's directory where `--component` names one, else from the project root. A file over the reader's size cap is not read.
+1. **Inside its root.** The path, and what it resolves to through any link, lies under the root it is taken from. Cited code is taken from the root of the repository, an assertion's files from the project root your workflow sets. Nothing the platform serves moves either. A file over the reader's size cap is not read.
 2. **Not a secret-bearing file.** Matched case-insensitively against the path named and the path it resolves to, so a link cannot reach one under another name:
    - `.env*`: every one, `.env.example` and `.envrc` included, since which is a template is a judgement no rule makes, and verifying behaviour never needs one read
    - `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`
@@ -616,7 +616,7 @@ Developer keys skip result submission automatically — no `--dry-run` needed.
 | `--reverify / --no-reverify` | `--reverify` | Re-verify all assertions, not just pending. Catches regressions. |
 | `--changed-files FILE` | none | Only verify assertions referencing listed files. Use `git diff --name-only HEAD~1 > changed.txt`. Test-backed assertions are always verified regardless. |
 | `--test-file-pattern REGEX` | none | Additional repository-relative paths to treat as test files (on top of the layout heuristic), for repositories whose tests live outside the conventional layouts. |
-| `--component ID` | none | Only verify assertions for controls scoped to this component. Use when a model spans multiple repos. |
+| `--component ID` | none | Only verify assertions for controls scoped to this component. Use when a model spans multiple repos. Their paths are taken from `--project-root` all the same. |
 | `--concurrency N` | 1 | Max concurrent Tier 2 LLM calls. |
 | `--dry-run` | off | Run verifiers but don't submit results. |
 | `--output` | `text` | Output format: `text`, `json`, or `github` (GitHub Actions annotations). |

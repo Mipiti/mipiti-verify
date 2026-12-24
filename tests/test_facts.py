@@ -93,7 +93,7 @@ def test_the_facts_name_each_component_by_the_path_it_had():
     got = facts({"file": "services/api/auth.py", "scope": ["services/**"]}, components, KEYS)
     assert got == {"target_is_test": False, "in_components": {"C1": api},
                    "covers_components": {"C1": [api, True], "C2": [web, False]}}
-    # Under --component, a parameter is relative to the component's directory.
+    # A run started below the root: a parameter is relative to that directory.
     assert facts({"manifest": "auth.py", "scope": "."}, components, KEYS, API) == {
         **got, "covers_components": {"C1": [api, True], "C2": [web, False]}}
     assert facts({"name": "x"}, components, KEYS) == {}

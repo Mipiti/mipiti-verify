@@ -1489,19 +1489,7 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
         "evidence. There is deliberately no form that names every assertion: "
         "one in a CI configuration would re-judge the whole suite on every "
         "run, and a verdict settled by repetition is not settled by evidence."))
-@click.option("--component", "component_id", default=None, help="Component ID to scope verification (only verify assertions for controls in this component). Auto-detect from git remote if not specified.")
-@click.option(
-    "--component-path/--no-component-path",
-    "auto_component_path",
-    default=True,
-    help=(
-        "When --component is set, automatically resolve the component's "
-        "declared 'path' from the repository's root for monorepos (e.g., "
-        "services/auth). Pass --no-component-path where the assertions' paths "
-        "are relative to --project-root instead. "
-        "Default: on."
-    ),
-)
+@click.option("--component", "component_id", default=None, help="Verify only the assertions of this component's controls. It chooses which are verified; their paths are taken from --project-root all the same.")
 def run(
     model_id: str | None,
     run_all: bool,
@@ -1531,7 +1519,6 @@ def run(
     tier2_consistency_n: int | None,
     rejudge: tuple,
     component_id: str | None,
-    auto_component_path: bool,
     workspace_pq_signing_key_path: str | None = None,
 ) -> None:
     """Run verification against pending assertions for MODEL_ID.
@@ -1619,7 +1606,6 @@ def run(
             tier2_consistency_n=tier2_consistency_n,
             rejudge=frozenset(rejudge or ()),
             component_id=component_id,
-            auto_component_path=auto_component_path,
         )
     except ValueError as e:
         console.print(f"[red]Error:[/red] {e}")

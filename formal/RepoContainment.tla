@@ -24,19 +24,21 @@
 (* glob pattern (test_exists, tier two's source loading), a set of raw     *)
 (* matches, each refused one left out, its pattern refused when absolute   *)
 (* or climbing; a scope, a set of raw matches refused whole where one is   *)
-(* outside or listed, a file the VCS reports left out; and a component's   *)
-(* path, which moves the base every later path is taken against.          *)
+(* outside or listed, a file the VCS reports left out.                     *)
 (*                                                                         *)
-(* A cited span and a component's path are named from the repository's     *)
-(* root, every other path from the base. What CI states of a file it read  *)
-(* (whether a component holds it) names it from the repository's root too: *)
-(* ``prefix`` is the directory it states the base to be.                   *)
+(* A cited span is named from the repository's root, every other path from *)
+(* the base, the directory the repository's own workflow starts the run    *)
+(* in. A component's path is supplied with the assertions: it is compared  *)
+(* with, and moves nothing. What CI states of a file it read (whether a    *)
+(* component holds it) names it from the repository's root too: ``prefix`` *)
+(* is the directory it states the base to be.                              *)
 (*                                                                         *)
 (* Contained: every path read is inside, and so is the base. (The code     *)
 (* holds a path taken from the base to the base itself, which is less.)    *)
 (* Permitted: no path read is listed or one the VCS reports.               *)
 (* AsNamed: what is named from the repository's root is read from there.   *)
 (* StatedWhereRead: a file is stated to be where it was read.              *)
+(* StaysWhereStarted: the base is where the run was started.               *)
 (***************************************************************************)
 EXTENDS FiniteSets
 
@@ -55,14 +57,15 @@ ASSUME Inside \subseteq Paths /\ Root \in Inside /\ Listed \subseteq Paths
 VARIABLES
     resolve,    \* [base -> [raw -> resolved]]: the file system
     excluded,   \* what the VCS reports ignored or untracked ({} = no VCS)
-    base,       \* what later paths are taken against
+    base,       \* what a check's paths are taken against
+    started,    \* ghost: where the run was started
     prefix,     \* where CI states the base to be
     read,       \* every resolved path read, counted or hashed
     named,      \* ghost: <<raw, resolved>>, what was named from the root
     refused,    \* whether a request was refused
     held        \* whether a path inside the root was refused by the list or VCS
 
-vars == <<resolve, excluded, base, prefix, read, named, refused, held>>
+vars == <<resolve, excluded, base, started, prefix, read, named, refused, held>>
 
 M(name) == Mutant = name
 
@@ -70,6 +73,7 @@ TypeOK ==
     /\ resolve \in [Paths -> [Raw -> Paths]]
     /\ excluded \subseteq Paths
     /\ base \in Paths
+    /\ started \in Paths
     /\ prefix \in Paths
     /\ read \subseteq Paths
     /\ named \subseteq Raw \X Paths
@@ -80,13 +84,12 @@ Init ==
     /\ resolve \in [Paths -> [Raw -> Paths]]
     /\ excluded \in SUBSET Paths
     /\ base \in Inside
+    /\ started = base
     /\ prefix = IF M("prefix_of_root") THEN Root ELSE base
     /\ read = {} /\ named = {} /\ refused = FALSE /\ held = FALSE
 
 \* What a path of each source is taken against.
-From(src) == IF \/ src = "span" /\ ~M("span_from_base")
-                \/ src = "component" /\ ~M("component_from_base")
-             THEN Root ELSE base
+From(src) == IF src = "span" /\ ~M("span_from_base") THEN Root ELSE base
 
 \* Rule 1, the root: the resolved path is under it (the mutant named for the
 \* source: no guard).
@@ -114,7 +117,7 @@ ReadOne(src, r) ==
                /\ named' = IF src = "span" THEN named \cup {<<r, p>>} ELSE named
           ELSE /\ refused' = TRUE /\ UNCHANGED <<read, named>>
                /\ held' = (held \/ p \in Inside)
-    /\ UNCHANGED <<resolve, excluded, base, prefix>>
+    /\ UNCHANGED <<resolve, excluded, base, started, prefix>>
 
 \* A glob pattern matching ``ms``: refused when the pattern itself is
 \* absolute or climbs (``safe``); else every match kept and clear is read or
@@ -129,7 +132,7 @@ Glob(ms, safe) ==
                    x \in {y \in ms: Kept("glob_match", resolve[base][y])
                                     /\ Clear("glob", y, resolve[base][y])}}
                /\ UNCHANGED refused
-    /\ UNCHANGED <<resolve, excluded, base, prefix, named, held>>
+    /\ UNCHANGED <<resolve, excluded, base, started, prefix, named, held>>
 
 \* A scope's matches ``ms``: refused whole where one resolves outside or is
 \* listed (a claim over every file of a scope cannot leave one out); else
@@ -140,17 +143,16 @@ Scope(ms) ==
           THEN refused' = TRUE /\ UNCHANGED read
           ELSE read' = read \cup {p \in ps: p \notin excluded \/ M("vcs")}
                /\ UNCHANGED refused
-    /\ UNCHANGED <<resolve, excluded, base, prefix, named, held>>
+    /\ UNCHANGED <<resolve, excluded, base, started, prefix, named, held>>
 
-\* A component's path: the base moves to it where kept, else the run stops.
-\* CI states the base to be where the path, taken from the root, leads.
+\* A component's path arrives. The mutant ``component_moves`` takes later
+\* files from its directory, one inside the repository.
 Component(r) ==
-    LET p == resolve[From("component")][r] IN
-    /\ IF Kept("component", p)
-          THEN /\ base' = p /\ prefix' = resolve[Root][r]
-               /\ named' = named \cup {<<r, p>>} /\ UNCHANGED refused
-          ELSE refused' = TRUE /\ UNCHANGED <<base, prefix, named>>
-    /\ UNCHANGED <<resolve, excluded, read, held>>
+    LET p == resolve[Root][r] IN
+    /\ IF M("component_moves") /\ p \in Inside
+          THEN base' = p /\ prefix' = p
+          ELSE UNCHANGED <<base, prefix>>
+    /\ UNCHANGED <<resolve, excluded, started, read, named, refused, held>>
 
 Sources == {"file", "mechanism", "span", "digest"}
 
@@ -170,11 +172,11 @@ AsNamed == \A n \in named: n[2] = resolve[Root][n[1]]
 
 StatedWhereRead == prefix = base
 
+StaysWhereStarted == base = started
+
 \* Witnesses: each must be reachable (TLC finds it violated).
 \* A request that would leave the root is refused.
 WitRefused == ~refused
-\* A component moves the base, and a file is read under it.
-WitMoved == ~(base # Root /\ read # {} /\ \E n \in named: n[2] = base)
 \* A run whose base is below the root reads what is named from the root.
 WitBelow == ~(base # Root /\ \E n \in named: n[2] \in read /\ n[2] # resolve[base][n[1]])
 \* A path inside the root is refused by the list or the VCS.

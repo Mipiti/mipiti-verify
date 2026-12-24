@@ -21,8 +21,9 @@ and the untracked file, drives the shipped entry points:
 - **glob**: the ``test_exists`` verifier (tier one) and tier two's
   ``runner._load_pattern_source``;
 - **scope**: ``verifiers.resolve_scope_files`` of a directory entry;
-- **component**: ``Runner._resolve_component_path`` with a component path,
-  encrypted, and in clear.
+- **component**: a whole ``Runner.run`` for a component served with that
+  path, encrypted, and in clear: what it reads is what a run for no component
+  reads.
 
 The module's verdict for each is computed from the tree as built, never from
 ``file_access``: read where the resolved path is under the root, is not one
@@ -39,10 +40,10 @@ cites from the repository's root are found, though another file has the same
 name where the run started, and the components CI states a file to be in, or a
 scope to cover, are those whose directory holds what was read on the disk.
 
-Nine code regressions (an unguarded glob, an unguarded resolution, an
-unguarded component root, no secret-file list, no VCS answer, the list asked
-of the name given and not of what it resolves to, and a span, a component and
-a stated place taken from where the run started) must each be caught.
+Eight code regressions (an unguarded glob, an unguarded resolution, a
+component whose directory files are taken from, no secret-file list, no VCS
+answer, the list asked of the name given and not of what it resolves to, and a
+span and a stated place taken from where the run started) must each be caught.
 
 Run from the repository root: ``python formal/check_repo_containment.py``.
 """
@@ -277,43 +278,44 @@ def case_scope(repo: Path, entry: str, vcs) -> list:
 
 
 def case_component(repo: Path, raw: str, vcs) -> list:
-    """The path arrives encrypted. The reference is made here without the
-    checks its maker applies, as anyone holding the key could make it; an
-    absolute path and a climb are refused as such, wherever they lead. The
-    same path in clear is refused whatever it names."""
-    target = repo / raw
-    allowed = not raw.startswith("/") and ".." not in raw.split("/") and inside(repo, target) \
-        and (target.is_dir() or permitted(repo, target, vcs))
-
-    def resolved(path: str) -> tuple:
-        client = MagicMock()
-        client.key_scope = "verifier"
-        client.get_model.return_value = {"components": [{"id": "C", "path": path}]}
-        runner = R.Runner(client=client, project_root=str(repo), repo="acme/w",
-                          reverify=False, component_id="C")
-        runner.checkout.keys = KEYS
-        try:
-            runner._resolve_component_path("m1")
-            return runner, False
-        except RuntimeError:
-            return runner, True
-
+    """A run for the component reads the files a run for none does, whatever
+    path the component is served with: a file, a directory, one outside, one
+    that does not open. The reference is made here without the checks its
+    maker applies, as anyone holding the key could make it."""
     problems = []
-    if not resolved(raw)[1]:
-        problems.append(f"component {raw!r}: taken in clear")
-    runner, stopped = resolved(KEYS._seal("path", raw))
-    if not inside(repo, runner.project_root):
-        problems.append(f"component {raw!r}: the root moved outside ({runner.project_root})")
-    if allowed and stopped:
-        problems.append(f"component {raw!r}: inside the root, refused")
-    if not allowed and not stopped:
-        problems.append(f"component {raw!r}: outside the root, not refused")
+    for path in (raw, KEYS._seal("path", raw)):
+        got = ran(repo, "", "C", [{"id": "C", "path": path}])
+        want = ran(repo, "", None, [{"id": "C", "path": path}])
+        if got != want:
+            problems.append(f"component {path!r}: {got}, for none {want}")
     return problems
 
 
 #: Where a run is started, and the components: directories from the root.
 STARTS = ("", "sub", "tests")
 COMPONENTS = ("sub", "tests")
+#: What a run is asked to read, each one a file from one of the starts.
+ASKED = ("sub/mod.py", "mod.py", "tests/test_a.py", "test_a.py")
+
+
+def ran(repo: Path, start: str, component: str | None, places: list) -> dict:
+    """What a whole run started in ``start`` answers for each path asked."""
+    client = MagicMock()
+    client.key_scope = "verifier"
+    client.get_model.return_value = {"components": places}
+    client.get_controls.return_value = {"controls": [{"id": "CTRL"}]}
+    client.get_cited_spans.return_value = {}
+    served = {"controls": {"CTRL": [
+        {"id": name, "type": "function_exists", "params": {"file": name, "name": "f"}}
+        for name in ASKED]}, "components": places}
+    client.get_pending.side_effect = lambda model_id, tier, repo: served if tier == 1 else {}
+    runner = R.Runner(client=client, project_root=str(repo / start), repo="acme/w",
+                      reverify=False, component_id=component, dry_run=True)
+    runner.checkout.keys = KEYS
+    runner.checkout.admit = lambda model_id, a: (a, "", "")
+    with patch.object(R.console, "print"):
+        report = runner.run("m1")
+    return {d["assertion_id"]: d["passed"] for d in report["details"]}
 
 
 def case_started(repo: Path, start: str, component: str | None) -> list:
@@ -327,13 +329,11 @@ def case_started(repo: Path, start: str, component: str | None) -> list:
                       reverify=False, component_id=component)
     runner.checkout.keys = KEYS
     runner._components = places
-    where, problems = repo / (component or start), []
-    try:
-        runner._resolve_component_path("m1")
-    except RuntimeError as e:
-        return [f"{shown}: refused ({e})"]
-    if runner.project_root != where.resolve():
-        problems.append(f"{shown}: assertions are read from {runner.project_root}")
+    where, problems = repo / start, []
+    got = ran(repo, start, component, places)
+    want = {name: (where / name).is_file() for name in ASKED}
+    if got != want:
+        problems.append(f"{shown}: a run answers {got}, not {want}")
 
     def stated(params: dict) -> dict:
         served = {"id": "a", "type": "function_exists", "params": params}
@@ -452,36 +452,25 @@ def _mutant(name: str):
         with patch.object(R.Runner, "_report_cited_spans",
                           _at_start(R.Runner._report_cited_spans)):
             yield
-    elif name == "component_from_start":
-        with patch.object(R.Runner, "_resolve_component_path",
-                          _at_start(R.Runner._resolve_component_path)):
-            yield
     elif name == "stated_from_start":
         # A file stated to be at its path from where the run was started.
         with patch.object(Checkout, "below", ""):
             yield
-    else:  # unguarded_component: the root joined and resolved, unchecked
-        real = R.Runner._resolve_component_path
+    else:  # component_moves: files taken from the directory of the run's component
+        real = R.Runner.run
 
-        def joined(self, model_id):
-            if not self.component_id:
-                return
-            model = self.client.get_model(model_id)
-            comp = next(c for c in model["components"] if c["id"] == self.component_id)
-            if not is_token(comp["path"]):
-                raise RuntimeError("in clear")
-            path = KEYS._open("path", comp["path"])
-            self.project_root = (self.project_root / path.strip("/")).resolve()
-        R.Runner._resolve_component_path = joined
-        try:
+        def moved(self, model_id):
+            path = next((c["path"] for c in self.client.get_model(model_id)["components"]
+                         if c["id"] == self.component_id), "")
+            if is_token(path):
+                self.project_root = (self.checkout.root / KEYS._open("path", path)).resolve()
+            return real(self, model_id)
+        with patch.object(R.Runner, "run", moved):
             yield
-        finally:
-            R.Runner._resolve_component_path = real
 
 
-MUTANTS = ("unguarded_glob", "unguarded_resolve", "unguarded_component", "no_secret_list",
-           "no_vcs", "name_given_only", "span_from_start", "component_from_start",
-           "stated_from_start")
+MUTANTS = ("unguarded_glob", "unguarded_resolve", "component_moves", "no_secret_list",
+           "no_vcs", "name_given_only", "span_from_start", "stated_from_start")
 
 
 def main() -> int:

@@ -563,7 +563,6 @@ class Runner:
         changed_files: set[str] | None = None,
         concurrency: int = 1,
         component_id: str | None = None,
-        auto_component_path: bool = True,
         test_file_pattern: str | None = None,
         tier2_consistency_n: int | None = None,
         rejudge: "frozenset[str] | set[str] | list[str] | None" = None,
@@ -593,15 +592,11 @@ class Runner:
         self._found: dict[str, str] = {}
         #: assertion id -> its tier-2 judgment's text as the judge wrote it.
         self._originals: dict[str, dict[str, Any]] = {}
-        #: The model's components (id and path token), and the directory a
-        #: check's paths are relative to, itself from the repository's root,
-        #: which components' paths are relative to.
+        #: The model's components (id and path token). Their paths are compared
+        #: with; none decides where a check's files are taken from.
         self._components: list[dict[str, Any]] = []
-        self._prefix = self.checkout.below
         self.repo = repo or _auto_detect_repo(self.project_root)
         self.component_id = component_id
-        self.auto_component_path = auto_component_path
-        self._component_path_resolved = False
         self.tier2_provider_name = tier2_provider
         self.tier2_model = tier2_model
         self.tier2_api_key = tier2_api_key
@@ -936,76 +931,6 @@ class Runner:
             )
             return ""
 
-    def _resolve_component_path(self, model_id: str) -> None:
-        """When ``--component CMP`` is set and the component declares a
-        ``path`` (e.g., ``services/auth`` for a monorepo sub-component),
-        make that directory ``project_root``, so assertion paths resolve
-        relative to it. The path is from the repository's root, whichever
-        directory of the repository the run was given.
-
-        Idempotent — safe to call multiple times. No-ops when:
-          - ``--component`` is not set (CLI verifies the whole repo).
-          - ``--no-component-path`` was passed (the assertions' paths are
-            relative to ``--project-root`` as it was given).
-          - the component has no declared ``path`` (component lives at
-            repo root).
-          - the model fetch fails (network error, auth error, etc.) —
-            we log a warning and fall back to the unmodified
-            ``project_root`` rather than abort.
-        """
-        if self._component_path_resolved:
-            return
-        self._component_path_resolved = True
-        if not self.component_id or not self.auto_component_path:
-            return
-        try:
-            model = self.client.get_model(model_id)
-        except Exception as e:
-            if self.verbose:
-                console.print(
-                    f"  [yellow]Could not fetch model to resolve component path: {e}[/yellow]"
-                )
-            return
-        components = model.get("components") or []
-        target = next(
-            (c for c in components if c.get("id") == self.component_id),
-            None,
-        )
-        if target is None:
-            if self.verbose:
-                console.print(
-                    f"  [yellow]Component {self.component_id!r} not found on model;"
-                    " using --project-root as-is[/yellow]"
-                )
-            return
-        comp_path = (target.get("path") or "").strip()
-        if not comp_path:
-            return
-        try:
-            comp_path = self.checkout.keys.open_path(comp_path)
-        except RefError as e:
-            raise RuntimeError(
-                f"Component {self.component_id!r}: {e}; refusing to verify against "
-                "another tree") from e
-        from .verifiers import PathTraversalError, safe_resolve_path
-        try:
-            # The component's directory under the repository's root, never
-            # outside it: every assertion of the run is resolved under the root
-            # this sets (formal/RepoContainment.tla). One that would leave stops
-            # the run rather than verify against the wrong tree.
-            new_root = safe_resolve_path(self.checkout.root, comp_path)
-        except PathTraversalError as e:
-            raise RuntimeError(
-                f"Component {self.component_id!r} declares a path outside the "
-                f"repository ({comp_path!r}); refusing to verify against it") from e
-        if self.verbose:
-            console.print(
-                f"  [dim]Component {self.component_id!r} declares path "
-                f"{comp_path!r} → resolving assertion paths under {new_root}[/dim]"
-            )
-        self.project_root = new_root
-        self._prefix = comp_path
-
     def _report_cited_spans(self, model_id: str, pipeline: dict[str, Any]) -> dict[str, Any]:
         """Read every code span the model's answers cite on this checkout,
         each by its path from the repository's root, and report what stands
@@ -1082,7 +1007,6 @@ class Runner:
         # (formal/FiledStatuses.tla).
         began = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         self._found = {}
-        self._resolve_component_path(model_id)
         self._repo_bound_assertions = 0
         details: list[dict[str, Any]] = []
 
@@ -1377,6 +1301,9 @@ class Runner:
         # the code it exercises, so an unchanged test file says nothing
         # about whether its claim still holds.
         if self.changed_files is not None:
+            # The list names files from the repository's root, as a VCS prints
+            # them; a check names its own from the project root.
+            below = self.checkout.below
             filtered: dict[str, list] = {}
             skipped = 0
             kept_test_backed = 0
@@ -1388,11 +1315,13 @@ class Runner:
                         kept.append(a)
                         continue
                     a_file = opened.get("params", {}).get("file", "")
+                    unchanged = bool(a_file) and self.changed_files.isdisjoint(
+                        {a_file, f"{below}/{a_file}"})
                     if _is_test_backed(opened, self.test_file_pattern):
                         kept.append(a)
-                        if a_file and a_file not in self.changed_files:
+                        if unchanged:
                             kept_test_backed += 1
-                    elif not a_file or a_file in self.changed_files:
+                    elif not unchanged:
                         kept.append(a)
                     else:
                         skipped += 1
@@ -1481,7 +1410,7 @@ class Runner:
         opened = self._opened[a_id] or served
         if tier == 1:
             row.update(facts(opened.get("params") or {}, self._components, self.checkout.keys,
-                             self._prefix, self.test_file_pattern))
+                             self.checkout.below, self.test_file_pattern))
             row["details"] = REASONS[reason(a_type, opened.get("params") or {},
                                             self.project_root, result)]
             row["reasoning"] = ""

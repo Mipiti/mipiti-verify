@@ -1,6 +1,7 @@
 ---------------------- MODULE RepoContainmentProofs ----------------------
-\* Proof of RepoContainment.tla's Contained, Permitted, AsNamed and
-\* StatedWhereRead for runs of any length started anywhere in the repository,
+\* Proof of RepoContainment.tla's Contained, Permitted, AsNamed,
+\* StatedWhereRead and StaysWhereStarted for runs of any length started
+\* anywhere in the repository,
 \* any sets of paths and raw paths, every file system (every resolution
 \* function), every secret-file list and every answer of a VCS (none
 \* included), checked by TLAPS (tlapm). TLC checks it at three paths and two
@@ -8,7 +9,7 @@
 \*
 \* Every step adds to what is read only a resolved path its source's guards
 \* kept, which is under the root, off the list and not one the VCS reports,
-\* and moves the base only to a path under the root, stating it to be there.
+\* and none moves the base.
 \* The file system does not change, so what was named from the root still
 \* leads where it was read. Only the shipped guards are proved
 \* (Mutant = "none"); the mutants are the model checker's.
@@ -19,9 +20,9 @@ ASSUME Shipped == Mutant = "none"
 
 ASSUME RootInside == Inside \subseteq Paths /\ Root \in Inside /\ Listed \subseteq Paths
 
-Inv == TypeOK /\ Contained /\ Permitted /\ AsNamed /\ StatedWhereRead
+Inv == TypeOK /\ Contained /\ Permitted /\ AsNamed /\ StatedWhereRead /\ StaysWhereStarted
 
-USE Shipped, RootInside DEF Kept, M, From, AsNamed, StatedWhereRead
+USE Shipped, RootInside DEF Kept, M, From, AsNamed, StatedWhereRead, StaysWhereStarted
 
 LEMMA ClearShipped ==
     ASSUME NEW src \in Sources \cup {"glob"}, NEW r, NEW p
@@ -40,7 +41,7 @@ LEMMA ReadOneStep ==
 <1>2. p \in Paths BY DEF Inv, TypeOK
 <1>3. CASE Kept(src, p) /\ Clear(src, r, p)
     <2>1. read' = read \cup {p}
-          /\ UNCHANGED <<refused, held, resolve, excluded, base, prefix>>
+          /\ UNCHANGED <<refused, held, resolve, excluded, base, started, prefix>>
           /\ named' = IF src = "span" THEN named \cup {<<r, p>>} ELSE named
         BY <1>3 DEF ReadOne
     <2>2. p \in Inside /\ p \notin Listed /\ p \notin excluded BY <1>1, <1>3 DEF Sources
@@ -48,7 +49,7 @@ LEMMA ReadOneStep ==
     <2>4. AsNamed' BY <2>1 DEF Inv
     <2> QED BY <2>1, <2>2, <2>3, <2>4, <1>2 DEF Inv, TypeOK, Contained, Permitted
 <1>4. CASE ~(Kept(src, p) /\ Clear(src, r, p))
-    <2>1. UNCHANGED <<read, named, resolve, excluded, base, prefix>> /\ refused' = TRUE
+    <2>1. UNCHANGED <<read, named, resolve, excluded, base, started, prefix>> /\ refused' = TRUE
           /\ held' \in BOOLEAN
         BY <1>4 DEF ReadOne
     <2> QED BY <2>1 DEF Inv, TypeOK, Contained, Permitted
@@ -68,7 +69,8 @@ LEMMA GlobStep ==
     <2>2. \A x \in kept: resolve[base][x] \in Inside
                          /\ resolve[base][x] \notin Listed /\ resolve[base][x] \notin excluded
         BY <1>1
-    <2>3. UNCHANGED <<resolve, excluded, base, prefix, named, held>> /\ UNCHANGED refused
+    <2>3. UNCHANGED <<resolve, excluded, base, started, prefix, named, held>>
+          /\ UNCHANGED refused
         BY <1>3 DEF Glob
     <2> QED BY <2>1, <2>2, <2>3 DEF Inv, TypeOK, Contained, Permitted
 <1> QED BY <1>2, <1>3
