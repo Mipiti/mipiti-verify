@@ -1,6 +1,9 @@
-"""Tests for runner assumption merge (Flow O)."""
+"""A run takes the evidence of every kind of subject: controls, assumptions
+and functional tests."""
 
 from unittest.mock import MagicMock
+
+import pytest
 
 from mipiti_verify.runner import Runner, compute_content_hash
 
@@ -90,6 +93,32 @@ class TestRunnerMergesAssumptions:
 
         assert report["tier1_pass"] == 1
         assert report["tier1_fail"] == 0
+
+
+@pytest.mark.parametrize("reverify", [False, True])
+def test_the_evidence_of_a_functional_test_is_run(tmp_path, reverify):
+    """Every kind of subject's evidence is run and answered, one filed under
+    an id another kind also has included."""
+    (tmp_path / "auth.py").write_text("def verify_token():\n    pass\n")
+
+    def check(id_, name):
+        return {"id": id_, "type": "function_exists",
+                "params": {"file": "auth.py", "name": name}}
+    served = {"model_id": "m1", "controls": {"X1": [check("a", "verify_token")]},
+              "assumptions": {"AS1": [check("b", "verify_token")]},
+              "functional_tests": {"FT1": [check("c", "verify_token"), check("d", "gone")],
+                                   "X1": [check("e", "verify_token")]}}
+    client = MagicMock()
+    client.get_pending.side_effect = lambda model_id, tier, repo: (
+        served if tier == 1 else {"model_id": "m1", "controls": {}})
+    client.get_all_assertions.return_value = served
+    client.submit_results.return_value = {"run_id": "run_1"}
+    report = Runner(client=client, project_root=str(tmp_path), repo="test/repo",
+                    reverify=reverify).run("m1")
+    assert (report["tier1_pass"], report["tier1_fail"]) == (4, 1)
+    sent = {r["assertion_id"]: r["result"] for call in client.submit_results.call_args_list
+            for r in call.kwargs["results"] if r["tier"] == 1}
+    assert sent == {"a": "pass", "b": "pass", "c": "pass", "d": "fail", "e": "pass"}
 
 
 class TestContentHashIncludesAssumptions:

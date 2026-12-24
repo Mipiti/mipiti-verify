@@ -159,6 +159,8 @@ Offline batch verification from a JSON file. No API key needed.
 mipiti-verify list <model_id> --api-key $MIPITI_API_KEY
 ```
 
+Counts what waits in each tier for this repository (`--repo` names another), by the control, assumption or functional test it is evidence for.
+
 ### `report` — Show verification results
 
 ```bash

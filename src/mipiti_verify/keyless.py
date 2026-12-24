@@ -21,6 +21,8 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+from .client import by_subject
+
 #: Keys no command that runs the project's code may be started beside.
 KEYS = ("MIPITI_API_KEY", "MIPITI_MACHINE_KEY", "MIPITI_SEEN_AGENT_KEY", "MIPITI_SEEN_KEY",
         "MIPITI_CUSTOMER_SIGNING_KEY", "MIPITI_CUSTOMER_SIGNING_KEY_PASSPHRASE",
@@ -52,13 +54,11 @@ def child_env(env: Mapping[str, str]) -> dict[str, str]:
 def checks_of(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The served checks that name a test and a mechanism, as served."""
     found: list[dict[str, Any]] = []
-    for block in ("controls", "assumptions"):
-        held = payload.get(block)
-        for served in (held.values() if isinstance(held, dict) else ()):
-            for a in served or []:
-                if (isinstance(a, dict) and a.get("type") == "test_attested"
-                        and (a.get("params") or {}).get("mechanism")):
-                    found.append({k: a[k] for k in FIELDS if k in a})
+    for served in by_subject(payload).values():
+        for a in served:
+            if (isinstance(a, dict) and a.get("type") == "test_attested"
+                    and (a.get("params") or {}).get("mechanism")):
+                found.append({k: a[k] for k in FIELDS if k in a})
     return found
 
 

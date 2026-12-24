@@ -94,14 +94,20 @@ class TestCLI:
         mock_client = MagicMock()
         mock_client.get_pending.side_effect = [
             {"controls": {"CTRL-01": [{"id": "a1"}]}},
-            {"controls": {"CTRL-01": [{"id": "a2"}]}},
+            {"controls": {"CTRL-01": [{"id": "a2"}]},
+             "assumptions": {"AS-01": [{"id": "a3"}]},
+             "functional_tests": {"FT-01": [{"id": "a4"}, {"id": "a5"}]}},
         ]
         MockClient.return_value = mock_client
 
         runner = CliRunner()
-        result = runner.invoke(main, ["list", "m1", "--api-key", "test-key"])
+        result = runner.invoke(main, ["list", "m1", "--api-key", "test-key", "--repo", "o/r"])
         assert result.exit_code == 0
-        assert "CTRL-01" in result.output
+        rows = [[c.strip() for c in line.strip("│ ").split("│")]
+                for line in result.output.splitlines() if "-01" in line]
+        assert rows == [["AS-01", "0", "1"], ["CTRL-01", "1", "1"], ["FT-01", "0", "2"]]
+        assert [c.kwargs for c in mock_client.get_pending.call_args_list] == [
+            {"tier": 1, "repo": "o/r"}, {"tier": 2, "repo": "o/r"}]
 
     @patch("mipiti_verify.cli.MipitiClient")
     def test_report(self, MockClient):

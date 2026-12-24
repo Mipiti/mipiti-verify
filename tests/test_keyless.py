@@ -95,9 +95,10 @@ def test_the_file_holds_what_an_approval_covers_and_nothing_else(tmp_path):
               "description": "d", "approval": "v1", "tier1_details": "text", "created_by": "x"}
     payload = {"controls": {"C": [served, {"type": "test_attested", "params": {"test": "t"}},
                                   {"type": "file_exists", "params": {"mechanism": "m"}}]},
-               "assumptions": {"A": [dict(served, id="b")]}}
+               "assumptions": {"A": [dict(served, id="b")]},
+               "functional_tests": {"F": [dict(served, id="c")]}}
     checks = keyless.checks_of(payload)
-    assert [c["id"] for c in checks] == ["a", "b"]
+    assert [c["id"] for c in checks] == ["a", "b", "c"]
     assert all(set(c) == set(keyless.FIELDS) for c in checks)
     path = tmp_path / "new" / "pairs.json"
     keyless.write_pairs(path, "m1", checks)

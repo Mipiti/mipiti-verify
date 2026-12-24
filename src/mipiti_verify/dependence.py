@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .attestation import AttestationError
+from .client import by_subject
 from .languages.adapters import (
     OUTCOME_ERROR, OUTCOME_FAILED, OUTCOME_PASSED, AdapterError, DisableError,
     RunnerAdapter, detect_adapter, language_of,
@@ -75,13 +76,8 @@ def pairs_from_assertions(payload: dict) -> list[tuple[str, str]]:
     """
     pairs: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    groups = []
-    for key in ("controls", "assumptions"):
-        block = payload.get(key) or {}
-        if isinstance(block, dict):
-            groups.extend(block.values())
-    for assertions in groups:
-        for a in assertions or []:
+    for assertions in by_subject(payload).values():
+        for a in assertions:
             if not isinstance(a, dict) or a.get("type") != "test_attested":
                 continue
             params = a.get("params") or {}

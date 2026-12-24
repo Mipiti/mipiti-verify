@@ -18,6 +18,23 @@ DEFAULT_BASE_URL = "https://api.mipiti.io"
 CLIENT_HEADER = "X-Mipiti-Client"
 
 
+#: What the server serves assertions under: each maps what they are evidence
+#: for (a control, an assumption, a functional test) to its assertions.
+GROUPS = ("controls", "assumptions", "functional_tests")
+
+
+def by_subject(payload: Any) -> dict[str, list[Any]]:
+    """The assertions ``payload`` serves, of every group, by what they are
+    evidence for."""
+    found: dict[str, list[Any]] = {}
+    for group in GROUPS:
+        held = payload.get(group) if isinstance(payload, dict) else None
+        for subject, assertions in (held.items() if isinstance(held, dict) else ()):
+            if isinstance(assertions, list):
+                found.setdefault(subject, []).extend(assertions)
+    return found
+
+
 def _client_name() -> str:
     try:
         return f"mipiti-verify/{metadata.version('mipiti-verify')}"
@@ -158,7 +175,8 @@ class MipitiClient:
     ) -> dict[str, Any]:
         """GET /api/models/{id}/verification/pending?tier={t}&repo={r}
 
-        Returns ``{"model_id": ..., "tier": ..., "controls": {ctrl_id: [assertions]}, "assumptions": {as_id: [assertions]}}``
+        Returns ``{"model_id": ..., "tier": ..., <group>: {id: [assertions]}}``, the groups
+        :data:`GROUPS` (:func:`by_subject`).
         """
         params: dict[str, Any] = {"tier": tier, "stale_after": stale_after}
         if repo:
@@ -177,7 +195,8 @@ class MipitiClient:
     def get_all_assertions(self, model_id: str, repo: str = "") -> dict[str, Any]:
         """GET /api/models/{id}/verification/assertions?repo={r}
 
-        Returns ``{"model_id": ..., "controls": {ctrl_id: [assertions]}, "assumptions": {as_id: [assertions]}}``
+        Returns ``{"model_id": ..., <group>: {id: [assertions]}}``, the groups
+        :data:`GROUPS` (:func:`by_subject`).
         """
         params: dict[str, Any] = {}
         if repo:

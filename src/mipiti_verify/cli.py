@@ -13,7 +13,7 @@ import click
 from rich.console import Console
 from rich.table import Table
 
-from .client import MipitiClient
+from .client import MipitiClient, by_subject
 from .ecdsa_curves import ecdsa_for
 from .privacy_cli import COMMANDS as PRIVACY_COMMANDS
 from .privacy_cli import plain, say, show
@@ -2248,8 +2248,15 @@ def _seen_fails(open_components: set[str], tiers: dict, fail_tier: str | None) -
 @click.argument("model_id")
 @click.option("--api-key", envvar="MIPITI_API_KEY", help="Mipiti API key")
 @click.option("--base-url", envvar="MIPITI_BASE_URL", default=None, help="API base URL")
-def list_pending(model_id: str, api_key: str | None, base_url: str | None) -> None:
-    """Show pending assertions summary for MODEL_ID."""
+@click.option("--repo", default="", help="Repository scope (default: auto-detected)")
+def list_pending(model_id: str, api_key: str | None, base_url: str | None, repo: str) -> None:
+    """Show what MODEL_ID has pending for this repository, by what it is
+    evidence for."""
+    from pathlib import Path
+
+    from .runner import _auto_detect_repo
+
+    repo = repo or _auto_detect_repo(Path("."))
     try:
         client = MipitiClient(api_key=api_key, base_url=base_url)
     except ValueError as e:
@@ -2257,8 +2264,8 @@ def list_pending(model_id: str, api_key: str | None, base_url: str | None) -> No
         sys.exit(1)
 
     try:
-        t1 = client.get_pending(model_id, tier=1)
-        t2 = client.get_pending(model_id, tier=2)
+        t1 = client.get_pending(model_id, tier=1, repo=repo)
+        t2 = client.get_pending(model_id, tier=2, repo=repo)
     except Exception as e:
         console.print(f"[red]Error:[/red] {e}")
         sys.exit(1)
@@ -2266,15 +2273,13 @@ def list_pending(model_id: str, api_key: str | None, base_url: str | None) -> No
         client.close()
 
     table = Table(title=f"Pending Assertions for {model_id}")
-    table.add_column("Control")
+    table.add_column("Evidence for")
     table.add_column("Tier 1", justify="right")
     table.add_column("Tier 2", justify="right")
 
-    all_ctrls = sorted(set(list(t1.get("controls", {}).keys()) + list(t2.get("controls", {}).keys())))
-    for ctrl_id in all_ctrls:
-        t1_count = len(t1.get("controls", {}).get(ctrl_id, []))
-        t2_count = len(t2.get("controls", {}).get(ctrl_id, []))
-        table.add_row(ctrl_id, str(t1_count), str(t2_count))
+    first, second = by_subject(t1), by_subject(t2)
+    for subject in sorted(set(first) | set(second)):
+        table.add_row(subject, str(len(first.get(subject, []))), str(len(second.get(subject, []))))
 
     console.print(table)
 

@@ -17,7 +17,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from . import outbound
 from .checkout import Checkout
-from .client import MipitiClient
+from .client import MipitiClient, by_subject
 from .code_refs import RefError
 from .customer_dsse_signer import load_private_key
 from .customer_dsse_signer import sign_originals_statement as sign_own_originals
@@ -1223,11 +1223,9 @@ class Runner:
             pending = self.client.get_all_assertions(model_id, repo=self.repo)
         else:
             pending = self.client.get_pending(model_id, tier=tier, repo=self.repo)
-        controls = pending.get("controls", {})
         self._components = [c for c in pending.get("components") or [] if isinstance(c, dict)]
-        # Merge assumption assertions into the same verification pass
-        for as_id, as_assertions in pending.get("assumptions", {}).items():
-            controls[as_id] = as_assertions
+        # One pass over what every subject is given, whatever its kind.
+        controls = by_subject(pending)
         if not controls:
             if self.verbose:
                 console.print(f"  No tier {tier} assertions pending")
