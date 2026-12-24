@@ -2,13 +2,15 @@
 
 ``TestsWithoutKeysProofs.tla`` proves the module's properties; this checker
 ties the shipped command line to its four steps. In a real repository with a
-real approval key, each command is run with every combination of keys in its
-environment and every file of tests that may reach it:
+real machine key and a real key of CI's, each command is run with every
+combination of keys in its environment and every file of tests that may reach
+it:
 
 - ``fetch-pairs`` (``Fetch``) needs the API key, writes what the server named
   whatever that is, and starts no process of the project's;
 - ``attest-dependence`` and ``attest-reach`` (``RunTests``) run exactly the
-  approved tests of the file, and nothing where a Mipiti key is held;
+  approved tests of the file, and nothing where a Mipiti key is held or
+  CI's, which opens the paths, is not;
 - ``attest-construction`` (``Compile``) compiles nothing where one is held;
 - what each of the three starts is handed no key (``Given``).
 
@@ -21,6 +23,7 @@ Run from the repository root: ``python formal/check_tests_without_keys.py``.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import itertools
 import os
@@ -36,14 +39,14 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from click.testing import CliRunner  # noqa: E402
 
-from mipiti_verify import cli, keyless, machine_keys  # noqa: E402
+from mipiti_verify import cli, keyless, machine_keys, path_key  # noqa: E402
 from mipiti_verify.approvals import Tie, approve, approver_line  # noqa: E402
 from mipiti_verify.checkout import Checkout  # noqa: E402
-from mipiti_verify.code_refs import load_keys, new_key_line  # noqa: E402
-from mipiti_verify.languages.adapters import _common, checks  # noqa: E402
+from mipiti_verify.languages.adapters import _common  # noqa: E402
 
-API, SIGN = "MIPITI_API_KEY", "MIPITI_ATTESTATION_KEY"
-MODELLED = {"api": API, "approval": "MIPITI_APPROVAL_KEY", "sign": SIGN}
+API, CI = "MIPITI_API_KEY", machine_keys.CI_ENV_KEY
+MODELLED = {"api": API, "machine": machine_keys.MACHINE.env_key,
+            "sign": "MIPITI_ATTESTATION_KEY", "ci": CI}
 TESTS = ("t1", "t2", "t3")
 APPROVED = ("t1", "t2")
 SECRET = re.compile(r"MIPITI_[A-Z0-9_]*(?:KEY|PASSPHRASE|TOKEN|SECRET)\b")
@@ -70,12 +73,21 @@ class World:
             "".join(f"def test_{t}():\n    pass\n" for t in TESTS))
         (root / "probe.py").write_text("x = (\n")
         (root / ".mipiti").mkdir()
-        (root / ".mipiti/path-key").write_text(new_key_line() + "\n")
-        private = machine_keys.Ed25519PrivateKey.generate()
+        machine = base64.b64encode(os.urandom(64)).decode()
+        held = {machine_keys.MACHINE.env_key: machine}
+        opening = machine_keys.load_opening_key(held)
+        ci, public = machine_keys.new_ci_key()
+        #: Real where the package uses the key: a wrong one would be refused.
+        self.secrets = {**held, CI: ci}
+        listed = path_key.give(
+            path_key.waiting(path_key.start("laptop", opening.public_key().public_bytes_raw()),
+                             "ci", public), opening, ["ci"])
+        (root / ".mipiti/path-key").write_text(path_key.rewritten("", listed))
+        private = machine_keys.load_approval_key(held)
         (root / ".mipiti/approvers").write_text(
             approver_line("laptop", private.public_key().public_bytes_raw()) + "\n")
         subprocess.run(["git", "init", "-q", str(root)], check=True)
-        keys = load_keys(root)
+        keys = path_key.open_keys(listed, opening)
         self.served = {}
         for t in TESTS:
             params = keys.seal_params("test_attested", {
@@ -104,20 +116,23 @@ class World:
         client.get_all_assertions.return_value = payload
         clean = {k: v for k, v in os.environ.items()
                  if not k.startswith(("MIPITI_", "GITHUB_", "CI_", "ACTIONS_", "SIGSTORE_"))}
+        # The machine running this checker lends the commands no key of its own.
+        clean["XDG_CONFIG_HOME"] = str(self.root.parent / "none")
         with patch.dict(os.environ, {**clean, **env}, clear=True), \
+                patch.object(machine_keys, "_keyring", lambda: None), \
                 patch.object(_common.subprocess, "run", self._process), \
                 patch.object(cli, "MipitiClient", return_value=client):
             return CliRunner().invoke(cli.main, [
                 *args, "--project-root", str(self.root)])
 
 
-def _env(names) -> dict:
-    return {MODELLED.get(n, n): "secret" for n in names}
+def _env(world: World, names) -> dict:
+    return {k: world.secrets.get(k, "secret") for k in (MODELLED.get(n, n) for n in names)}
 
 
 def problems(world: World) -> list[str]:
     out: list[str] = []
-    held_sets = _subsets(tuple(MODELLED)) + [(k,) for k in sorted(FORBIDDEN)]
+    held_sets = _subsets(tuple(MODELLED)) + [(k, "ci") for k in sorted(FORBIDDEN)]
     pairs = world.root / "pairs.json"
     commit = ("--commit", "a" * 40)
 
@@ -126,7 +141,7 @@ def problems(world: World) -> list[str]:
             out.append(what)
 
     for held in held_sets:
-        env = _env(held)
+        env = _env(world, held)
         beside = any(MODELLED.get(n, n) in FORBIDDEN for n in held)
         for named in _subsets(TESTS):
             at = f"holding {held}, named {named}"
@@ -146,7 +161,7 @@ def problems(world: World) -> list[str]:
                                   return_value=(pairs, "unsigned")):
                     world.invoke(env, command, "--runner", "pytest", "--pairs-from",
                                  str(pairs), *commit)
-                want = set() if beside else set(named) & set(APPROVED)
+                want = set() if beside or CI not in env else set(named) & set(APPROVED)
                 expect(f"{command} {at}: ran {sorted(set(world.named))}, want {sorted(want)}",
                        set(world.named) == want)
                 expect(f"{command} {at}: started beside a key", not (beside and world.started))

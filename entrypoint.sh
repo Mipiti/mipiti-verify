@@ -30,6 +30,12 @@ if [ -z "${MIPITI_ATTESTATION_DIR:-}" ]; then
   fi
 fi
 
+# What opens the repository's path key, for every command below. In the
+# environment they read it from, never on a command line.
+if [ -n "${INPUT_CI_KEY:-}" ]; then
+  export MIPITI_CI_KEY="$INPUT_CI_KEY"
+fi
+
 # A test result becomes evidence by being recorded from the report your own
 # test step produced. Done here so using the action is a single step: the
 # alternative would be installing the CLI separately just to run one command.

@@ -3,8 +3,10 @@
 A test, a build script, or anything either loads can read the environment of
 the process that started it and, on most runners, of that process's parent.
 So the commands that run them refuse to start where a key is held
-(:func:`held_keys`), and what they start is not handed the one key they may
-hold, an attestation's signing key (:func:`child_env`).
+(:func:`held_keys`), and what they start is not handed the two they may hold
+(:func:`child_env`): an attestation's signing key, and CI's key to the path
+key, which can approve nothing and opens only the names of files that code
+can list for itself.
 
 The tests a model names are fetched where the key is, by a command that runs
 nothing, into a file (:func:`write_pairs`). The file holds each check as the
@@ -20,11 +22,11 @@ from pathlib import Path
 from typing import Any, Mapping
 
 #: Keys no command that runs the project's code may be started beside.
-KEYS = ("MIPITI_API_KEY", "MIPITI_APPROVAL_KEY", "MIPITI_SEEN_AGENT_KEY", "MIPITI_SEEN_KEY",
+KEYS = ("MIPITI_API_KEY", "MIPITI_MACHINE_KEY", "MIPITI_SEEN_AGENT_KEY", "MIPITI_SEEN_KEY",
         "MIPITI_CUSTOMER_SIGNING_KEY", "MIPITI_CUSTOMER_SIGNING_KEY_PASSPHRASE",
         "MIPITI_WORKSPACE_SIGNING_KEY", "MIPITI_WORKSPACE_PQ_SIGNING_KEY")
 #: Keys such a command may use itself, and hands to nothing it starts.
-OWN_KEYS = ("MIPITI_ATTESTATION_KEY", "MIPITI_ATTESTATION_KEY_PASSPHRASE")
+OWN_KEYS = ("MIPITI_ATTESTATION_KEY", "MIPITI_ATTESTATION_KEY_PASSPHRASE", "MIPITI_CI_KEY")
 
 PAIRS_FILE = ".mipiti/test-pairs.json"
 FORMAT = 1

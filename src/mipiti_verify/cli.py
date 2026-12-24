@@ -1958,8 +1958,8 @@ def _seen_label(component: str) -> str:
 @click.option("--allow-unsigned", is_flag=True,
               help="With --open: open a report CI did not sign (you answer for what it lists)")
 @click.option("--new-agent-key", "agent_name", default=None, metavar="NAME",
-              help="Make this machine's agent key, keep it in the keychain (or an owner-only "
-                   "file), and print the line for .mipiti/seen-agents")
+              help="Print this machine's line for .mipiti/seen-agents, its key made and kept in "
+                   "the keychain (or an owner-only file) where it has none")
 @click.option("--all", "every_model", is_flag=True,
               help="Every model of the workspace with a component in this repository")
 @click.option("--fail", is_flag=True, help="Exit 1 where anything is left for a review")
@@ -2003,19 +2003,20 @@ def seen(model_id: str | None, project_root: str, key_spec: str | None, send: bo
 
     from .seen import load_key, new_secret
     from .seen_check import SeenError, components_of, opened_state, repo_identity
-    from .seen_locations import LocationsError, new_agent_key
+    from .seen_locations import LocationsError, agent_line
 
     if new_key:
         click.echo(new_secret())
         return
     if agent_name is not None:
         try:
-            line, where = new_agent_key(agent_name)
+            line, where = agent_line(agent_name)
         except LocationsError as e:
             click.echo(f"Error: {e}", err=True)
             sys.exit(1)
-        click.echo(f"Kept this machine's agent key in {where}. Add this line to "
-                   ".mipiti/seen-agents and commit it:", err=True)
+        if where:
+            click.echo(f"Kept this machine's key in {where}.", err=True)
+        click.echo("Add this line to .mipiti/seen-agents and commit it:", err=True)
         click.echo(line)
         return
     root = Path(project_root).resolve()

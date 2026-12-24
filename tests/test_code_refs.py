@@ -8,24 +8,15 @@ import json
 
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESSIV
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 
-from mipiti_verify.code_refs import (
-    PATH_KEY_FILE,
-    PathKeys,
-    RefError,
-    is_token,
-    load_keys,
-    new_key_line,
-    normalise,
-    parse_keys,
-)
+from mipiti_verify.code_refs import PathKey, PathKeys, RefError, is_token, normalise
 
 #: Fixed keys: under a random one, a short word looked for in a token can be
 #: spelled by its ciphertext by chance.
-KEYS = parse_keys("v1:" + base64.b64encode(bytes(range(1, 65))).decode())
-OTHER = parse_keys("v1:" + base64.b64encode(bytes(range(2, 66))).decode())
+KEYS = PathKeys((PathKey(bytes(range(1, 65))),))
+OTHER = PathKeys((PathKey(bytes(range(2, 66))),))
 DIGEST = "ab" * 32
 
 
@@ -39,7 +30,7 @@ def test_one_path_gives_one_token_and_opens():
 
 def test_the_format_is_fixed():
     """A known answer: another implementation must give these bytes."""
-    keys = parse_keys("v1:" + base64.b64encode(bytes(range(64))).decode())
+    keys = PathKeys((PathKey(bytes(range(64))),))
     _, key_id, body = keys.seal_path("a").split(".")
     assert key_id == keys.keys[0].key_id == "fdeab9ac"
     raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
@@ -149,6 +140,14 @@ def test_a_new_first_key_encrypts_and_the_old_one_still_opens():
     both = PathKeys(OTHER.keys + KEYS.keys)
     assert both.open_path(old) == "src/app.py"
     assert both.seal_path("src/app.py") == OTHER.seal_path("src/app.py") != old
+    # What the old one wrote is written again with the new, whole.
+    assert both.seal_path(old) == OTHER.seal_path("src/app.py")
+    cite = {"path": "src/app.py", "lines": "3-9", "digest": DIGEST}
+    assert both.renew_cite(KEYS.seal_cite(cite)) == OTHER.seal_cite(cite)
+    assert both.seal_lines(KEYS.seal_lines("3-9")) == OTHER.seal_lines("3-9")
+    for type_, params, _ in PARAMS:
+        assert both.seal_params(type_, KEYS.seal_params(type_, params)) == \
+            OTHER.seal_params(type_, params)
 
 
 def test_a_fingerprint_is_keyed_and_a_plain_one_still_matches():
@@ -161,27 +160,16 @@ def test_a_fingerprint_is_keyed_and_a_plain_one_still_matches():
     assert not both.same_fingerprint(keyed, "cd" * 32) and not both.same_fingerprint("", "")
 
 
-@pytest.mark.parametrize("text", ["", "# only a comment\n", "v2:AAAA", "v1:AAAA", "nonsense",
-                                  "v1:!!!"])
-def test_a_key_file_that_is_not_one_is_refused(text):
+@pytest.mark.parametrize("path", ["./ ../secret", "./ /etc/../../x", "./ .env"])
+def test_a_path_refused_once_cleaned_is_refused_when_it_is_sealed(path):
     with pytest.raises(RefError):
-        parse_keys(text)
-
-
-def test_a_key_listed_twice_is_refused():
-    line = new_key_line()
+        KEYS.seal_path(path)
     with pytest.raises(RefError):
-        parse_keys(f"{line}\n{line}\n")
+        KEYS.seal_cite({"path": path, "lines": "1", "digest": DIGEST})
 
 
-def test_no_key_file_names_the_command_that_makes_one(tmp_path):
-    with pytest.raises(RefError, match="mipiti-verify init"):
-        load_keys(tmp_path)
-    (tmp_path / ".mipiti").mkdir()
-    (tmp_path / PATH_KEY_FILE).write_text(f"# paths\n{new_key_line()}  # first\n")
-    assert len(load_keys(tmp_path).keys) == 1
-
-
+@example("0 /")
+@example("./ ./a")
 @given(st.text(min_size=1, max_size=300))
 def test_every_path_accepted_comes_back_in_its_one_spelling(path):
     try:

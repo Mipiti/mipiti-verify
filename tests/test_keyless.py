@@ -4,6 +4,7 @@ the real commands, looks for one."""
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -115,4 +116,8 @@ def test_the_readme_puts_the_key_in_no_job_that_runs_tests():
     assert "--from-model" not in text
     section = text.split("#### Dependence and reach in a job of their own")[1].split("\n#### ")[0]
     jobs = section.split("```yaml")[1].split("```")[0].split("\n  test:")[1].split("\n  verify:")
-    assert "--pairs-from" in jobs[0] and "secrets." not in jobs[0]
+    assert "--pairs-from" in jobs[0]
+    # CI's key alone, which approves nothing, and not beside the project's own test run.
+    assert re.findall(r"secrets\.(\w+)", jobs[0]) == ["MIPITI_CI_KEY"]
+    assert "secrets." not in jobs[0].split("run: pytest")[0]
+    assert "attest-dependence" in jobs[0].split("secrets.")[0].rpartition("\n      - ")[2]

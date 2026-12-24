@@ -23,12 +23,22 @@ from typing import Any
 import click
 import httpx
 
+from . import path_key as K
 from . import protect as P
 from .approvals import APPROVERS_FILE, ApprovalError, approver_line, problem, tie_problem
 from .checkout import Checkout, committed_readers
 from .client import MipitiClient, UnsafePath
-from .code_refs import PATH_KEY_FILE, RefError, new_key_line
-from .machine_keys import MachineKeyError, NoMachineKey, load_approval_key, new_approval_key
+from .code_refs import PATH_KEY_FILE, RefError
+from .machine_keys import (
+    CI_ENV_KEY,
+    MachineKeyError,
+    NoMachineKey,
+    ensure_machine_key,
+    load_approval_key,
+    load_opening_key,
+    load_unlocking_key,
+    new_ci_key,
+)
 from .originals import (
     READERS_FILE,
     OriginalsError,
@@ -38,7 +48,7 @@ from .originals import (
     share,
 )
 from .seen_check import SeenError, _git, components_of, opened_state, repo_identity
-from .seen_locations import AGENT_KEY, LocationsError, load_agent_key, new_agent_key
+from .seen_locations import AGENTS_FILE, LocationsError
 
 #: How many items one request carries.
 PAGE = 200
@@ -114,13 +124,222 @@ def _append(path: Path, line: str) -> None:
     path.write_text(held + line + "\n", encoding="utf-8")
 
 
-def _reader_key(name: str | None) -> bytes:
-    """This machine's reader key, made where it has none; the public half."""
+def _opening_public(name: str | None) -> bytes:
+    """The public half of this machine's opening key, the machine's secret
+    made where it has none."""
     try:
-        AGENT_KEY.load()
+        private = load_opening_key()
     except NoMachineKey:
-        new_agent_key(_name(name))
-    return load_agent_key().public_key().public_bytes_raw()
+        _name(name)
+        ensure_machine_key()
+        private = load_opening_key()
+    return private.public_key().public_bytes_raw()
+
+
+# --- who holds the path key ------------------------------------------------------
+
+
+def _key_file(checkout: Checkout) -> tuple[str, K.KeyFile]:
+    """The path-key file's text and what it lists; both empty where there is
+    no file."""
+    path = checkout.root / PATH_KEY_FILE
+    text = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+    return text, K.parse(text)
+
+
+def _keep(checkout: Checkout, text: str, held: K.KeyFile) -> None:
+    path = checkout.root / PATH_KEY_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(K.rewritten(text, held), encoding="utf-8")
+
+
+def _join(checkout: Checkout, name: str | None, public: bytes) -> bool:
+    """This machine listed in the path-key file: as its first holder, whose
+    key is made here, or as one waiting for a copy. Whether that changed the
+    file."""
+    text, held = _key_file(checkout)
+    me = next((h for h in held.holders if h.public == public), None)
+    if me is None:
+        me = K.Holder(_free(_name(name), [h.name for h in held.holders]), public)
+        if not held.holders:
+            _keep(checkout, text, K.start(me.name, public))
+            return True
+        _keep(checkout, text, K.waiting(held, me.name, public))
+    elif me.copies:
+        _ = checkout.keys  # Said here where it does not open.
+        return False
+    say(f"{me.name} (key {me.key_id}) has no copy of the path key yet. Once its line is "
+        f"committed, someone who has one runs 'mipiti-verify path-key add {me.name}' and "
+        "commits the file.", err=True)
+    return me not in held.holders
+
+
+@click.group(name="path-key")
+def path_key() -> None:
+    """Who holds the key that encrypts this repository's paths.
+
+    .mipiti/path-key lists each machine, and CI, with a copy only its own
+    private key opens: the file holds no secret. Commit every change of it by
+    pull request.
+    """
+
+
+@path_key.command(name="list")
+@_project
+def path_key_list(project_root: str) -> None:
+    """The machines listed, their keys' fingerprints, and the path keys each
+    has a copy of, the one in use first."""
+    with _told():
+        for h in _key_file(Checkout(Path(project_root)))[1].holders:
+            say(f"{h.name}  {h.key_id}  {' '.join(h.keys) or 'waiting for a copy'}")
+
+
+def _changed(project_root: str, change: Any) -> tuple[K.Holder, ...]:
+    """The path-key file as ``change`` (of what it lists, and this machine's
+    private key) makes it: the holders now."""
+    checkout = Checkout(Path(project_root))
+    text, held = _key_file(checkout)
+    if not held.holders:
+        raise Refused(f"this repository has no {PATH_KEY_FILE}: run 'mipiti-verify init'")
+    now = change(held, load_unlocking_key())
+    _keep(checkout, text, now)
+    return now.holders
+
+
+def _have_it(holders: tuple[K.Holder, ...]) -> None:
+    for h in holders:
+        if h.copies:
+            say(f"  {h.name} (key {h.key_id})")
+
+
+@path_key.command(name="add")
+@click.argument("names", nargs=-1, required=True)
+@_project
+def path_key_add(names: tuple[str, ...], project_root: str) -> None:
+    """Give NAMES, whose lines are in .mipiti/path-key, a copy of the key.
+
+    Run by anyone who has one. Compare each fingerprint printed with the one
+    that machine shows ('mipiti-verify path-key list').
+    """
+    with _told():
+        for h in _changed(project_root, lambda held, private: K.give(held, private, names)):
+            if h.name in names:
+                say(f"{h.name} (key {h.key_id}) can now open the path key.")
+        say(f"Commit {PATH_KEY_FILE} by pull request.")
+
+
+def _rotated(now: tuple[K.Holder, ...]) -> None:
+    say("A new key encrypts paths from here on. It was given to:")
+    _have_it(now)
+    say(f"Commit {PATH_KEY_FILE} by pull request. Then run 'mipiti-verify protect MODEL_ID' for "
+        "each model, which encrypts what it holds with the new key, and drop the earlier one "
+        "with 'mipiti-verify path-key retire'.")
+
+
+@path_key.command(name="remove")
+@click.argument("name")
+@_project
+def path_key_remove(name: str, project_root: str) -> None:
+    """Remove NAME, and make a new key it is not given.
+
+    What NAME could read before, it still can: nothing takes a key back. The
+    other files that list it are named, and left to you: taking an approver's
+    line out also stops what it approved.
+    """
+    with _told():
+        gone: list[K.Holder] = []
+
+        def change(held: K.KeyFile, private: Any) -> K.KeyFile:
+            gone.append(held.named(name))
+            return K.rotate(held, private, name)
+
+        _rotated(_changed(project_root, change))
+        also = _also_listed(Checkout(Path(project_root)), gone[0])
+        if also:
+            say(f"{name} is still listed in {', '.join(also)}: take its line out of each, in the "
+                "same pull request. Checks it approved stop until 'mipiti-verify approve' "
+                "approves them again.")
+
+
+def _also_listed(checkout: Checkout, gone: K.Holder) -> list[str]:
+    """The other files with a line of this machine's: of its name, or its key."""
+    public = base64.b64encode(gone.public).decode("ascii")
+    out = []
+    for file in (APPROVERS_FILE, READERS_FILE, AGENTS_FILE):
+        path = checkout.root / file
+        text = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+        lines = [line.split("#", 1)[0].split() for line in text.splitlines()]
+        if any(words and (words[0] == gone.name or words[1:2] == [f"{K.ALGORITHM}:{public}"])
+               for words in lines):
+            out.append(file)
+    return out
+
+
+@path_key.command(name="rotate")
+@_project
+def path_key_rotate(project_root: str) -> None:
+    """Make a new key, given to everyone who has the one in use.
+
+    After a merge or an edit by hand, the file no longer says who the key was
+    given to. This settles it, once you confirm that everyone listed should
+    have the new key.
+    """
+    def change(held: K.KeyFile, private: Any) -> K.KeyFile:
+        if K.is_whole(held, private):
+            return K.rotate(held, private)
+        say(f"{PATH_KEY_FILE} changed by a merge or by hand. It lists:")
+        _have_it(held.holders)
+        if not click.confirm("Give each of them a new key?"):
+            raise Refused("nothing was changed")
+        return K.rotate(held, private, confirmed=True)
+
+    with _told():
+        _rotated(_changed(project_root, change))
+
+
+@path_key.command(name="retire")
+@click.argument("key_id")
+@_project
+def path_key_retire(key_id: str, project_root: str) -> None:
+    """Drop the earlier key KEY_ID.
+
+    What it encrypted no longer opens: run 'mipiti-verify protect' on every
+    model first. Earlier versions of a model keep what they were written with.
+    """
+    with _told():
+        _changed(project_root, lambda held, private: K.retire(held, private, key_id))
+        say(f"Dropped {key_id}. Commit {PATH_KEY_FILE} by pull request.")
+
+
+@path_key.command(name="new-ci-key")
+@click.option("--name", default="ci", show_default=True, help="Its name in .mipiti/path-key")
+@click.option("--store", default=None, metavar="COMMAND",
+              help="The command that keeps the secret, given it on standard input, such as "
+                   f"'gh secret set {CI_ENV_KEY}'")
+@click.option("--print", "printed", is_flag=True,
+              help="Print the secret instead, to paste into your CI's secret store")
+@_project
+def path_key_new_ci_key(name: str, store: str | None, printed: bool, project_root: str) -> None:
+    """Make CI's key and list it.
+
+    CI holds this one secret. It opens the path key and nothing else: it can
+    approve no check.
+    """
+    with _told():
+        if bool(store) == printed:
+            raise Refused("say where the secret goes: --store COMMAND, or --print")
+        secret, public = new_ci_key()
+        checkout = Checkout(Path(project_root))
+        text, held = _key_file(checkout)
+        _free(_name(name), [h.name for h in held.holders])
+        listed = K.give(K.waiting(held, name, public), load_unlocking_key(), [name])
+        if store:
+            _run(store, secret.encode("ascii"))
+        else:
+            click.echo(secret)
+        _keep(checkout, text, listed)
+        say(f"Listed {name}. Commit {PATH_KEY_FILE} by pull request, and give the CI job the "
+            f"secret as {CI_ENV_KEY}.", err=True)
 
 
 @click.command()
@@ -131,41 +350,35 @@ def _reader_key(name: str | None) -> bytes:
 def init(name: str | None, reader: bool, project_root: str) -> None:
     """Set this repository and this machine up.
 
-    Makes the repository's path key where it has none, this machine's
-    approval key, and the line that lets it approve what CI runs. Commit the
-    files it names by pull request. Run again, it changes nothing that is
-    there.
+    Makes this machine's key where it has none, the repository's path key
+    where it has none, and the lines that let this machine open the one and
+    approve what CI runs. The files hold public keys and encrypted copies, no
+    secret: commit them by pull request. Run again, it changes nothing that
+    is there.
     """
     with _told():
         checkout, changed = Checkout(Path(project_root)), []
-        if (checkout.root / PATH_KEY_FILE).exists():
-            _ = checkout.keys
-        else:
-            _append(checkout.root / PATH_KEY_FILE, new_key_line())
+        opens = _opening_public(name)
+        if _join(checkout, name, opens):
             changed.append(PATH_KEY_FILE)
         approvers = checkout.approvers
-        try:
-            private = load_approval_key()
-        except NoMachineKey:
-            _name(name)
-            new_approval_key()
-            private = load_approval_key()
-        public = private.public_key().public_bytes_raw()
+        public = load_approval_key().public_key().public_bytes_raw()
         if all(a.public != public for a in approvers):
             line = approver_line(_free(_name(name), [a.name for a in approvers]), public)
             _append(checkout.root / APPROVERS_FILE, line)
             changed.append(APPROVERS_FILE)
         if reader:
             readers = checkout.readers
-            opens = _reader_key(name)
             if all(r.public != opens for r in readers):
                 _append(checkout.root / READERS_FILE,
                         reader_line(_free(_name(name), [r.name for r in readers]), opens))
                 changed.append(READERS_FILE)
         if not changed:
-            say("This repository and this machine are set up.")
+            say("This machine is listed: nothing to change.")
             return
         say("Commit by pull request:\n" + "\n".join(f"  {c}" for c in changed))
+        if len(_key_file(checkout)[1].holders) == 1:
+            say("CI needs a key of its own: make it with 'mipiti-verify path-key new-ci-key'.")
         hidden = [c for c in changed if _git(checkout.root, "check-ignore", c, check=False)]
         if hidden:
             say(f"Git ignores {', '.join(hidden)}: CI would not find them. Un-ignore them.",
@@ -215,11 +428,14 @@ def _apply(model_id: str, project_root: str, repo_name: str, yes: bool, expect: 
             served = [s for s in served if s.get("kind") == "assertion"]
         items = P.read_items(served, keys, model_id, private, unapproved,
                              P.repository_at(checkout.root, load_approval_key).files)
-        failed = [i for i in items if i.problem]
+        failed = [i for i in items if i.problem and not i.elsewhere]
         todo = P.changes(items)
         _listed(items)
         for item in failed:
             say(f"\nLeft as it is: {item.label or item.ref}: {item.problem}", err=True)
+        others = sum(i.elsewhere for i in items)
+        if others:
+            say(f"\n{others} encrypted with another repository's key: left for it.", err=True)
         if not todo:
             say("Nothing to encrypt or approve.")
             if failed:
@@ -269,7 +485,11 @@ def approve(model_id: str, **options: Any) -> None:
 @_confirming
 def protect(model_id: str, **options: Any) -> None:
     """Encrypt every path MODEL_ID holds of this repository, and approve its
-    assertions, after one confirmation."""
+    assertions, after one confirmation.
+
+    Run it again after 'path-key rotate' or 'path-key remove': what an earlier
+    key encrypted is opened here and encrypted with the key in use.
+    """
     with _told():
         _apply(model_id, only_approve=False, **options)
 
@@ -360,7 +580,7 @@ def _private(service_account: str | None, unwrap: str | None) -> Any:
     """The reader key: this machine's, or a service account's, unwrapped in
     memory by the command given."""
     if not service_account and not unwrap:
-        return load_agent_key()
+        return load_opening_key()
     if not service_account or not unwrap:
         raise Refused("--service-account FILE and --unwrap COMMAND go together")
     from cryptography.hazmat.primitives.asymmetric import mlkem  # noqa: PLC0415
@@ -376,12 +596,20 @@ def _private(service_account: str | None, unwrap: str | None) -> Any:
 def _through(command: str, data: bytes) -> bytes:
     """``data`` through a command of the caller's own, such as a cloud
     provider's KMS client: standard input to standard output, no shell."""
-    argv = shlex.split(command)
+    out = _run(command, data)
+    if not out:
+        raise Refused("the command answered nothing")
+    return out
+
+
+def _run(command: str, data: bytes) -> bytes:
+    """The standard output of ``command``, given ``data``."""
     try:
-        out = subprocess.run(argv, input=data, stdout=subprocess.PIPE, timeout=120)
-    except (OSError, IndexError, subprocess.SubprocessError) as e:
+        out = subprocess.run(shlex.split(command), input=data, stdout=subprocess.PIPE,
+                             timeout=120)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as e:
         raise Refused(f"the command could not run: {type(e).__name__}") from e
-    if out.returncode or not out.stdout:
+    if out.returncode:
         raise Refused(f"the command failed (exit status {out.returncode})")
     return out.stdout
 
@@ -500,14 +728,14 @@ def readers_list(project_root: str) -> None:
 @readers.command(name="new-key")
 @click.argument("name")
 def readers_new_key(name: str) -> None:
-    """Make this machine's reader key, or find it, and print its line.
+    """Print this machine's line, its key made where it has none.
 
     Add the line to .mipiti/readers by pull request: runs from then on are
     encrypted for it. Someone who can already open the earlier ones adds it to
     those with 'readers add'.
     """
     with _told():
-        click.echo(reader_line(_name(name), _reader_key(name)))
+        click.echo(reader_line(_name(name), _opening_public(name)))
 
 
 @readers.command(name="new-service-account")
@@ -658,7 +886,7 @@ def open_originals(model_id: str, results: tuple[str, ...], output_format: str,
             sys.exit(1)
 
 
-COMMANDS = (init, approve, protect, protect_json, open_json, changed, readers, share_results,
-            open_originals)
+COMMANDS = (init, path_key, approve, protect, protect_json, open_json, changed, readers,
+            share_results, open_originals)
 
 __all__ = ["COMMANDS"]

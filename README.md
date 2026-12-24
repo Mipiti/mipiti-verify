@@ -52,23 +52,36 @@ What leaves the checkout: a status per span, saying whether the cited code still
 
 ### Setting a repository up
 
-Mipiti is sent no path, line number, value or code of your repository, and CI runs only what someone on your side approved. That takes three small files, committed by pull request:
+Mipiti is sent no path, line number, value or code of your repository, and CI runs only what someone on your side approved. That takes three small files, committed by pull request. They hold public keys and encrypted copies, never a secret:
 
 | File | Holds |
 |---|---|
-| `.mipiti/path-key` | the key paths are encrypted with. Whoever has the repository can read and make references; Mipiti cannot |
+| `.mipiti/path-key` | who can open the key paths are encrypted with: one line a machine, and one for CI, each with a public key and a copy of the path key that only its private key opens |
 | `.mipiti/approvers` | who may approve what CI runs: one line a machine, a name and an Ed25519 public key |
 | `.mipiti/readers` | who can open the explanations as the judge wrote them: one line a machine, a name and an ML-KEM-1024 public key. `results-only` after it lists someone who opens only what is shared with them. Optional |
 
 ```bash
 mipiti-verify init --name alice-laptop --reader   # once a machine: makes what is missing, names what to commit
+mipiti-verify path-key new-ci-key --store 'gh secret set MIPITI_CI_KEY'   # once a repository: CI's own key
 mipiti-verify protect <model_id>                  # encrypts the paths a model holds, and approves its assertions
 mipiti-verify approve <model_id>                  # approves assertions written since, listed in full first
 ```
 
-The private keys stay on the machine: in the operating system's keychain, or in an owner-only file outside the repository where there is none.
+**Two secrets, neither in the repository.** Each machine has one, from which its approval key and the key that opens what is encrypted for it are derived. It stays in the operating system's keychain, or in an owner-only file outside the repository where there is none; a container is given it in `MIPITI_MACHINE_KEY`. CI has one of its own, `MIPITI_CI_KEY`, held in your CI's secret store. It opens the path key and nothing else: it cannot approve what CI runs.
 
-**Protect `.mipiti/` as you protect your workflow files.** These files are read at these paths, from the root of the repository at the commit CI runs on; no option or variable moves them. Whoever can change them decides who approves what CI runs and who can open the explanations, so have a change to them reviewed by the people you trust with that. On GitHub, name owners for the directory and for `CODEOWNERS` itself, and turn on "Require review from Code Owners" for the default branch, without which the file only suggests reviewers:
+**Who can open the path key.** On a machine new to the repository, `init` adds a line that waits. Once that line is committed, someone who has the key gives it a copy:
+
+```bash
+mipiti-verify path-key list              # everyone listed, with the fingerprint of each key
+mipiti-verify path-key add bob-desktop   # gives a waiting machine its copy; compare the fingerprint with Bob's
+mipiti-verify path-key remove bob-desktop   # and makes a new key it is not given
+mipiti-verify path-key rotate            # a new key, for everyone who has the one in use
+mipiti-verify path-key retire <key id>   # drops an earlier key, and what it encrypted no longer opens
+```
+
+After a new key, run `protect` for each model, which encrypts again what the earlier key encrypted. The file is sealed with the key in use, so a merge of two changes to it, or an edit by hand, opens nothing until someone settles it. Take the file whole from one side and make the other change again, or run `path-key rotate`, which lists everyone and asks before it gives them a new key. Two things nothing can undo: a machine removed still opens what it could open before, and a pull request that puts back an earlier version of the file puts back who it listed, so review such a change as you would a new line. `path-key remove` names the other files that still list the machine: take its line out of those too, in the same pull request.
+
+**Protect `.mipiti/` as you protect your workflow files.** These files are read at these paths, from the root of the repository at the commit CI runs on; no option or variable moves them. Whoever can change them decides who approves what CI runs and who is given the explanations and the path key, so have a change to them reviewed by the people you trust with that. On GitHub, name owners for the directory and for `CODEOWNERS` itself, and turn on "Require review from Code Owners" for the default branch, without which the file only suggests reviewers:
 
 ```
 # .github/CODEOWNERS
@@ -79,7 +92,7 @@ The private keys stay on the machine: in the operating system's keychain, or in 
 
 GitLab has the same in its own `CODEOWNERS`, with "Require approval from code owners" on the protected branch. Review protects the branch a change is merged into: before that, a run on another branch uses the files that branch holds, so keep your keys and the runs you rely on to the protected branch. One list serves the whole repository; a monorepo's teams share it.
 
-- **References.** A path, a glob, a module file's name, a cited range or an expected hash is sent as `mp1.<key id>.<ciphertext>`. The same path always gives the same reference, so Mipiti can tell that two are equal, and nothing more. In a public repository the key is public, as the code is.
+- **References.** A path, a glob, a module file's name, a cited range or an expected hash is sent as `mp1.<key id>.<ciphertext>`. The same path always gives the same reference, so Mipiti can tell that two are equal, and nothing more. A public repository's paths can be read in the repository itself.
 - **Approvals.** `run` and the `attest-*` commands read and run nothing for an assertion no listed key approved exactly as it stands: it is reported `skipped`, with the reason, and proves nothing until it is approved. No option turns this off. An approval also names what the assertion is evidence for: the control, assumption or functional test, and its text at the time. An assertion filed elsewhere since, or whose control was reworded, still runs. `audit` names it, and `approve` lists it to be approved again. Whether evidence is enough for a control is Mipiti's judgement, which you can check by reading the two together. Removing a line from `.mipiti/approvers` stops what that key approved. With `--yes`, `protect` and `approve` need `--expect` and the digest printed beside the list that was read.
 - **What a result says.** Copied code, values, paths and line numbers are removed from a result's text before it is signed and sent, by comparing it with the source the check read. Names of functions and classes stay. Copies are what it removes: a judge's own description of what the code does is sent. Fingerprints of files are keyed.
 - **A request of your own.** `mipiti-verify protect-json request.json` prints a JSON request with its paths encrypted and its assertions approved. Say what the assertions are evidence for beside them: `{"evidence_for": {"id": "CTRL-01", "text": "the control's text"}, "assertions": [...]}`. It is signed, and left out of what is printed. The command contacts nothing.
@@ -234,7 +247,7 @@ Lists, per component of the model, the code that changed since a baseline the mo
 
 Files are cut into line chunks by their content (any language, any text), and each unit is sent as an HMAC token under CI's token key. The key is `MIPITI_SEEN_KEY` (or `--key`): a secret held in your CI's secret store alone, or a MAC key in a key service (`awskms:<key ARN>`, `gcpkms:<key version name>`, `vault-transit:<mount>/<key>`). It is never committed, never shared with a developer's machine and never passes through the platform. Without a key only the commit and per-component counts are sent, and the run cannot say which changed code is unseen.
 
-Where each unit stands (its file and line range, never its code) is sent only encrypted to the developer machines `.mipiti/seen-agents` lists at the run's commit: one line per machine, a name and an ML-KEM-1024 public key. The list is read from the checkout, never from the platform, so the platform cannot add a key of its own. The ciphertext (AES-256-GCM, its key wrapped to each machine through ML-KEM-1024 and HKDF-SHA256) is bound to its report's model, repository, ref, commit and units, padded to a size the report's counts give, and signed with the report. `--new-agent-key` keeps the machine's private key in the operating system's keychain, or, where there is none, in an owner-only file under the user's configuration directory (`~/.config/mipiti/seen-agent.key`); `--open` refuses a key file inside a git working tree or readable by another user. A container is given it in `MIPITI_SEEN_AGENT_KEY`. Removing a machine's line stops the reports after it from being readable by that key; a key that leaked exposes paths and line ranges of the reports it could open, never code. With no machine listed a report carries its tokens and no locations.
+Where each unit stands (its file and line range, never its code) is sent only encrypted to the developer machines `.mipiti/seen-agents` lists at the run's commit: one line per machine, a name and an ML-KEM-1024 public key. The list is read from the checkout, never from the platform, so the platform cannot add a key of its own. The ciphertext (AES-256-GCM, its key wrapped to each machine through ML-KEM-1024 and HKDF-SHA256) is bound to its report's model, repository, ref, commit and units, padded to a size the report's counts give, and signed with the report. `--new-agent-key` lists the machine's own key, the one `init` uses, and makes it where there is none: it is kept in the operating system's keychain, or, where there is none, in an owner-only file under the user's configuration directory (`~/.config/mipiti/seen-agent.key`). `--open` refuses a key file inside a git working tree or readable by another user. A container is given it in `MIPITI_MACHINE_KEY`. Removing a machine's line stops the reports after it from being readable by that key; a key that leaked exposes paths and line ranges of the reports it could open, never code. With no machine listed a report carries its tokens and no locations.
 
 `--open` verifies that the report was signed by your CI, for this repository at its commit, before it reads it; it refuses one that was not unless given `--allow-unsigned`, in which case you answer for what it lists. It sends nothing.
 
@@ -513,6 +526,7 @@ jobs:
       - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
         with:
           api-key: ${{ secrets.MIPITI_API_KEY }}
+          ci-key: ${{ secrets.MIPITI_CI_KEY }}
           workspace-pq-signing-key: awskms:arn:aws:kms:<region>:<account>:key/<key-id>
 ```
 
@@ -532,6 +546,7 @@ jobs:
           GOOGLE_OAUTH_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
         with:
           api-key: ${{ secrets.MIPITI_API_KEY }}
+          ci-key: ${{ secrets.MIPITI_CI_KEY }}
           workspace-pq-signing-key: gcpkms:projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>/cryptoKeyVersions/1
 ```
 
@@ -545,6 +560,7 @@ jobs:
           VAULT_JWT_AUDIENCE: https://vault.example.com
         with:
           api-key: ${{ secrets.MIPITI_API_KEY }}
+          ci-key: ${{ secrets.MIPITI_CI_KEY }}
           workspace-pq-signing-key: vault-transit:transit/mipiti-companion
 ```
 
@@ -556,6 +572,7 @@ Every private-key option takes the PEM text itself as well as a file's path: `--
       - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
         with:
           api-key: ${{ secrets.MIPITI_API_KEY }}
+          ci-key: ${{ secrets.MIPITI_CI_KEY }}
           workspace-pq-signing-key: ${{ secrets.MIPITI_PQ_KEY }}   # the PEM text of pq-private.pem
 ```
 
@@ -611,6 +628,7 @@ jobs:
         with:
           # Required
           api-key: ${{ secrets.MIPITI_API_KEY }}
+          ci-key: ${{ secrets.MIPITI_CI_KEY }}
 
           # The key the code a model has not seen is reported under, so the
           # run can say which changed code no review covers. Held as a CI
@@ -672,6 +690,7 @@ steps:
   - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
     with:
       api-key: ${{ secrets.MIPITI_API_KEY }}
+      ci-key: ${{ secrets.MIPITI_CI_KEY }}
       all: true
       require-attestation: true
 ```
@@ -744,6 +763,7 @@ Coverage formats accepted by `--coverage`: coverage.py JSON (`coverage json`; wi
       - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
         with:
           api-key: ${{ secrets.MIPITI_API_KEY }}
+          ci-key: ${{ secrets.MIPITI_CI_KEY }}
           junit-report: report.xml
           coverage-report: coverage.json
 ```
@@ -752,12 +772,12 @@ Coverage formats accepted by `--coverage`: coverage.py JSON (`coverage json`; wi
 
 `attest-dependence` and `attest-reach` run your tests, so the action does not run them: its step holds the Mipiti API key, the tier-2 provider key and any signing key it is given, and a test, or anything the test imports, can read its own process's environment or print it into the log. Setting `dependence-pairs` or `reach-pairs` fails the step and says so. Run the two commands with the CLI where none of those keys is, and the action reads what they signed:
 
-- **In a job of their own** (recommended). Within one job, a process a test starts can outlive its step and share the runner with the later step that holds the keys; another job runs on a fresh runner. The test job needs `id-token: write` to sign keylessly, and no secret. It uploads `.mipiti/attestations/` and the verify job downloads it into its checkout: an attestation names the workflow and commit it was signed under, so the verify job, in the same workflow run at the same commit, accepts it (see "Tests and verification in separate jobs" above).
+- **In a job of their own** (recommended). Within one job, a process a test starts can outlive its step and share the runner with the later step that holds the keys; another job runs on a fresh runner. The test job needs `id-token: write` to sign keylessly, and one secret, `MIPITI_CI_KEY`, to read the paths of fetched pairs. It uploads `.mipiti/attestations/` and the verify job downloads it into its checkout: an attestation names the workflow and commit it was signed under, so the verify job, in the same workflow run at the same commit, accepts it (see "Tests and verification in separate jobs" above).
 - **In an earlier step of the same job.** The keys are then in no test's process, which stops a test reading or printing them; it does not stop a process the test step leaves running.
 
-Both commands, and `attest-construction`, refuse to start in a step whose environment holds a Mipiti key (`MIPITI_API_KEY`, the approval key, a reader's key, a key a run is signed with), and what they start is not handed the attestations' own signing key. The pairs a model names are therefore fetched first, by `mipiti-verify fetch-pairs MODEL_ID` in a job that holds the API key and runs nothing, and passed on as a file. The file holds each assertion as Mipiti holds it: paths encrypted, test and symbol names and the description in the clear, so anyone who can download the workflow's artifacts can read those. The job that runs the tests checks each approval against `.mipiti/approvers` itself, so an altered file can name no test your side did not approve. A repository that names its pairs with `--pair` needs no `pairs` job.
+Both commands, and `attest-construction`, refuse to start in a step whose environment holds a Mipiti key (`MIPITI_API_KEY`, a machine's key, the seen key, a key a run is signed with), and what they start is not handed the two they may hold: the attestations' own signing key and `MIPITI_CI_KEY`. The pairs a model names are therefore fetched first, by `mipiti-verify fetch-pairs MODEL_ID` in a job that holds the API key and runs nothing, and passed on as a file. The file holds each assertion as Mipiti holds it: paths encrypted, test and symbol names and the description in the clear, so anyone who can download the workflow's artifacts can read those. The job that runs the tests checks each approval against `.mipiti/approvers` itself, so an altered file can name no test your side did not approve. A repository that names its pairs with `--pair` needs no `pairs` job.
 
-What stays open: a job that signs keylessly lets its tests sign as that workflow too, so a malicious test could sign a false result. It can neither read nor use a Mipiti key.
+What stays open: a job that signs keylessly lets its tests sign as that workflow too, so a malicious test could sign a false result. It could also read `MIPITI_CI_KEY` from the command that started it, which opens paths it can list for itself and approves nothing. No other Mipiti key is where it could be read.
 
 ```yaml
 jobs:
@@ -782,7 +802,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write          # signs the attestations keylessly; this job holds no secret
+      id-token: write          # signs the attestations keylessly
     steps:
       - uses: actions/checkout@<pinned-sha> # vX.Y.Z
       - uses: actions/download-artifact@<pinned-sha> # vX.Y.Z
@@ -795,6 +815,8 @@ jobs:
           mipiti-verify attest-tests --junit report.xml
           mipiti-verify attest-dependence --pairs-from .mipiti/test-pairs.json
           mipiti-verify attest-reach --pairs-from .mipiti/test-pairs.json
+        env:
+          MIPITI_CI_KEY: ${{ secrets.MIPITI_CI_KEY }}   # reads the paths; handed to no test
       - uses: actions/upload-artifact@<pinned-sha> # vX.Y.Z
         with:
           name: mipiti-attestations
@@ -816,6 +838,7 @@ jobs:
       - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
         with:
           api-key: ${{ secrets.MIPITI_API_KEY }}
+          ci-key: ${{ secrets.MIPITI_CI_KEY }}
           all: true
           tier2-provider: openai
           tier2-api-key: ${{ secrets.OPENAI_API_KEY }}
@@ -1007,6 +1030,7 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 | `tier2-provider` | No | `""` | AI provider: `openai`, `anthropic`, or `ollama` |
 | `tier2-model` | No | `""` | Model name; empty for the provider's default (`gpt-6-luna`, `claude-sonnet-5-5`, `llama3.1`) |
 | `tier2-api-key` | No | `""` | Provider API key (OpenAI or Anthropic) |
+| `ci-key` | No | `""` | CI's key to the repository's encrypted paths, held as a CI secret (see [Setting a repository up](#setting-a-repository-up)). Without it no check that names a file can run |
 | `project-root` | No | `"."` | Project root directory |
 | `reverify` | No | `true` | Re-verify all assertions, not just pending. Catches regressions. |
 | `dry-run` | No | `false` | Run verifiers but don't submit results |

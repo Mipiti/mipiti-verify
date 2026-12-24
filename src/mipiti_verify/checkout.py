@@ -14,10 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from .approvals import APPROVERS_FILE, parse_approvers, problem
-from .code_refs import PathKeys, RefError, load_keys
+from .code_refs import PathKeys, RefError
 from .file_access import refusal, repository_files, repository_root
 from .originals import READERS_FILE, Reader, parse_readers
 from .outbound import Outbound, is_config
+from .path_key import load_keys
 
 #: Why an assertion was not run.
 NOT_APPROVED = "not_approved"

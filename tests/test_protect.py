@@ -195,6 +195,52 @@ def test_a_model_is_protected_whole_and_only_where_something_changes():
     assert "assertion:a2" in [c["ref"] for c in more]
 
 
+def test_after_a_rotation_everything_is_written_with_the_new_key():
+    """Whatever kind of thing it is; what is under the new key is left."""
+    first = {i.ref: i.now for i in read_items(_served(), KEYS, "m1", PRIVATE)}
+    held = [{**s, **{k: v for k, v in first[s["ref"]].items() if k != "value"},
+             **({"cite" if s["kind"] == "cite" else "value": first[s["ref"]]["value"]}
+                if "value" in first[s["ref"]] else {})} for s in _served()[:5]]
+    now = PathKeys((PathKey(b"n" * 64), *KEYS.keys))
+    items = read_items(held, now, "m1", PRIVATE)
+    assert [i.ref for i in items if i.now] == [s["ref"] for s in held]
+    assert KEYS.keys[0].key_id not in json.dumps(changes(items))
+    a1 = items[0]
+    assert a1.shown["params"] == {"file": "src/auth.py"}
+    assert problem(a1.now["approval"], APPROVERS, "m1", "file_exists", a1.now["params"],
+                   "there") == ""
+    done = [{**s, **{k: v for k, v in i.now.items() if k != "value"},
+             **({"cite" if s["kind"] == "cite" else "value": i.now["value"]}
+                if "value" in i.now else {})} for s, i in zip(held, items)]
+    assert changes(read_items(done, now, "m1", PRIVATE)) == []
+
+
+@pytest.mark.parametrize("place", [
+    KEYS.seal_path("src/auth.py"),
+    KEYS.seal_cite({"path": "src/auth.py", "lines": "1-2", "digest": "0" * 64})])
+def test_a_place_that_is_a_path_or_a_citation_is_renewed_as_what_it_is(place):
+    """The server cannot tell which it holds; the key can."""
+    held = {"ref": "finding:f1:claim", "etag": "7", "kind": "place", "value": place}
+    (same,) = read_items([held], KEYS, "m1", PRIVATE)
+    assert same.shown == {"path": "src/auth.py"} and not same.now and not same.problem
+    now = PathKeys((PathKey(b"n" * 64), *KEYS.keys))
+    (item,) = read_items([held], now, "m1", PRIVATE)
+    token = item.now["value"]
+    assert token.split(".")[1] == now.keys[0].key_id
+    assert open_references(token, lambda: now) == open_references(place, lambda: KEYS)
+    (theirs,) = read_items([{**held, "unplaced": True}], OTHER, "m1", PRIVATE)
+    assert theirs.elsewhere and not theirs.now
+
+
+def test_what_another_repositorys_key_wrote_is_left_to_it():
+    held = {"ref": "component:c3", "etag": "6", "kind": "path", "value": OTHER.seal_path("src")}
+    (marked,) = read_items([{**held, "unplaced": True}], KEYS, "m1", PRIVATE)
+    assert marked.elsewhere and not marked.now
+    # One the server says is this repository's is a problem to be told.
+    (placed,) = read_items([held], KEYS, "m1", PRIVATE)
+    assert placed.problem and not placed.elsewhere
+
+
 def test_an_assertion_the_server_files_under_nothing_is_not_approved():
     held = {k: v for k, v in _served()[0].items() if not k.startswith("subject")}
     (item,) = read_items([held], KEYS, "m1", PRIVATE)

@@ -20,6 +20,10 @@ inputs:
     description: API base URL
     required: false
     default: "https://api.mipiti.io"
+  ci-key:
+    description: "CI's key to the repository's encrypted paths, held as a CI secret (MIPITI_CI_KEY). Make it once with 'mipiti-verify path-key new-ci-key'. Without it no check that names a file can run."
+    required: false
+    default: ""
   tier2-provider:
     description: "AI provider for Tier 2 verification: openai, anthropic, or ollama"
     required: false
@@ -124,6 +128,7 @@ runs:
   env:
     MIPITI_API_KEY: ${{ inputs.api-key }}
     MIPITI_BASE_URL: ${{ inputs.base-url }}
+    INPUT_CI_KEY: ${{ inputs.ci-key }}
     INPUT_TIER2_API_KEY: ${{ inputs.tier2-api-key }}
     INPUT_MODEL_ID: ${{ inputs.model-id }}
     INPUT_ALL: ${{ inputs.all }}

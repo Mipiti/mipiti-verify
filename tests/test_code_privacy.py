@@ -9,6 +9,7 @@ import base64
 import gzip
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from unittest.mock import patch
@@ -23,10 +24,11 @@ from mipiti_verify import client as client_module
 from mipiti_verify import machine_keys
 from mipiti_verify.cli import main
 from mipiti_verify.client import MipitiClient
-from mipiti_verify.code_refs import RefError, is_token, load_keys
+from mipiti_verify.code_refs import RefError, is_token
 from mipiti_verify.customer_dsse_verifier import key_fingerprint
+from mipiti_verify.path_key import load_keys
 from mipiti_verify.runner import Runner
-from mipiti_verify.seen_locations import new_agent_key
+from mipiti_verify.seen_locations import agent_line
 
 pytestmark = pytest.mark.usefixtures("real_checkout")
 
@@ -42,8 +44,7 @@ def _git(root, *args):
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
     monkeypatch.setattr(machine_keys, "_keyring", lambda: None)
-    for name in ("GITHUB_REPOSITORY", "CI_PROJECT_PATH", "MIPITI_APPROVAL_KEY",
-                 "MIPITI_SEEN_AGENT_KEY"):
+    for name in ("GITHUB_REPOSITORY", "CI_PROJECT_PATH", "MIPITI_MACHINE_KEY", "MIPITI_CI_KEY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "home"))
     root = tmp_path / "repo"
@@ -189,12 +190,150 @@ def _protected(root):
 def test_init_sets_up_once_and_changes_nothing_after(repo):
     out = _cli(repo, "init", "--name", "laptop", "--reader")
     held = {n: (repo / ".mipiti" / n).read_text() for n in ("path-key", "approvers", "readers")}
-    assert all(f".mipiti/{n}" in out for n in held)
+    assert "new-ci-key" in out and all(f".mipiti/{n}" in out for n in held)
     for secret in (repo.parent / "home" / "mipiti").iterdir():
         assert secret.stat().st_mode & 0o077 == 0
         assert secret.read_text().strip() not in out + "".join(held.values())
-    assert "are set up" in _cli(repo, "init", "--reader")
+    assert "nothing to change" in _cli(repo, "init", "--reader")
     assert held == {n: (repo / ".mipiti" / n).read_text() for n in held}
+
+
+def _bytes_of(text):
+    """Every stretch of ``text`` that could be a key: decoded from base64 and
+    from hexadecimal, and as it stands."""
+    yield text.encode()
+    for word in re.findall(r"[A-Za-z0-9+/_-]{16,}", text):
+        body = word.replace("-", "+").replace("_", "/")
+        yield base64.b64decode(body + "=" * (-len(body) % 4) if len(body) % 4 != 1 else body[:-1])
+        if re.fullmatch(r"(?:[0-9a-fA-F]{2})+", word):
+            yield bytes.fromhex(word)
+
+
+def test_no_file_to_commit_holds_a_key(repo, tmp_path):
+    """Whatever the commands write into the repository: no secret of this
+    machine, of CI or of the repository is in it, however it is written."""
+    before = {p for p in repo.rglob("*") if p.is_file()}
+    _cli(repo, "init", "--name", "laptop", "--reader")
+    kept = tmp_path / "ci-secret"
+    keep = _filter(tmp_path, "keep.py", f"open({str(kept)!r}, 'wb').write(d)")
+    out = _cli(repo, "path-key", "new-ci-key", "--store", keep)
+    out += _cli(repo, "path-key", "rotate")
+    secrets = [base64.b64decode(machine_keys.MACHINE.file_path().read_text()),
+               base64.b64decode(kept.read_text().split(":")[1]),
+               machine_keys.load_approval_key().private_bytes_raw(),
+               *(k.raw for k in load_keys(repo).keys)]
+    assert len(secrets) == 5
+    # Half a key is enough to look for: none stands in any of them.
+    parts = [s[i:i + 16] for s in secrets for i in range(0, len(s), 16)]
+    written = [p for p in repo.rglob("*") if p.is_file() and p not in before]
+    assert {p.name for p in written} == {"path-key", "approvers", "readers"}
+    for text in (*(p.read_text() for p in written), out):
+        for held in _bytes_of(text):
+            assert not [p for p in parts if p in held]
+    # The look finds a key where there is one.
+    clear = "v1:" + base64.b64encode(secrets[-1]).decode()
+    assert any(parts[-1] in held for held in _bytes_of(clear))
+
+
+def _on(monkeypatch, repo, machine):
+    """The commands after this run on ``machine``."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(repo.parent / machine))
+
+
+def test_a_machine_joins_when_someone_who_has_the_key_adds_it(repo, server, monkeypatch):
+    _protected(repo)
+    keys = load_keys(repo)
+    _on(monkeypatch, repo, "desk")
+    out = _cli(repo, "init", "--name", "desk")
+    assert "path-key add desk" in out and ".mipiti/path-key" in out
+    assert "path-key add desk" in _cli(repo, "protect", "m1", ok=False)
+    assert "nothing to change" in _cli(repo, "init")  # Asked for once.
+    shown = _cli(repo, "path-key", "list").splitlines()
+    assert "waiting" in shown[1] and shown[0].endswith(keys.keys[0].key_id)
+    _on(monkeypatch, repo, "home")
+    fingerprint = shown[1].split()[1]
+    assert fingerprint in _cli(repo, "path-key", "add", "desk")
+    assert "lists no eve" in _cli(repo, "path-key", "add", "eve", ok=False)
+    _on(monkeypatch, repo, "desk")
+    assert load_keys(repo) == keys
+    assert "Nothing" in _cli(repo, "protect", "m1")
+
+
+def test_a_machine_removed_cannot_read_what_is_written_after(repo, server, monkeypatch):
+    _protected(repo)
+    _on(monkeypatch, repo, "desk")
+    _cli(repo, "init", "--name", "desk")
+    # The same machine under another name, found by its key.
+    readers = repo / ".mipiti/readers"
+    held = readers.read_text() if readers.exists() else ""
+    readers.write_text(held + agent_line("tablet")[0] + "\n")
+    _on(monkeypatch, repo, "home")
+    _cli(repo, "path-key", "add", "desk")
+    _on(monkeypatch, repo, "desk")
+    theirs = load_keys(repo)
+    _on(monkeypatch, repo, "home")
+    lists = {n: (repo / ".mipiti" / n).read_text() for n in ("approvers", "readers")}
+    out = _cli(repo, "path-key", "remove", "desk")
+    given, _, also = out.partition("desk is still listed in ")
+    assert "laptop" in given and "desk" not in given and "protect" in given
+    # It is told where else it stands, and those lists are left to a person.
+    assert also.startswith(".mipiti/approvers, .mipiti/readers: ")
+    assert lists == {n: (repo / ".mipiti" / n).read_text() for n in lists}
+    assert "Digest" in _cli(repo, "protect", "m1", input="y\n")
+    file = server.assertions["a1"]["params"]["file"]
+    assert not theirs.opens(file) and not theirs.opens(server.component)
+    # Nothing is under the earlier key any more, so it goes.
+    old = theirs.keys[0].key_id
+    assert old not in json.dumps([server.assertions, server.component])
+    _cli(repo, "path-key", "retire", old)
+    _ci(repo)
+    assert {r["result"] for r in _rows(server, 1).values()} == {"pass"}
+    _on(monkeypatch, repo, "desk")
+    with pytest.raises(RefError, match="does not list"):
+        load_keys(repo)
+
+
+def test_a_file_changed_by_hand_stops_everything_until_a_person_settles_it(repo, server):
+    _protected(repo)
+    _cli(repo, "path-key", "new-ci-key", "--print")
+    path = repo / ".mipiti/path-key"
+    whole = path.read_text()
+    path.write_text("".join(line for line in whole.splitlines(keepends=True)
+                            if not line.startswith("ci ")))
+    with pytest.raises(RefError, match="path-key rotate"):
+        _ci(repo)
+    assert not server.runs
+    changed = path.read_text()
+    out = _cli(repo, "path-key", "rotate", input="n\n", ok=False)
+    assert "laptop" in out and "ci (" not in out and path.read_text() == changed
+    _cli(repo, "path-key", "rotate", input="y\n")
+    _ci(repo)
+    assert {r["result"] for r in _rows(server, 1).values()} == {"pass"}
+
+
+def test_ci_opens_paths_with_its_own_secret_and_approves_nothing(repo, server, tmp_path,
+                                                                 monkeypatch):
+    _protected(repo)
+    kept = tmp_path / "secret"
+    keep = _filter(tmp_path, "keep.py", f"open({str(kept)!r}, 'wb').write(d)")
+    fail = _filter(tmp_path, "fail.py", "sys.exit(3)")
+    held = (repo / ".mipiti/path-key").read_text()
+    assert "exit status 3" in _cli(repo, "path-key", "new-ci-key", "--store", fail, ok=False)
+    assert "--store" in _cli(repo, "path-key", "new-ci-key", ok=False)
+    assert (repo / ".mipiti/path-key").read_text() == held  # Nothing listed that nobody holds.
+    out = _cli(repo, "path-key", "new-ci-key", "--store", keep)
+    assert kept.read_text() not in out
+    assert "already listed" in _cli(repo, "path-key", "new-ci-key", "--store", keep, ok=False)
+    _on(monkeypatch, repo, "runner")
+    with pytest.raises(RefError, match="MIPITI_CI_KEY"):
+        _ci(repo)
+    monkeypatch.setenv("MIPITI_CI_KEY", kept.read_text())
+    _ci(repo)
+    assert {r["result"] for r in _rows(server, 1).values()} == {"pass"}
+    del server.assertions["a1"]["approval"]
+    assert "machine key" in _cli(repo, "approve", "m1", ok=False)
+    printed = _cli(repo, "path-key", "new-ci-key", "--name", "ci2", "--print")
+    assert "mipiti-ci-1:" in printed
 
 
 def test_a_second_machine_adds_its_own_line_and_never_takes_a_name(repo, monkeypatch):
@@ -206,7 +345,10 @@ def test_a_second_machine_adds_its_own_line_and_never_takes_a_name(repo, monkeyp
     key = (repo / ".mipiti/path-key").read_text()
     _cli(repo, "init", "--name", "desk")
     assert len((repo / ".mipiti/approvers").read_text().splitlines()) == 2
-    assert (repo / ".mipiti/path-key").read_text() == key
+    # A name and a public key are added, and nothing it had changes.
+    now = (repo / ".mipiti/path-key").read_text().splitlines()
+    added = [line for line in now if line not in key.splitlines()]
+    assert [len(line.split()) for line in added] == [2] and len(now) == 3
 
 
 def test_init_says_where_git_would_not_carry_the_files(repo):
@@ -250,8 +392,18 @@ def test_what_the_server_names_cannot_rewrite_the_screen(repo, server):
 def test_a_machine_nobody_listed_approves_nothing(repo, server, monkeypatch):
     _cli(repo, "init", "--name", "laptop")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(repo.parent / "other"))
-    machine_keys.new_approval_key()
-    assert "does not list this machine's key" in _cli(repo, "approve", "m1", ok=False)
+    machine_keys.ensure_machine_key()
+    assert "does not list this machine" in _cli(repo, "approve", "m1", ok=False)
+    # Given the path key, it still approves nothing until it is an approver.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(repo.parent / "home"))
+    held = (repo / ".mipiti/approvers").read_text()
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(repo.parent / "other"))
+    _cli(repo, "init", "--name", "other")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(repo.parent / "home"))
+    _cli(repo, "path-key", "add", "other")
+    (repo / ".mipiti/approvers").write_text(held)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(repo.parent / "other"))
+    assert "approvers does not list this machine's key" in _cli(repo, "approve", "m1", ok=False)
 
 
 def test_protect_json_prints_what_may_be_sent_and_contacts_nothing(repo):
@@ -339,18 +491,24 @@ def test_evidence_filed_elsewhere_still_runs_and_is_listed_for_approval(repo, se
     assert "Nothing" in _cli(repo, "approve", "m1")
 
 
+def _another_key():
+    """A path-key file giving this machine a key of another making."""
+    from mipiti_verify import path_key
+    public = machine_keys.load_opening_key().public_key().public_bytes_raw()
+    return path_key.rewritten("", path_key.start("laptop", public))
+
+
 def test_the_lists_are_the_repository_roots_whatever_a_run_is_given(repo, server, monkeypatch):
     """A project below the root, or a variable, brings no list of its own."""
     from mipiti_verify.approvals import approver_line
     from mipiti_verify.checkout import Checkout
-    from mipiti_verify.code_refs import new_key_line
     _protected(repo)
     own = (repo / ".mipiti/approvers").read_text()
     below = repo / "src" / ".mipiti"
     below.mkdir()
     other = machine_keys.Ed25519PrivateKey.generate().public_key().public_bytes_raw()
     (below / "approvers").write_text(approver_line("other", other) + "\n")
-    (below / "path-key").write_text(new_key_line() + "\n")
+    (below / "path-key").write_text(_another_key())
     (below / "readers").write_text("not a reader\n")
     for name in ("APPROVERS", "APPROVERS_FILE", "READERS", "READERS_FILE", "PATH_KEY",
                  "PATH_KEY_FILE"):
@@ -375,6 +533,7 @@ def test_no_command_takes_another_place_for_the_lists():
     named = [(c, p) for c, p in params(main)
              if any(w in p.replace("_", "-") for w in ("approver", "readers", "path-key"))]
     assert named == []
+    assert any(c == " path-key add" for c, _ in params(main))  # The commands were walked.
 
 
 def test_a_removed_approvers_checks_stop(repo, server):
@@ -386,17 +545,14 @@ def test_a_removed_approvers_checks_stop(repo, server):
 
 def test_a_reference_of_a_key_the_repository_lost_is_told(repo, server):
     _protected(repo)
-    from mipiti_verify.code_refs import new_key_line
-    (repo / ".mipiti/path-key").write_text(new_key_line() + "\n")
+    (repo / ".mipiti/path-key").write_text(_another_key())
     _ci(repo)
     assert {r.get("not_run") for r in _rows(server, 1).values()} == {"unreadable_reference"}
 
 
 def test_a_rotated_key_reads_what_the_old_one_wrote(repo, server):
     _protected(repo)
-    from mipiti_verify.code_refs import new_key_line
-    path = repo / ".mipiti/path-key"
-    path.write_text(new_key_line() + "\n" + path.read_text())
+    _cli(repo, "path-key", "rotate")
     _ci(repo)
     assert {r["result"] for r in _rows(server, 1).values()} == {"pass"}
 
@@ -410,7 +566,6 @@ def test_a_repository_with_no_path_key_sends_nothing(repo, server):
 
 
 def test_a_rotated_key_restates_the_fingerprint_and_asks_the_judge_nothing(repo, server):
-    from mipiti_verify.code_refs import new_key_line
     _protected(repo)
     judge = Judge("YES\nThe comparison is constant time.")
     _ci(repo, judge)
@@ -420,8 +575,7 @@ def test_a_rotated_key_restates_the_fingerprint_and_asks_the_judge_nothing(repo,
     server.assertions["a1"]["tier2_cached"] = {
         "evidence_hash": first[field], "status": first["result"],
         "reasoning": first["reasoning"], "consistency_n": 10, "original": first["original"]}
-    path = repo / ".mipiti/path-key"
-    path.write_text(new_key_line() + "\n" + path.read_text())
+    _cli(repo, "path-key", "rotate")
     server.runs.clear()
     asked = len(judge.shown)
     del server.assertions["a2"]
@@ -525,7 +679,7 @@ def origin(judged, monkeypatch):
 def test_access_is_given_only_to_a_key_the_default_branch_lists(judged, server, origin,
                                                                 monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "bob"))
-    line, _ = new_agent_key("bob")
+    line, _ = agent_line("bob")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "home"))
     trusted = ("--trusted-key", str(judged.parent / "ci.pub"))
     sent = len(server.sent)
@@ -622,7 +776,7 @@ def test_the_originals_are_signed_by_what_signs_the_results(repo, tmp_path):
 def test_a_reader_added_later_and_one_shared_with(judged, server, origin, monkeypatch):
     bodies = json.dumps([b["originals"]["originals"] for b in server.runs if b.get("originals")])
     monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "bob"))
-    line, _ = new_agent_key("bob")
+    line, _ = agent_line("bob")
     assert "not among" in _opened(judged, ok=False)["a1"]["problem"]
     trusted = ("--trusted-key", str(judged.parent / "ci.pub"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(judged.parent / "home"))

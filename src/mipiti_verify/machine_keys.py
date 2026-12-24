@@ -1,13 +1,18 @@
-"""Where one machine keeps its own private keys.
+"""Where one machine keeps its own secret.
 
 In the operating system's keychain (through ``keyring``), else in an
 owner-only file under the user's configuration directory, outside any
 repository. On a host built for one job, an environment variable holds it
-instead. A private key is never printed and never replaced unseen.
+instead. It is never printed and never replaced unseen.
 
-A machine has two: the approval key here (Ed25519), which says what CI may
-run, and the agent key (:mod:`mipiti_verify.seen_locations`, ML-KEM-1024),
-which opens what CI encrypted for the people a repository lists.
+A machine has one, from which its two keys are derived: the approval key
+(Ed25519), which says what CI may run, and the opening key (ML-KEM-1024),
+which opens the repository's path key and what CI encrypted for the people a
+repository lists.
+
+CI has a secret of its own (``MIPITI_CI_KEY``), which opens the path key and
+nothing else. No approval key is derived from it, and it is written so that
+no machine takes it for its own.
 
 mipiti-mcp carries this file verbatim; it imports the standard library and
 ``cryptography`` only (``keyring`` where it is installed).
@@ -23,7 +28,10 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import mlkem
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 
 class MachineKeyError(ValueError):
@@ -144,23 +152,69 @@ class MachineKey:
         return str(path)
 
 
-APPROVAL = MachineKey(noun="an approval key", service="mipiti-verify-approval",
-                      account="approval-key", env_key="MIPITI_APPROVAL_KEY",
-                      filename="approval.key", make="mipiti-verify init")
+MACHINE = MachineKey(noun="a machine key", service="mipiti-verify-seen", account="agent-key",
+                     env_key="MIPITI_MACHINE_KEY", filename="seen-agent.key",
+                     make="mipiti-verify init")
+#: The secret CI opens the path key with, and how its text starts.
+CI_ENV_KEY = "MIPITI_CI_KEY"
+CI_PREFIX = "mipiti-ci-1:"
+_SEED_BYTES = 64
+
+
+def _secret(env: dict[str, str] | None) -> bytes:
+    seed, where = MACHINE.load(env)
+    if len(seed) != _SEED_BYTES:
+        raise MachineKeyError(f"{where} does not hold a machine key")
+    return seed
+
+
+def load_opening_key(env: dict[str, str] | None = None) -> mlkem.MLKEM1024PrivateKey:
+    """This machine's opening key, whose public half a repository lists."""
+    return mlkem.MLKEM1024PrivateKey.from_seed_bytes(_secret(env))
 
 
 def load_approval_key(env: dict[str, str] | None = None) -> Ed25519PrivateKey:
-    raw, where = APPROVAL.load(env)
-    if len(raw) != 32:
-        raise MachineKeyError(f"{where} does not hold an approval key")
-    return Ed25519PrivateKey.from_private_bytes(raw)
+    """This machine's approval key. CI's secret is never read here."""
+    return Ed25519PrivateKey.from_private_bytes(HKDF(
+        algorithm=hashes.SHA256(), length=32, salt=None,
+        info=b"mipiti approval key v1").derive(_secret(env)))
 
 
-def new_approval_key(env: dict[str, str] | None = None) -> tuple[Ed25519PrivateKey, str]:
-    """This machine's approval key, made and kept: ``(the key, where)``."""
-    private = Ed25519PrivateKey.generate()
-    return private, APPROVAL.keep(private.private_bytes_raw(), env)
+def ensure_machine_key(env: dict[str, str] | None = None) -> str:
+    """Make this machine's secret where it has none, and say where it was
+    kept; ``""`` where it has one."""
+    try:
+        _secret(env)
+        return ""
+    except NoMachineKey:
+        return MACHINE.keep(os.urandom(_SEED_BYTES), env)
 
 
-__all__ = ["APPROVAL", "MachineKey", "MachineKeyError", "NoMachineKey", "load_approval_key",
-           "new_approval_key"]
+def new_ci_key() -> tuple[str, bytes]:
+    """A secret for CI, as its secret store is given it, and the public key
+    the repository lists for it."""
+    seed = os.urandom(_SEED_BYTES)
+    public = mlkem.MLKEM1024PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+    return CI_PREFIX + base64.b64encode(seed).decode("ascii"), public
+
+
+def load_unlocking_key(env: dict[str, str] | None = None) -> mlkem.MLKEM1024PrivateKey:
+    """The key the path key is opened with: CI's where the job holds it, else
+    this machine's."""
+    env = env if env is not None else dict(os.environ)
+    text = env.get(CI_ENV_KEY, "").strip()
+    if not text:
+        return load_opening_key(env)
+    try:
+        seed = base64.b64decode(text.removeprefix(CI_PREFIX), validate=True)
+    except ValueError:
+        seed = b""
+    if not text.startswith(CI_PREFIX) or len(seed) != _SEED_BYTES:
+        raise MachineKeyError(f"{CI_ENV_KEY} does not hold a key made by 'mipiti-verify path-key "
+                              "new-ci-key'")
+    return mlkem.MLKEM1024PrivateKey.from_seed_bytes(seed)
+
+
+__all__ = ["CI_ENV_KEY", "MACHINE", "MachineKey", "MachineKeyError", "NoMachineKey",
+           "ensure_machine_key", "load_approval_key", "load_opening_key", "load_unlocking_key",
+           "new_ci_key"]

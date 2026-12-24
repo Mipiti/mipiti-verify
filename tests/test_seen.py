@@ -602,19 +602,19 @@ def no_keychain(monkeypatch):
 
 def test_a_new_agent_key_is_kept_owner_only_outside_the_repository(tmp_path, no_keychain):
     env = {"XDG_CONFIG_HOME": str(tmp_path / "cfg")}
-    line, where = L.new_agent_key("alice-laptop", env)
+    line, where = L.agent_line("alice-laptop", env)
     assert where == str(tmp_path / "cfg" / "mipiti" / "seen-agent.key")
     assert os.stat(where).st_mode & 0o777 == 0o600
     private = L.load_agent_key(env)
     assert L.parse_roster(line)[0].public == private.public_key().public_bytes_raw()
     assert "alice-laptop mlkem1024:" in line and open(where).read().strip() not in line
-    with pytest.raises(L.LocationsError, match="already holds"):
-        L.new_agent_key("alice-laptop", env)
+    # Asked again, the same key: one is never replaced.
+    assert L.agent_line("alice-laptop", env) == (line, "")
 
 
 def test_a_key_file_others_can_read_is_refused(tmp_path, no_keychain):
     env = {"XDG_CONFIG_HOME": str(tmp_path / "cfg")}
-    _, where = L.new_agent_key("a", env)
+    _, where = L.agent_line("a", env)
     os.chmod(where, 0o644)
     with pytest.raises(L.LocationsError, match="other users"):
         L.load_agent_key(env)
@@ -623,7 +623,7 @@ def test_a_key_file_others_can_read_is_refused(tmp_path, no_keychain):
 def test_a_key_file_inside_a_working_tree_is_refused(repo, no_keychain):
     env = {"XDG_CONFIG_HOME": str(repo / "cfg")}
     with pytest.raises(L.LocationsError, match="working tree"):
-        L.new_agent_key("a", env)
+        L.agent_line("a", env)
     path = repo / "cfg" / "mipiti" / "seen-agent.key"
     path.parent.mkdir(parents=True)
     path.write_text("x")
@@ -644,26 +644,25 @@ def test_the_keychain_is_used_where_there_is_one(tmp_path, monkeypatch):
 
     monkeypatch.setattr(machine_keys, "_keyring", lambda: Keychain())
     env = {"XDG_CONFIG_HOME": str(tmp_path / "cfg")}
-    line, where = L.new_agent_key("a", env)
+    line, where = L.agent_line("a", env)
     assert where == "the keychain" and not (tmp_path / "cfg").exists()
     assert L.parse_roster(line)[0].public == \
         L.load_agent_key(env).public_key().public_bytes_raw()
-    with pytest.raises(L.LocationsError, match="already holds"):
-        L.new_agent_key("a", env)
+    assert L.agent_line("a", env) == (line, "")
 
 
 def test_the_environment_key_is_read_first(tmp_path, no_keychain):
     import base64
 
     private, line = _agent()
-    env = {L.ENV_KEY: base64.b64encode(private.private_bytes_raw()).decode(),
+    env = {"MIPITI_MACHINE_KEY": base64.b64encode(private.private_bytes_raw()).decode(),
            "XDG_CONFIG_HOME": str(tmp_path / "none")}
     assert L.load_agent_key(env).public_key().public_bytes_raw() == \
         L.parse_roster(line)[0].public
 
 
 def test_no_agent_key_says_how_to_make_one(tmp_path, no_keychain):
-    with pytest.raises(L.LocationsError, match="--new-agent-key"):
+    with pytest.raises(L.LocationsError, match="mipiti-verify init"):
         L.load_agent_key({"XDG_CONFIG_HOME": str(tmp_path / "none")})
 
 
@@ -828,7 +827,7 @@ def _open(monkeypatch, repo: Path, stored, *args, signed: str = "", agent=None):
     monkeypatch.setattr(cli, "MipitiClient", lambda **kw: client)
     monkeypatch.setattr(L, "signature_problem", lambda bundle, body, verifier=None: signed)
     monkeypatch.setenv("GITHUB_REPOSITORY", "Acme/Shop")
-    env = {L.ENV_KEY: base64.b64encode(agent.private_bytes_raw()).decode()} if agent else {}
+    env = {"MIPITI_MACHINE_KEY": base64.b64encode(agent.private_bytes_raw()).decode()} if agent else {}
     out = CliRunner().invoke(cli.main, ["seen", "m", "--open", "--project-root", str(repo),
                                         *args], env=env)
     return out, client

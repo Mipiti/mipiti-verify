@@ -2,16 +2,16 @@
 
 A reference names a place in the repository: a file, a glob, a cited range of
 lines, an expected hash. The server only needs to tell whether two references
-are the same, so it is sent each one encrypted under a key the repository
-holds (``.mipiti/path-key``):
+are the same, so it is sent each one encrypted under a key the repository's
+machines and its CI hold (:mod:`.path_key`):
 
     mp1.<key id>.<base64url of AES-SIV over the padded value>
 
 The encryption is deterministic (one value gives one token under one key) and
 authenticated (a token nobody with the key made does not open), and a token
 of one kind does not open as another. The value is padded, so its length says
-little. Whoever has the repository can make and open tokens; no list of paths
-is kept anywhere.
+little. Whoever holds the key can make and open tokens; no list of paths is
+kept anywhere.
 
 mipiti-mcp carries this file verbatim; it imports the standard library,
 ``cryptography`` and ``file_access`` only.
@@ -23,11 +23,9 @@ import base64
 import hashlib
 import hmac
 import json
-import os
 import re
 import unicodedata
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
@@ -38,7 +36,7 @@ from .file_access import listed
 PATH_KEY_FILE = ".mipiti/path-key"
 PREFIX = "mp1."
 KEY_BYTES = 64
-MAX_KEYS = 50
+MAX_KEYS = 8
 #: A value is padded to a multiple of this many bytes.
 BLOCK = 64
 #: ``name`` is a name that spells out a file or module (a test's qualifier, a
@@ -72,10 +70,10 @@ def is_token(value: Any) -> bool:
 def normalise(path: str) -> str:
     """The one spelling of a repository path: forward slashes, no leading
     ``./`` or ``/``, no trailing ``/``, Unicode NFC. Case is kept."""
-    text = unicodedata.normalize("NFC", str(path)).strip().replace("\\", "/")
-    while text.startswith("./"):
-        text = text[2:]
-    text = text.strip("/")
+    text, before = unicodedata.normalize("NFC", str(path)).replace("\\", "/"), None
+    while text != before:  # A space may stand behind a slash, and the reverse.
+        before = text
+        text = text.strip().strip("/").removeprefix("./")
     return "" if text == "." else text
 
 
@@ -91,6 +89,15 @@ def _check(path: str, what: str) -> None:
     rule = listed(raw)
     if rule:
         raise RefError(f"{what} is refused by {rule}")
+
+
+def _checked(path: str, what: str) -> str:
+    """The one spelling of a path that may be sealed, held to the rules as it
+    was given and as it is sealed: ``./ ../x`` climbs out only once cleaned."""
+    _check(path, what)
+    text = normalise(path)
+    _check(text, what)
+    return text
 
 
 def _pad(data: bytes) -> bytes:
@@ -110,7 +117,8 @@ def _unpad(data: bytes) -> bytes:
 
 @dataclass(frozen=True)
 class PathKeys:
-    """The repository's keys: the first encrypts, every one decrypts."""
+    """The repository's keys: the first encrypts, every one decrypts. What is
+    encrypted already is answered as the first key writes it."""
 
     keys: tuple[PathKey, ...]
 
@@ -124,32 +132,30 @@ class PathKeys:
 
     def seal_path(self, path: str, kind: str = "path") -> str:
         """The token of a path or a glob; the empty path, which names the
-        whole repository, stays empty. A token is returned as it is once it
-        opens."""
+        whole repository, stays empty."""
         if is_token(path):
-            self.open_path(path, kind)
-            return path
-        _check(path, "the path")
-        text = normalise(path)
+            path = self.open_path(path, kind)
+        text = _checked(path, "the path")
         return self._seal(kind, text) if text else ""
 
     def seal_hash(self, value: str) -> str:
-        if is_token(value):
-            self._open("hash", value)
-            return value
-        return self._seal("hash", str(value).strip().lower())
+        return self._seal_plain("hash", value if is_token(value)
+                                else str(value).strip().lower())
 
     def seal_cite(self, cite: dict[str, Any]) -> str:
         """The token of ``{path, lines, digest}``, whole: the server sees
         neither the lines nor the digest, which could be guessed."""
         path, lines, digest = (str(cite.get(k) or "") for k in ("path", "lines", "digest"))
-        _check(path, "the cited path")
-        path = normalise(path)
+        path = _checked(path, "the cited path")
         if not path or not re.fullmatch(r"[1-9]\d*(-[1-9]\d*)?", lines) \
                 or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise RefError("a citation is {path, lines: N or N-M, digest: 64 hex digits}")
         return self._seal("cite", json.dumps([path, lines, digest], separators=(",", ":"),
                                              ensure_ascii=False))
+
+    def renew_cite(self, token: str) -> str:
+        """A citation's token as the first key writes it."""
+        return self.seal_cite(self.open_cite(token))
 
     def seal_lines(self, lines: str) -> str:
         """The token of a line number or a range, ``N`` or ``N-M``."""
@@ -210,11 +216,12 @@ class PathKeys:
                 return self.open_path(token, kind)
         return self.open_cite(token)["path"]
 
+    def renew_place(self, token: str) -> str:
+        """A path's or a citation's token as the first key writes it."""
+        return self.renew_cite(token) if self.opens(token, "cite") else self.seal_path(token)
+
     def _seal_plain(self, kind: str, value: str) -> str:
-        if is_token(value):
-            self._open(kind, value)
-            return value
-        return self._seal(kind, value)
+        return self._seal(kind, self._open(kind, value) if is_token(value) else value)
 
     # -- an assertion's parameters
 
@@ -308,48 +315,6 @@ class PathKeys:
                    for k in self.keys)
 
 
-def parse_keys(text: str | bytes) -> PathKeys:
-    """The keys of a key file: ``v1:<base64 of 64 bytes>`` a line, ``#``
-    starting a comment. A line that is not one refuses the whole file."""
-    if isinstance(text, bytes):
-        text = text.decode("utf-8", "replace")
-    keys: list[PathKey] = []
-    for n, raw in enumerate(text.splitlines(), 1):
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        version, _, body = line.partition(":")
-        try:
-            key = base64.b64decode(body, validate=True) if version == "v1" else b""
-        except ValueError:
-            key = b""
-        if len(key) != KEY_BYTES:
-            raise RefError(f"{PATH_KEY_FILE} line {n}: expected 'v1:<base64 of 64 bytes>'")
-        if PathKey(key) in keys:
-            raise RefError(f"{PATH_KEY_FILE} line {n}: the key is listed twice")
-        keys.append(PathKey(key))
-    if not keys:
-        raise RefError(f"{PATH_KEY_FILE} holds no key")
-    if len(keys) > MAX_KEYS:
-        raise RefError(f"{PATH_KEY_FILE} holds {len(keys)} keys; at most {MAX_KEYS} are taken")
-    return PathKeys(tuple(keys))
-
-
-def load_keys(project_root: Path) -> PathKeys:
-    """The checkout's keys. Without them nothing is encrypted or run: there is
-    no fallback to clear paths."""
-    path = Path(project_root) / PATH_KEY_FILE
-    try:
-        return parse_keys(path.read_bytes())
-    except FileNotFoundError as e:
-        raise RefError(f"this repository has no {PATH_KEY_FILE}: run 'mipiti-verify init' "
-                       "and commit it") from e
-
-
-def new_key_line() -> str:
-    return "v1:" + base64.b64encode(os.urandom(KEY_BYTES)).decode("ascii")
-
-
-__all__ = ["BLOCK", "FINGERPRINT_PREFIX", "KINDS", "PATH_KEY_FILE", "PATH_PARAMS", "PREFIX",
-           "TOKEN", "PathKey", "PathKeys", "RefError", "is_token", "load_keys", "new_key_line",
-           "normalise", "parse_keys"]
+__all__ = ["BLOCK", "FINGERPRINT_PREFIX", "KEY_BYTES", "KINDS", "MAX_KEYS", "PATH_KEY_FILE",
+           "PATH_PARAMS", "PREFIX", "TOKEN", "PathKey", "PathKeys", "RefError", "is_token",
+           "normalise"]

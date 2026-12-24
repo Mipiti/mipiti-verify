@@ -17,10 +17,8 @@ the content key. The plaintext is padded to a size the report's counts give
 (:func:`padded_size`), so its length tells the platform nothing the tokens do
 not.
 
-An agent's private key lives on its own machine: in the operating system's
-keychain (through ``keyring``, the ``agent`` extra), else in an owner-only
-file under the user's configuration directory, outside any repository, else,
-on a host built for one job, in ``MIPITI_SEEN_AGENT_KEY``.
+An agent's private key is its machine's opening key
+(:mod:`mipiti_verify.machine_keys`).
 """
 
 from __future__ import annotations
@@ -38,7 +36,7 @@ from cryptography.hazmat.primitives.asymmetric import mlkem
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from .machine_keys import MachineKey, MachineKeyError
+from .machine_keys import MachineKeyError, ensure_machine_key, load_opening_key
 
 #: Where a repository lists the agents a report's locations are encrypted to.
 AGENTS_FILE = ".mipiti/seen-agents"
@@ -57,7 +55,7 @@ def path_slots(path: str) -> int:
     """How many 256-byte slots ``path`` takes in the files' table."""
     return -(-(2 + len(path.encode("utf-8", "surrogateescape"))) // FILE_SLOT)
 
-ENV_KEY = "MIPITI_SEEN_AGENT_KEY"
+
 _INFO = b"mipiti seen locations v1\x00"
 
 
@@ -260,34 +258,25 @@ def open_sealed(locations: dict[str, Any], private: mlkem.MLKEM1024PrivateKey,
 # --- the agent's private key ------------------------------------------------------
 
 
-AGENT_KEY = MachineKey(noun="an agent key", service="mipiti-verify-seen", account="agent-key",
-                       env_key=ENV_KEY, filename="seen-agent.key",
-                       make="mipiti-verify seen --new-agent-key NAME")
-
-
 def load_agent_key(env: dict[str, str] | None = None) -> mlkem.MLKEM1024PrivateKey:
-    """This machine's agent key (:meth:`MachineKey.load`)."""
+    """This machine's opening key."""
     try:
-        seed, where = AGENT_KEY.load(env)
-        return mlkem.MLKEM1024PrivateKey.from_seed_bytes(seed)
+        return load_opening_key(env)
     except MachineKeyError as e:
         raise LocationsError(str(e)) from e
-    except ValueError as e:
-        raise LocationsError(f"{where} does not hold an agent key") from e
 
 
-def new_agent_key(name: str, env: dict[str, str] | None = None) -> tuple[str, str]:
-    """Make this machine's agent key and keep it: ``(the roster line, where
-    it was kept)``. The private key is never printed. A machine already
-    holding one is refused, so a key is never replaced unseen."""
+def agent_line(name: str, env: dict[str, str] | None = None) -> tuple[str, str]:
+    """This machine's roster line, its key made where it has none: ``(the
+    line, where a new key was kept, or "")``. The private key is never
+    printed."""
     if not name or any(c.isspace() for c in name):
         raise LocationsError("the agent's name is one word, such as alice-laptop")
-    private = mlkem.MLKEM1024PrivateKey.generate()
     try:
-        where = AGENT_KEY.keep(private.private_bytes_raw(), env)
+        where = ensure_machine_key(env)
     except MachineKeyError as e:
         raise LocationsError(str(e)) from e
-    return roster_line(name, private.public_key().public_bytes_raw()), where
+    return roster_line(name, load_agent_key(env).public_key().public_bytes_raw()), where
 
 
 # --- the report's signature ------------------------------------------------------
@@ -349,6 +338,6 @@ def signature_problem(bundle_json: str, body: dict[str, Any], verifier: Any = No
     return ""
 
 
-__all__ = ["AGENTS_FILE", "Agent", "LocationsError", "associated_data", "load_agent_key",
-           "new_agent_key", "open_sealed", "padded_size", "parse_roster", "roster_line", "seal",
+__all__ = ["AGENTS_FILE", "Agent", "LocationsError", "agent_line", "associated_data",
+           "load_agent_key", "open_sealed", "padded_size", "parse_roster", "roster_line", "seal",
            "signature_problem", "unit_order"]

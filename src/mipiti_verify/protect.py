@@ -27,9 +27,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .approvals import Tie, approve, text_hash
 from .code_refs import (
-    KINDS, PATH_PARAMS, PREFIX, TOKEN, PathKeys, RefError, is_token, load_keys,
+    KINDS, PATH_PARAMS, PREFIX, TOKEN, PathKeys, RefError, is_token,
 )
 from .file_access import CiteRefused, cite, repository_files, repository_name, repository_root
+from .path_key import load_keys
 
 #: Fields that are one path, by the name they have in a request.
 _PATH_FIELDS = frozenset({"file_path", "path"})
@@ -184,15 +185,27 @@ def open_references(value: Any, keys: Callable[[], PathKeys]) -> Any:
     """``value``, as the server sent it, with every reference this
     repository's keys open written out: a citation as ``{path, lines,
     digest}``, or ``path:lines`` inside a text. One they do not open, another
-    repository's, stays as it is, and so does everything where the
-    repository has no key. For reading on this side only."""
+    repository's, stays as it is, and so does everything where this machine
+    opens no key, which is asked once. For reading on this side only."""
+    @cache
+    def held() -> PathKeys | None:
+        try:
+            return keys()
+        except RefError:
+            return None
+
+    return _written_out(value, held)
+
+
+def _written_out(value: Any, held: Callable[[], PathKeys | None]) -> Any:
     def one(token: str) -> Any:
-        for kind in KINDS:
+        keys = held()
+        for kind in KINDS if keys is not None else ():
             try:
                 if kind == "cite":
-                    return keys().open_cite(token)
-                return keys().open_path(token, kind) if kind in ("path", "glob") \
-                    else keys().open_text(token, kind)
+                    return keys.open_cite(token)
+                return keys.open_path(token, kind) if kind in ("path", "glob") \
+                    else keys.open_text(token, kind)
             except RefError:
                 continue
         return token
@@ -202,9 +215,9 @@ def open_references(value: Any, keys: Callable[[], PathKeys]) -> Any:
         return f"{got['path']}:{got['lines']}" if isinstance(got, dict) else got
 
     if isinstance(value, dict):
-        return {k: open_references(v, keys) for k, v in value.items()}
+        return {k: _written_out(v, held) for k, v in value.items()}
     if isinstance(value, list):
-        return [open_references(v, keys) for v in value]
+        return [_written_out(v, held) for v in value]
     if not isinstance(value, str) or PREFIX not in value:
         return value
     return one(value) if is_token(value) else TOKEN.sub(written, value)
@@ -228,6 +241,8 @@ class Item:
     now: dict[str, Any] = field(default_factory=dict)
     #: Why it cannot be protected, if it cannot.
     problem: str = ""
+    #: Another repository's: its own machines answer for it.
+    elsewhere: bool = False
 
 
 def _span(held: dict[str, Any]) -> dict[str, str]:
@@ -240,7 +255,7 @@ def _span(held: dict[str, Any]) -> dict[str, str]:
 
 def _plain(keys: PathKeys, type_: str, params: dict[str, Any]) -> dict[str, Any]:
     """The parameters opened, whichever of them are encrypted: sealing
-    refuses a token that is another repository's, and leaves its own."""
+    refuses a token that is another repository's."""
     return keys.open_params(type_, keys.seal_params(type_, params))
 
 
@@ -248,11 +263,14 @@ def read_items(served: Iterable[dict[str, Any]], keys: PathKeys, model_id: str,
                private: Ed25519PrivateKey, unapproved: Any = None,
                files: Callable[[], frozenset[str]] = frozenset) -> list[Item]:
     """What the server holds for this repository, each with what replaces
-    it. ``unapproved(item)`` says whether an assertion's approval does not
-    stand; without it, only what holds a clear reference is replaced. One the
+    it: a reference in clear is encrypted, and one an earlier key wrote is
+    written again with the key in use. ``unapproved(item)`` says whether an
+    assertion's approval does not stand; one whose references change is
+    approved again whatever it says. One the
     server marks ``unplaced`` may be another repository's: it is taken for
     this one's where it names a file of ``files``, and otherwise left with
-    the problem said, since encrypting it here would hide it from its own."""
+    the problem said, since encrypting it here would hide it from its own;
+    one whose references are all under keys not held here is another's."""
     out = []
     for s in served:
         item = Item(str(s.get("ref")), str(s.get("etag")), str(s.get("label") or ""),
@@ -274,9 +292,16 @@ def read_items(served: Iterable[dict[str, Any]], keys: PathKeys, model_id: str,
                         private, model_id, type_, sealed, description,
                         Tie(subject, text_hash(text)))}
             elif item.kind == "cite":
-                token = s.get("cite") or keys.seal_cite(_span(s))
+                cited = str(s.get("cite") or "")
+                token = keys.renew_cite(cited) if cited else keys.seal_cite(_span(s))
                 item.shown = dict(keys.open_cite(token))
-                if not s.get("cite"):
+                if token != cited:
+                    item.now = {"value": token}
+            elif item.kind == "place":
+                held = str(s.get("value") or "")
+                token = keys.renew_place(held)
+                item.shown = {"path": keys.open_place(token)}
+                if token != held:
                     item.now = {"value": token}
             else:
                 held = str(s.get("value") or "")
@@ -286,6 +311,9 @@ def read_items(served: Iterable[dict[str, Any]], keys: PathKeys, model_id: str,
                     item.now = {"value": token}
         except RefError as e:
             item.problem = str(e)
+            held_ids = {t.split(".")[1] for t in TOKEN.findall(json.dumps(s))}
+            item.elsewhere = bool(s.get("unplaced")) and bool(held_ids) and \
+                held_ids.isdisjoint(k.key_id for k in keys.keys)
         if item.now and s.get("unplaced") and _clear(s) and not _here(item, files()):
             item.now = {}
             item.problem = ("it names no file of this repository, and the model does not say "

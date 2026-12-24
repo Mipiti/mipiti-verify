@@ -267,6 +267,12 @@ jobs:
         if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
         run: python formal/check_tests_without_keys.py
 
+      - name: Formal verification (only those listed open the path key, PathKeyCopies.tla)
+        # Every state of the module held as real files with real keys, each
+        # command run in it, and the regressions it must catch.
+        if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
+        run: python formal/check_path_key_copies.py
+
       - name: Formal proofs (TLAPS, in the pinned tools image)
         # Every *Proofs.tla, checked by the tlapm the design-check image
         # pins (design_check_image.json), network off.
@@ -368,11 +374,25 @@ jobs:
           tlc -config TestsWithoutKeys.cfg TestsWithoutKeys.tla
           for pair in beside_keys:NoKeyRead compile_beside_keys:NoKeyRead fetch_runs:NoKeyRead \
                       all_handed:NoKeyHanded file_trusted:OnlyApprovedRan \
-                      none:WitRan none:WitNamedUnapproved none:WitSigned; do
+                      none:WitRan none:WitNamedUnapproved none:WitOwnRead; do
             m=${pair%%:*}; p=${pair##*:}
             sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' TestsWithoutKeys.cfg > tk_check.cfg
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> tk_check.cfg
             expect_violation tk_check.cfg TestsWithoutKeys.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: PathKeyCopies (NothingInClear, RemovedStayOut, OneKeyInUse, OpenedAsWritten, NoneShed, OnlyMachinesApprove) ---"
+          tlc -config PathKeyCopies.cfg PathKeyCopies.tla
+          # A third key: letting a machine in again takes one of its own.
+          for pair in clear_committed:NothingInClear removed_given:RemovedStayOut \
+                      settled_unasked:RemovedStayOut seal_unchecked:OneKeyInUse \
+                      seal_unchecked:OpenedAsWritten remove_without_rotation:NoneShed \
+                      ci_approves:OnlyMachinesApprove none:WitCiOpens none:WitRemoved \
+                      none:WitTornFile none:WitLetInAgain; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e 's/MaxKey = 2/MaxKey = 3/' \
+                -e '/^INVARIANTS/,$d' PathKeyCopies.cfg > pk_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> pk_check.cfg
+            expect_violation pk_check.cfg PathKeyCopies.tla "$p" "$m" || exit 1
           done
         working-directory: formal
 
