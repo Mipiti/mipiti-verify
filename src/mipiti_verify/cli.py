@@ -122,6 +122,15 @@ _HINT_RUN_TAMPER = (
     "Treat this run as untrusted; ask the report issuer to re-run "
     "verification in CI and re-export."
 )
+_KEY_NOT_PINNED = (
+    "this run is signed with the customer's own key, and neither "
+    "--expected-workspace-key nor --expected-customer-key was supplied: the "
+    "key a package names proves nothing by itself."
+)
+_HINT_KEY_NOT_PINNED = (
+    "Get the key's fingerprint from its owner, not from this report, and "
+    "audit again with --expected-workspace-key."
+)
 _HINT_UNVERIFIABLE_SERIALIZATION = (
     "Ask the report issuer to re-run verification in CI; a fresh run "
     "is verifiable by construction. The document signature above "
@@ -4214,6 +4223,7 @@ def _verify_audit_pack_manifest(
 
 _RUN_STATUS_VERIFIED = "VERIFIED"
 _RUN_STATUS_TAMPER = "TAMPER-MISMATCH"
+_RUN_STATUS_UNPINNED = "KEY NOT PINNED"
 _RUN_STATUS_UNRESOLVED = "UNRESOLVED KEY"
 _RUN_STATUS_UNVERIFIABLE = "UNVERIFIABLE SERIALIZATION"
 _RUN_STATUS_UNSIGNED = "UNSIGNED"
@@ -4221,6 +4231,7 @@ _RUN_STATUS_UNSIGNED = "UNSIGNED"
 _RUN_STATUS_MARKUP = {
     _RUN_STATUS_VERIFIED: "[green]VERIFIED[/green]",
     _RUN_STATUS_TAMPER: "[red]TAMPER-MISMATCH[/red]",
+    _RUN_STATUS_UNPINNED: "[red]KEY NOT PINNED[/red]",
     _RUN_STATUS_UNRESOLVED: "[yellow]UNRESOLVED KEY[/yellow]",
     _RUN_STATUS_UNVERIFIABLE: "[yellow]UNVERIFIABLE SERIALIZATION[/yellow]",
     _RUN_STATUS_UNSIGNED: "[yellow]UNSIGNED[/yellow]",
@@ -4624,7 +4635,7 @@ def _contributing_dsse_failure(rci: dict, bundle_raw: str, results_hash: str,
     run's ``bundle_bind_hash`` (else its results hash), its ML-DSA-87
     companion paired with the workspace pin where there is one. A run
     with no bundle, or audited with no key pinned (``key_pin``), fails
-    closed: the bundle's own key proves nothing."""
+    closed: the bundle's own key proves nothing (``_KEY_NOT_PINNED``)."""
     from .customer_dsse_verifier import (
         CustomerDsseVerificationError,
         verify_customer_dsse_bundle,
@@ -4633,8 +4644,7 @@ def _contributing_dsse_failure(rci: dict, bundle_raw: str, results_hash: str,
     if not bundle_raw:
         return "customer DSSE run carries no dsse_bundle: nothing to verify."
     if not key_pin:
-        return ("customer DSSE run, and --expected-customer-key was not supplied: the "
-                "bundle's embedded key cannot be trusted without the pinned customer key.")
+        return _KEY_NOT_PINNED
     bind_hash = rci.get("bundle_bind_hash", "")
     if not isinstance(bind_hash, str) or not bind_hash:
         bind_hash = results_hash
@@ -4730,7 +4740,8 @@ def _verify_contributing_runs(
 
     Returns a summary dict: per-status counts, the set of assertion
     ids determined by verified runs, the manifest-only assertion set,
-    and ``failed`` (True only for tamper-shaped outcomes).
+    and ``failed`` (True for tamper-shaped outcomes, and for a run of the
+    customer's own key audited with no key pinned).
     """
     import hashlib as _hashlib
 
@@ -4751,6 +4762,7 @@ def _verify_contributing_runs(
     counts = {
         _RUN_STATUS_VERIFIED: 0,
         _RUN_STATUS_TAMPER: 0,
+        _RUN_STATUS_UNPINNED: 0,
         _RUN_STATUS_UNRESOLVED: 0,
         _RUN_STATUS_UNVERIFIABLE: 0,
         _RUN_STATUS_UNSIGNED: 0,
@@ -4804,6 +4816,7 @@ def _verify_contributing_runs(
 
         notes: list[tuple[str, str]] = []  # (message, hint)
         tamper = False
+        unpinned = False
         unresolved = False
         unverifiable = False
         hash_bound = False
@@ -4940,7 +4953,10 @@ def _verify_contributing_runs(
         if not tamper and (rci.get("key_source") == "customer_dsse" or dsse_raw):
             dsse_failure = _contributing_dsse_failure(
                 rci, dsse_raw, results_hash, key_pin, workspace_pq_pin, predicates)
-            if dsse_failure:
+            if dsse_failure == _KEY_NOT_PINNED:
+                unpinned = True
+                notes.append((dsse_failure, _HINT_KEY_NOT_PINNED))
+            elif dsse_failure:
                 tamper = True
                 notes.append((dsse_failure, _HINT_RUN_TAMPER))
             else:
@@ -5027,6 +5043,8 @@ def _verify_contributing_runs(
         # Status resolution (worst-first).
         if tamper:
             status = _RUN_STATUS_TAMPER
+        elif unpinned:
+            status = _RUN_STATUS_UNPINNED
         elif not rci and not bundle_json:
             status = _RUN_STATUS_UNSIGNED
             notes.append((
@@ -5067,7 +5085,8 @@ def _verify_contributing_runs(
             sigstore_str = "failed"
         else:
             sigstore_str = "no"
-        note_style = "red" if status == _RUN_STATUS_TAMPER else "yellow"
+        note_style = ("red" if status in (_RUN_STATUS_TAMPER, _RUN_STATUS_UNPINNED)
+                      else "yellow")
         run_line = (
             f"  run {short}  {submitted}  {provider}"
             f"{('/' + sha[:12]) if sha else ''}  "
@@ -5162,7 +5181,8 @@ def _verify_contributing_runs(
         "unverified_determined": unverified_determined,
         "not_verifiably_covered": not_verifiably_covered,
         "reconstructed": reconstructed,
-        "failed": counts[_RUN_STATUS_TAMPER] > 0 or malformed > 0,
+        "failed": (counts[_RUN_STATUS_TAMPER] > 0 or counts[_RUN_STATUS_UNPINNED] > 0
+                   or malformed > 0),
     }
 
 
@@ -7784,11 +7804,13 @@ def _audit_impl(
             _ver = run_prov["counts"][_RUN_STATUS_VERIFIED]
             _total = run_prov["total"]
             _tamper = run_prov["counts"][_RUN_STATUS_TAMPER]
+            _unpinned = run_prov["counts"][_RUN_STATUS_UNPINNED]
             if run_prov["failed"]:
                 console.print(
                     f"  Run-level provenance:   [red]FAILED[/red] "
                     f"({_ver}/{_total} run(s) verified, "
-                    f"{_tamper} tamper-mismatch)"
+                    f"{_tamper} tamper-mismatch"
+                    + (f", {_unpinned} key not pinned" if _unpinned else "") + ")"
                 )
             elif _ver == _total and not run_prov["manifest_only"]:
                 console.print(

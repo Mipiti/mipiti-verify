@@ -211,10 +211,23 @@ def test_with_a_pin_every_run_shown_is_signed_by_a_pinned_identity(tmp_path, key
     for latest, runs in ((honest, server), (server, honest), (server, server)):
         code, out = _pinned(tmp_path, keyless, {
             **latest, "contributing_runs": runs["contributing_runs"]})
-        assert code == 1 and "NOT SATISFIED" in out or "no identity the auditor pinned" in out, out
+        assert code == 1 and (
+            "NOT SATISFIED" in out or "no identity the auditor pinned" in out), out
     # Signed the other way, by nobody the auditor pinned.
     code, out = _pinned(tmp_path, not keyless, honest)
     assert code == 1, out
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_a_run_whose_key_nobody_pinned_fails_and_is_not_called_altered(tmp_path, full):
+    package = _package(False)
+    code, out = _audit(tmp_path, package, *(["--full"] if full else []))
+    assert code == 1 and "KEY NOT PINNED" in out, out
+    assert "--expected-workspace-key" in out and "TAMPER" not in out, out
+    # An alteration that shows without the key is still told as one.
+    package["contributing_runs"][0]["results_canonical"] += " "
+    code, out = _audit(tmp_path, package, *(["--full"] if full else []))
+    assert code == 1 and "TAMPER-MISMATCH" in out and "KEY NOT PINNED" not in out, out
 
 
 @pytest.mark.parametrize("cert, why", [

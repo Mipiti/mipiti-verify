@@ -479,6 +479,29 @@ def test_an_approval_does_not_move_to_another_assertion_or_model(repo, server):
     assert "not_run" not in _rows(server, 1)["a2"]
 
 
+@pytest.mark.parametrize("first", [True, False])
+def test_a_check_served_under_an_approved_ones_id_is_not_vouched_for(repo, server, first):
+    """Two checks of one id, one of them approved: what the run signs of the
+    pair confirms the approved one at most."""
+    from mipiti_verify import approvals, evidence_ties
+    _protected(repo)
+    good, text = server.assertions["a1"], "Administrators need a second factor."
+    version, key_id, subject, _hash, signature = good["approval"].split(".")
+    other = {**good, "params": {**good["params"], "name": "require_mfa"},
+             "description": "a second factor is asked for",
+             "approval": ".".join([version, key_id, subject, approvals.text_hash(text), signature])}
+    pair = {"other": other, "a1": good} if first else {"a1": good, "other": other}
+    server.assertions = pair
+    _ci(repo)
+    signed = [json.loads(base64.b64decode(json.loads(b["dsse_bundle"])["payload"]))["predicate"]
+              for b in server.runs]
+    for held in (other, good):
+        filed = {"model": {"id": "m1"}, "controls": [
+            {"id": subject, "description": text, "assertions": [held]}]}
+        report = evidence_ties.check(filed, signed)
+        assert not (report and report.confirmed), report
+
+
 @pytest.mark.parametrize("moved", [
     {"subject": "CTRL-9"}, {"subject_text": "Tokens expire after an hour."}])
 def test_evidence_filed_elsewhere_still_runs_and_is_listed_for_approval(repo, server, moved):
