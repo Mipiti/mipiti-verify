@@ -405,8 +405,8 @@ one argued above, and `check_audit_view_faithful.py` reads every
 
 ## Scenario-knob slices (V6..V17)
 
-Four state variables — `has_orphan_results`, `is_model_only`,
-`sufficiency_state` and `shown` — model verdict-affecting behaviour
+Four state variables (`has_orphan_results`, `is_model_only`,
+`sufficiency_state` and `shown`) model verdict-affecting behaviour
 apart from the envelope. Each is pinned to a canonical "nominal"
 default (`FALSE` / `FALSE` / `SUFF_NA` / `NothingAmiss`) in every
 Config-1 and Config-2 cfg via `DefaultScenarioPins` in
@@ -562,7 +562,7 @@ or conclusion, so the partition argument and
 
 ## `AuditView` — lossless two-sided Rel3 state-space reduction
 
-The `customer_dsse` class has two `WSSig` fields of its own —
+The `customer_dsse` class has two `WSSig` fields of its own:
 `dsse_predicate_model_id : ModelIds ∪ {NONE}`,
 `dsse_predicate_commit_sha : CommitShas ∪ {NONE}`. On a customer_dsse
 row the auditor's `model_id` / `commit_sha` pins are cross-checked
@@ -668,7 +668,7 @@ a stdlib-only structural analysis of `audit.tla`:
 
 Because every invariant observes the collapsed quantities **only via
 (in)equality**, each invariant's truth value is a function of the
-3-valued relation tokens and the fields kept verbatim — i.e. it
+3-valued relation tokens and the fields kept verbatim, i.e. it
 factors through `AuditView`. The reduction therefore loses
 no invariant violation: it is **lossless by construction**, and the
 script is the machine-checked proof. The AST analyzer is a sound

@@ -139,6 +139,6 @@ gap is visible in the log.
 | `check_evidence_records.py` | Evidence-record composition R1-R7: which of the test-result, reach and dependence records may supply the pass and each fact, exhaustively over their states; R8: the enumeration and the record schema declare the same fields |
 | `check_sound.py` | Sound-witness engine: the flagged set is a superset of the ground truth each program declares, over a grammar of small programs in Python, four tree-sitter languages and two hardware description languages, with a regression self-validation that each enumeration feature is load-bearing |
 | `check_adapters.py` | Adapter invariants A1-A9: byte-exact restore, confined mutation, compile gate before run, dirty-file refusal, parser/fallback agreement, coverage-reader agreement, total and closed outcome mapping, mutation only on an exactly located span, hook credit only with the location proof and a passing control run |
-| `audit.tla` | TLA+ specification — audit verifier's compromised-platform defense (invariants I1–I14 and V1–V17) |
+| `audit.tla` | TLA+ specification: audit verifier's compromised-platform defense (invariants I1–I14 and V1–V17) |
 | `audit_main_*.cfg`, `audit_bind_*.cfg` | TLC configurations for `audit.tla` (see [`COMPOSITION.md`](./COMPOSITION.md)) |
 | `audit-README.md` | Detailed README for the audit-verifier formal artefact (threat model, invariant catalogue, pin-layering table, BFS coverage in CI with real Fulcio) |

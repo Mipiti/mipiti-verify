@@ -29,12 +29,12 @@ A TLC VIEW is lossless iff every checked invariant *factors through*
 the view — i.e. two states with the same view agree on every
 invariant. That holds, by construction, if every cfg invariant (and
 the `Audit` operator they transitively call) observes the collapsed
-fields **only through (in)equality relations** (`=`, `#`, `/=`) —
+fields **only through (in)equality relations** (`=`, `#`, `/=`),
 never through
 arithmetic, ordering (`<`, `>`, `<=`, `>=`), function application that
 exposes identity, or identity-distinguishing set membership. Any such
 "only via (in)equality" reference is, on a customer_dsse row,
-determined by the 3-valued relation token — so the view preserves it.
+determined by the 3-valued relation token, so the view preserves it.
 
 This script PROVES that property by a structural analysis of
 `audit.tla`:
@@ -48,8 +48,8 @@ This script PROVES that property by a structural analysis of
   3. For every reference to a collapsed field inside any
      invariant-reachable operator body, classify its immediate
      syntactic context and ASSERT it is an (in)equality comparison.
-     Anything else — or anything the
-     analysis cannot positively prove safe — FAILS (a sound
+     Anything else, or anything the
+     analysis cannot positively prove safe, FAILS (a sound
      over-approximation: unknown ⇒ unsafe).
 
 Exit convention mirrors

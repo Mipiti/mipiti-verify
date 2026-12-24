@@ -1699,9 +1699,9 @@ def test_implementation_matches_spec(sweep):
 
 
 def _i7_applies(row: _Row) -> bool:
-    # I7 — an issuer with no SAN is a usage error whatever else is pinned;
+    # I7: an issuer with no SAN is a usage error whatever else is pinned;
     # a model_id / commit_sha pin with neither a SAN nor a key is one too.
-    # When it applies, I7 fires first — the other invariants don't apply
+    # When it applies, I7 fires first: the other invariants don't apply
     # to that row.
     pins = row.pins
     return pins["san"] is None and (
@@ -1747,7 +1747,7 @@ def test_i1_san_pin_without_bundle_fails(sweep):
 
 
 def test_i2_key_pinned_alone_and_another_signer_fails(sweep):
-    # I2 — a key pinned, no CI identity beside it, and a run the
+    # I2: a key pinned, no CI identity beside it, and a run the
     # customer's key did not sign ⇒ FAILED.
     _check(
         sweep, "I2",
@@ -1758,7 +1758,7 @@ def test_i2_key_pinned_alone_and_another_signer_fails(sweep):
 
 
 def test_v5_customer_dsse_pinned_verdict(sweep):
-    # V5a/V5b/V5c — a run signed with the customer's key is taken where
+    # V5a/V5b/V5c: a run signed with the customer's key is taken where
     # that key is pinned, its hash is intact and it is shown as signed
     # (its predicate matches the {NONE, M1} × {NONE, C1} pin domain),
     # whatever SAN or issuer is pinned too; with no key pinned, or
@@ -1776,7 +1776,7 @@ def _taken(row: _Row) -> bool:
 
 
 def test_v13_every_run_is_signed_by_a_pinned_identity(sweep):
-    # V13 — with an identity pinned, an accepted package holds no run,
+    # V13: with an identity pinned, an accepted package holds no run,
     # latest or contributing, that no pinned identity signed.
     def expected(r):
         other = _shown(r.pkg)["other"]
@@ -1835,7 +1835,7 @@ def test_i3_bundle_issuer_differs_from_resolved_expected_fails(sweep):
 
 
 def test_i4_key_pin_mismatch_fails(sweep):
-    # I4 — a run signed with a customer key other than the pinned one ⇒
+    # I4: a run signed with a customer key other than the pinned one ⇒
     # FAILED.
     _check(
         sweep, "I4",

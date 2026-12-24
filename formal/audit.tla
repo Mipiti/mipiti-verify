@@ -226,7 +226,7 @@ Package == [
 \* it is exactly `Package` (Config 1 / audit.cfg — byte-equivalent,
 \* customer_dsse fully generated). With gen = FALSE (Config 2) the
 \* WSSig generator drops KS_CUSTOMER_DSSE from `key_source` and pins
-\* the two customer_dsse-ONLY fields to their canonical sentinels —
+\* the two customer_dsse-ONLY fields to their canonical sentinels,
 \* so TLC's `\in` enumerator generates ~9x fewer WSSig records
 \* (3 * 3 collapsed to 1 * 1, KeySources 6 -> 5). This is a
 \* genuine generation-domain restriction (membership in a smaller
@@ -396,7 +396,7 @@ ResolveIssuer(p) ==
 (*                                                                          *)
 (*   - Identity is gated by the auditor's key pin (pins.workspace_fp;       *)
 (*     step 3 of verify_customer_dsse_bundle): with none, or another key,   *)
-(*     the row fails. The Sigstore-SAN pins do NOT gate it — there is no    *)
+(*     the row fails. The Sigstore-SAN pins do NOT gate it: there is no     *)
 (*     Sigstore bundle to bind a SAN to.                                    *)
 (*   - The predicate pins --expected-model-id / --expected-commit-sha       *)
 (*     ARE enforced, but against the CUSTOMER-signed DSSE predicate         *)
@@ -575,7 +575,7 @@ AuditEnvelope(k, q) ==
     \* skips the generic content_integrity / Sigstore dispatch:
     \*
     \*   1. Identity gate: the auditor's key pin must be the key that
-    \*      signed the DSSE bundle (verify_customer_dsse_bundle step 3 —
+    \*      signed the DSSE bundle (verify_customer_dsse_bundle step 3,
     \*      the vendor-independence gate). None pinned, or another ⇒
     \*      FAILED. This is the SOLE identity binding for this
     \*      key_source; the Sigstore-SAN pins do NOT gate it.
@@ -774,7 +774,7 @@ FailForShown(v, fails) ==
     ELSE v
 
 (***************************************************************************)
-(* AuditFull(k, q, orphan, allow, model_only, suff, s) — full verdict     *)
+(* AuditFull(k, q, orphan, allow, model_only, suff, s): full verdict      *)
 (* operator covering every branch: model-only short-circuit, the envelope *)
 (* dispatch, what is shown of the runs, orphan and sufficiency demotion.   *)
 (*                                                                          *)
@@ -845,7 +845,7 @@ Audit(k, q) ==
 \* (pkg, pins)-row, so the partition into per-key_source sub-configs
 \* simply enumerates a subset of rows — every constraint still holds
 \* on each restricted row.
-\* Scenario-default constraints — pin the scenario variables to their
+\* Scenario-default constraints: pin the scenario variables to their
 \* canonical "nominal" values (no orphan results, not a PDF model-only
 \* export, no sufficiency demotion, every run shown as it was signed).
 \* Each scenario cfg's Init varies one of them.
@@ -1295,7 +1295,7 @@ Init_main_sufficiency ==
     /\ shown = NothingAmiss
     /\ sufficiency_state \in SufficiencyStates
 
-\* Init_main_shown — V13 / V14 / V15 / V16. What the package shows of its
+\* Init_main_shown: V13 / V14 / V15 / V16. What the package shows of its
 \* latest run is or is not what the run signed, its certificate's issuer
 \* does or does not host the repository, and one contributing run of every
 \* kind stands beside it. Every latest run is one nothing else fails: a
@@ -1352,9 +1352,9 @@ Spec_main_sufficiency    == Init_main_sufficiency    /\ [][Next]_vars
 \* carries its OWN upstream evidence (the customer-signed in-toto
 \* Statement) and has no Sigstore bundle by construction, so
 \* "omitting the bundle" is not pin-bypass for that key_source. The
-\* corresponding positive property for customer_dsse — that its
+\* corresponding positive property for customer_dsse (that its
 \* identity binding is the auditor's key pin, not a SAN /
-\* predicate-without-key pin — is stated by V5a/V5b.
+\* predicate-without-key pin) is stated by V5a/V5b.
 I1_SanPinIsBinding ==
     ((pins.san # NONE \/ pins.model_id # NONE \/ pins.commit_sha # NONE)
      /\ pkg.bundle = ABSENT
@@ -1362,7 +1362,7 @@ I1_SanPinIsBinding ==
           /\ pkg.ws_sig.key_source = KS_CUSTOMER_DSSE))
     => Audit(pkg, pins) \in {"FAILED", "USAGE_ERROR"}
 
-\* I2 — a key pinned with no CI identity beside it requires a run the
+\* I2: a key pinned with no CI identity beside it requires a run the
 \* customer's key signed: a package that omits that evidence, or offers
 \* a keyless run, the platform's own signature or a key's PEM in its
 \* place, fails. USAGE_ERROR is admitted for a bare --expected-issuer.
@@ -1383,7 +1383,7 @@ I3_IssuerNeverSelfAttested ==
      /\ pkg.bundle.issuer # ResolveIssuer(pins))
     => Audit(pkg, pins) = "FAILED"
 
-\* I4 — the pinned key must be the key that signed the run
+\* I4: the pinned key must be the key that signed the run
 \* (signing_key_fp, recomputed), not the package's claim. Forged-key
 \* attacks must FAIL, whatever else is pinned. Allows USAGE_ERROR for a
 \* bare --expected-issuer.
@@ -1619,11 +1619,11 @@ V4_BundleBindSigKeyResolutionExplicit ==
      /\ pkg.bundle_bind_signature = "KEY_UNRESOLVABLE")
     => Audit(pkg, pins) \in {"FAILED", "USAGE_ERROR"}
 
-\* V5 — Customer-keyed offline DSSE: the identity binding is the
+\* V5: Customer-keyed offline DSSE: the identity binding is the
 \* auditor's key pin, NOT the Sigstore-SAN pin (cli.py `customer_dsse`
 \* branch + customer_dsse_verifier.py step 3).
 \*
-\* V5a — with no key pinned, a customer-signed run FAILS: the key pin
+\* V5a: with no key pinned, a customer-signed run FAILS: the key pin
 \* is the entire trust basis for this key_source (the
 \* vendor-independence gate), and the key a package carries beside the
 \* bundle is the package's word. I4 is the case of another key pinned.
@@ -1633,7 +1633,7 @@ V5a_CustomerDsseUnpinnedFails ==
      /\ pins.workspace_fp = NONE)
     => Audit(pkg, pins) \in {"FAILED", "USAGE_ERROR"}
 
-\* V5b — the pinned key's signature on a producer-valid customer-signed
+\* V5b: the pinned key's signature on a producer-valid customer-signed
 \* DSSE row (R12), the canonical content hash intact, and any predicate
 \* pins (model_id / commit_sha) matching the customer-signed predicate
 \* ⇒ VERIFIED, EVEN WHEN a Sigstore-SAN pin is set: a package whose runs
@@ -1780,7 +1780,7 @@ OtherByPinned ==
        /\ pins.san = shown.other.signer
        /\ ResolveIssuer(pins) = shown.other.issuer
 
-\* V13 — where the auditor pinned any identity, a package passes only
+\* V13: where the auditor pinned any identity, a package passes only
 \* with every run it shows signed by one of those pinned: neither the
 \* platform's own signature nor another customer's CI or key counts, on
 \* a contributing run as on the latest.
@@ -1788,7 +1788,7 @@ V13_EveryRunByAPinnedIdentity ==
     (Passed /\ (pins.san # NONE \/ pins.workspace_fp # NONE))
     => LatestByPinned /\ (shown.other # ABSENT => OtherByPinned)
 
-\* V14 — a passing package shows of every run its customer's side signed
+\* V14: a passing package shows of every run its customer's side signed
 \* what was signed: a model, a pipeline or a result the platform changed,
 \* left out or added never passes, whatever hashes and signatures of its
 \* own the platform made over the change.
@@ -1797,7 +1797,7 @@ V14_ShownAsSigned ==
     => /\ (pkg.bundle # ABSENT \/ IsCustomerDsse(pkg)) => shown.as_signed
        /\ shown.other # ABSENT => shown.other.as_signed
 
-\* V15 — a passing package's certificates each come from the service that
+\* V15: a passing package's certificates each come from the service that
 \* hosts the repository they name, and name the commit of the run: any
 \* other issuer's word on a repository is not that repository's.
 V15_CertificateNamesItsHost ==
@@ -1805,14 +1805,14 @@ V15_CertificateNamesItsHost ==
     => /\ pkg.bundle # ABSENT => shown.named
        /\ shown.other # ABSENT => shown.other.named
 
-\* V16 — a customer key's signature over results alone, which names
+\* V16: a customer key's signature over results alone, which names
 \* neither model nor pipeline, passes no run: it could be of any model.
 V16_RowsOnlyNeverPasses ==
     Passed
     => /\ pkg.ws_sig # ABSENT => pkg.ws_sig.key_source # KS_WORKSPACE
        /\ shown.other # ABSENT => shown.other.kind # "rows_only"
 
-\* V17 — runs each signed by a pinned identity, shown as signed, under
+\* V17: runs each signed by a pinned identity, shown as signed, under
 \* certificates of their own hosts, are VERIFIED: the two pins set
 \* together serve a package holding both kinds of run.
 V17_GenuineRunsVerified ==
@@ -2006,7 +2006,7 @@ TypeOK ==
 (* AuditView — a provably lossless TLC VIEW that collapses the             *)
 (* customer_dsse-specific identity cross-product.                          *)
 (*                                                                          *)
-(* Problem. The customer_dsse modeling has two WSSig fields of its own —    *)
+(* Problem. The customer_dsse modeling has two WSSig fields of its own:     *)
 (* `dsse_predicate_model_id`,                                               *)
 (* `dsse_predicate_commit_sha`. On a customer_dsse row the auditor's        *)
 (* model_id / commit_sha pins are cross-checked against the                 *)
@@ -2035,7 +2035,7 @@ TypeOK ==
 (* THROUGH the tuple                                                        *)
 (*   <Rel3(dsse_predicate_model_id,  q.model_id),                           *)
 (*    Rel3(dsse_predicate_commit_sha, q.commit_sha)>                        *)
-(* — 3·3 = 9 observable classes instead of 81. `check_audit_view_*`         *)
+(* (3·3 = 9 observable classes instead of 81). `check_audit_view_*`         *)
 (* mechanically PROVES the "factors through" claim by an AST walk over      *)
 (* the cfg invariants' operator-call graph (every collapsed-field           *)
 (* reference must be inside `=` / `#` / `/=`).                              *)

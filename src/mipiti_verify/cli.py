@@ -6945,7 +6945,7 @@ def _audit_impl(
     #                           rotated keys still verify
     #                           indefinitely. The embedded
     #                           public_key_pem is the verifier input.
-    #   "workspace"           — a signature by a customer-uploaded key over
+    #   "workspace"           : a signature by a customer-uploaded key over
     #                           the results alone. It names neither the
     #                           model nor the pipeline, so it proves
     #                           nothing of this report and is refused.
@@ -6962,7 +6962,7 @@ def _audit_impl(
     # builds) fall through to the legacy fingerprint-blind PEM
     # verification — same behaviour as before this discriminator was
     # introduced, so older packages continue to verify unchanged.
-    #   "customer_dsse"       — a run signed with the customer's own key,
+    #   "customer_dsse"       : a run signed with the customer's own key,
     #                           the one the workspace registered. For CI
     #                           that issues no OIDC tokens, or is
     #                           air-gapped: the customer signs a standard

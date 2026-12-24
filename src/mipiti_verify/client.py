@@ -214,7 +214,7 @@ class MipitiClient:
         The raw token never leaves the runner; the backend verifies the bundle
         against the Sigstore transparency log.
 
-        CI without OIDC supplies `dsse_bundle` — the same statement as a
+        CI without OIDC supplies `dsse_bundle`: the same statement as a
         self-contained DSSE attestation (standard DSSE / in-toto) signed
         offline with the ECDSA P-256 key the workspace registered. The backend
         verifies it against that key and stores it opaquely in the audit

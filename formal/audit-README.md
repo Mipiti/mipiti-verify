@@ -23,10 +23,10 @@ present.
   abstracted as oracles. Invariants `I1`–`I14` encode the security
   properties of the **legacy** `results_hash`-scoped inline signature
   path.
-- `audit_main_<key source>.cfg` / `audit_bind_<key source>.cfg` — TLC
+- `audit_main_<key source>.cfg` / `audit_bind_<key source>.cfg`: TLC
   configs for the compositional split of the legacy path (see
   `COMPOSITION.md`).
-- `audit_main_shown.cfg` — TLC config for what the package shows of its
+- `audit_main_shown.cfg`: TLC config for what the package shows of its
   runs (`shown`): a contributing run beside the latest, each signed one of
   the ways a run can be, shown as it was signed or not, under a
   certificate that names its repository's own host and commit or not.
@@ -248,7 +248,7 @@ audit to upstream evidence the platform cannot forge.
 | Pin | Standalone use | Needs beside it |
 |---|---|---|
 | `--expected-ci-identity` (+ `--expected-issuer`) | ✓ | — |
-| `--expected-customer-key` / `--expected-workspace-key` (one key, as a file or a fingerprint) | ✓ | — |
+| `--expected-customer-key` / `--expected-workspace-key` (one key, as a file or a fingerprint) | ✓ | nothing |
 | `--expected-issuer` | usage error | `--expected-ci-identity` (policy.Identity needs both SAN and issuer) |
 | `--expected-model-id` | usage error | `--expected-ci-identity` or the key pin (a predicate means something only where its signer is pinned) |
 | `--expected-commit-sha` | usage error | the same |
@@ -265,7 +265,7 @@ bundle (under their own CI's OIDC), or sign with any key, can craft
 predicate values matching any auditor pin. The SAN or key pin is what
 constrains *whose* statement it is. Since the flag's advertised purpose
 is compromised-platform defense, the audit fails closed (exit 2) when
-a predicate pin is set with neither — same precedent as
+a predicate pin is set with neither: same precedent as
 `--expected-issuer` alone, which has zero effect (`policy.UnsafeNoOp`
 is chosen instead). Auditors with the narrower "I just want a
 cross-model sanity check" use case can perform that check by
@@ -291,9 +291,9 @@ or by reading the bundle's predicate out-of-band.
   auditor's chosen security guarantee).
 - *Strict malformed-bundle rule*. A package containing a Sigstore
   bundle but no `content_integrity.results_hash` for it to bind to
-  fails the audit unconditionally — regardless of pins or of a
+  fails the audit unconditionally, regardless of pins or of a
   signature beside it. Without this, the audit could otherwise
-  return "VERIFIED — content intact" via that signature while a
+  report the content verified via that signature while a
   Sigstore bundle visible in the package was effectively ignored,
   which would mislead the auditor about what was actually verified.
 
