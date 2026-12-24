@@ -7,7 +7,6 @@ server can neither add a key nor name a file CI did not find itself.
 
 from __future__ import annotations
 
-import os
 import re
 from functools import cached_property
 from pathlib import Path
@@ -53,6 +52,13 @@ class Checkout:
         self.project_root = Path(project_root).resolve()
         self.root = repository_root(self.project_root)
 
+    @property
+    def below(self) -> str:
+        """The project root's own path from the repository's root, ``""``
+        where they are one."""
+        path = self.project_root.relative_to(self.root).as_posix()
+        return "" if path == "." else path
+
     def _read(self, name: str) -> bytes | None:
         try:
             return (self.root / name).read_bytes()
@@ -75,17 +81,10 @@ class Checkout:
     def files(self) -> frozenset[str]:
         """Every file of the repository, by its path from the root and, below
         a project root that is not the root, from there too."""
-        found: set[str] = set()
-        listed = repository_files(self.root)
-        if listed is not None:
-            found.update(listed)
-        else:
-            for base, dirs, names in os.walk(self.root):
-                dirs[:] = [d for d in dirs if d not in (".git", ".hg", ".svn", "node_modules")]
-                found.update((Path(base) / n).relative_to(self.root).as_posix() for n in names)
-        if self.project_root != self.root:
-            below = self.project_root.relative_to(self.root).as_posix() + "/"
-            found.update([p[len(below):] for p in found if p.startswith(below)])
+        found = set(repository_files(self.root))
+        if self.below:
+            found.update([p[len(self.below) + 1:] for p in found
+                          if p.startswith(self.below + "/")])
         return frozenset(found)
 
     # -- what CI runs

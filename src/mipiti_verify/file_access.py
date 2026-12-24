@@ -5,9 +5,10 @@ assertion's file, a scope's files, a glob's matches, a mechanism's file, the
 files the source digest hashes, and the code a model's answers cite. A file
 the rule refuses is never opened, hashed or sent.
 
-1. **Inside the project root.** The path, and what it resolves to through any
-   link, lies under the project root; a file over the reader's size cap is
-   not read.
+1. **Inside its root.** The path, and what it resolves to through any link,
+   lies under the root it is taken from: the repository's root for cited code
+   and a component's directory, else the project root or that directory. A
+   file over the reader's size cap is not read.
 2. **Not a secret-bearing file.** :data:`REFUSED` names the files that hold
    credentials by convention (``.env`` and every ``.env*`` beside it, key and
    keystore files, SSH private keys, package-registry and cloud credential
@@ -138,12 +139,27 @@ def repository_root(project_root: Path) -> Path:
     return found[1] if found else top
 
 
-def repository_files(root: Path) -> list[str] | None:
-    """The files git tracks at ``root``, or ``None`` where it cannot say."""
+#: Directories no listing of a repository's files enters.
+_NOT_LISTED = frozenset({".git", ".hg", ".svn", "node_modules"})
+
+
+def is_repository(root: Path) -> bool:
+    """Whether ``root`` is a working copy, or holds a repository's own
+    ``.mipiti`` files without being one."""
+    return _working_copy(root) is not None or (root / ".mipiti").is_dir()
+
+
+def repository_files(root: Path) -> list[str]:
+    """The repository's files, by their paths from ``root``: those git tracks
+    or, where git cannot say, every file on the disk."""
     out = _run(["git", "-c", f"safe.directory={root}", "-C", str(root), "ls-files", "-z"])
-    if out is None:
-        return None
-    return [p for p in out.decode("utf-8", "replace").split("\0") if p]
+    if out is not None:
+        return [p for p in out.decode("utf-8", "replace").split("\0") if p]
+    found: list[str] = []
+    for base, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _NOT_LISTED]
+        found += [(Path(base) / n).relative_to(root).as_posix() for n in names]
+    return found
 
 
 def repository_name(root: Path) -> str:
@@ -311,5 +327,5 @@ def cite(project_root: Path, spec: str) -> dict[str, str]:
 
 
 __all__ = ["CITE_MAX_BYTES", "CiteRefused", "OUTSIDE", "REFUSED", "SIZE", "VcsView",
-           "clear_cache", "cite", "digest_lines", "listed", "refusal", "repository_files",
-           "repository_name", "repository_root", "vcs_view"]
+           "clear_cache", "cite", "digest_lines", "is_repository", "listed", "refusal",
+           "repository_files", "repository_name", "repository_root", "vcs_view"]

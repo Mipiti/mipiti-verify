@@ -217,7 +217,7 @@ def test_the_run_reports_every_span_and_counts_them(tmp_path):
         sealed("sp-3", path="gone", lines="3", digest=SECRET),
         sealed("another-repo", by=PathKeys((PathKey(b"x" * 64),))), _span(span_id="clear")]}
     runner.client.report_cited_spans.return_value = {"unconfirmed": ["Q2"]}
-    out = runner._report_cited_spans("m1", root, {"commit_sha": "abc"})
+    out = runner._report_cited_spans("m1", {"commit_sha": "abc"})
     sent = runner.client.report_cited_spans.call_args
     model_id, body = sent.args
     assert model_id == "m1" == body["model_id"] and body["commit"] == "abc"
@@ -258,7 +258,7 @@ def test_the_report_is_signed_whole_with_the_default_branch(tmp_path, monkeypatc
         "unconfirmed": [], "decisions": {"counted": False, "why_not": "not a run on the "
                                          "default branch", "needs_reconfirming": ["d1"],
                                          "would_change": ["d2", "d3"]}}
-    out = runner._report_cited_spans("m1", root, {"commit_sha": "abc"})
+    out = runner._report_cited_spans("m1", {"commit_sha": "abc"})
     body = runner.client.report_cited_spans.call_args.args[1]
     assert signed["token"] == "tok"
     assert signed["body"] == {"commit": "abc", "model_id": "m1", "default_branch": "trunk",
@@ -273,7 +273,7 @@ def test_a_report_that_cannot_be_signed_is_sent_unsigned(tmp_path, monkeypatch):
         raise RuntimeError("no transparency log")
     runner, root = _signing_runner(tmp_path, monkeypatch, sign)
     runner.client.report_cited_spans.return_value = {"unconfirmed": []}
-    out = runner._report_cited_spans("m1", root, {"commit_sha": "abc"})
+    out = runner._report_cited_spans("m1", {"commit_sha": "abc"})
     body = runner.client.report_cited_spans.call_args.args[1]
     assert "sigstore_bundle" not in body and body["spans"]
     assert "decisions_to_reconfirm" not in out
@@ -285,10 +285,10 @@ def test_a_model_with_no_spans_or_no_such_read_reports_nothing(tmp_path):
     runner = Runner.__new__(Runner)
     runner.client = MagicMock()
     runner.client.get_cited_spans.return_value = None
-    assert runner._report_cited_spans("m1", tmp_path, {}) == {}
+    assert runner._report_cited_spans("m1", {}) == {}
     runner.client.report_cited_spans.assert_not_called()
     runner.client.get_cited_spans.side_effect = RuntimeError("down")
-    assert runner._report_cited_spans("m1", tmp_path, {}) == {}
+    assert runner._report_cited_spans("m1", {}) == {}
 
 
 def test_check_all_skips_what_is_not_a_span(tmp_path):
@@ -352,6 +352,14 @@ def test_the_cite_command_prints_json_and_refuses_a_secret(tmp_path):
     assert [keys.open_cite(token) for token in json.loads(ok.output)] == [
         {"path": "src/auth.py", "lines": "3-5", "digest": digest_lines(CITED)},
         {"path": "src/auth.py", "lines": "6", "digest": digest_lines(["    return True"])}]
+    # The path is from the repository's root, wherever in it this is run.
+    (root / "src" / "src").mkdir()
+    (root / "src" / "src" / "auth.py").write_text("another file\n" * 9)
+    _git(root, "add", "src")
+    file_access.clear_cache()
+    below = CliRunner().invoke(main, ["cite", "--project-root", str(root / "src"),
+                                      "src/auth.py:3-5"])
+    assert json.loads(below.output) == json.loads(ok.output)[:1]
     refused = CliRunner().invoke(main, ["cite", "--project-root", str(root), ".env:3"])
     assert refused.exit_code == 1 and "hunter2" not in refused.output
     assert "file refused by the secret-file list" in refused.output

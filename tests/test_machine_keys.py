@@ -39,6 +39,61 @@ def test_the_derivation_is_fixed():
     assert M.load_approval_key(given).private_bytes_raw() == want
 
 
+class _Keychain:
+    def __init__(self):
+        self.held, self.locked = None, False
+
+    def get_password(self, _service, _account):
+        if self.locked:
+            raise RuntimeError("locked")
+        return self.held
+
+    def set_password(self, _service, _account, value):
+        if self.locked:
+            raise RuntimeError("locked")
+        self.held = value
+
+
+def test_a_locked_keychain_is_not_an_empty_one(env, monkeypatch):
+    ring = _Keychain()
+    monkeypatch.setattr(M, "_keyring", lambda: ring)
+    assert M.ensure_machine_key(env) == "the keychain"
+    listed = _raw(M.load_opening_key(env))
+    ring.locked = True
+    for ask in (M.ensure_machine_key, M.load_opening_key):
+        with pytest.raises(M.MachineKeyError, match="unlock it") as refused:
+            ask(env)
+        assert not isinstance(refused.value, M.NoMachineKey), "or a second would be made"
+    assert not M.MACHINE.file_path(env).exists()
+    with pytest.raises(M.MachineKeyError, match="may already hold"):
+        M.MACHINE.keep(bytes(64), env)
+    ring.locked = False
+    assert _raw(M.load_opening_key(env)) == listed
+
+
+def test_a_machine_with_no_keychain_to_unlock_keeps_its_key_in_a_file(env, monkeypatch):
+    """Made while none is seen (the variable the message names), and found
+    again beside a keychain that never answers."""
+    where = M.ensure_machine_key(env)
+    listed = _raw(M.load_opening_key(env))
+    ring = _Keychain()
+    ring.locked = True
+    monkeypatch.setattr(M, "_keyring", lambda: ring)
+    assert M.ensure_machine_key(env) == "" and _raw(M.load_opening_key(env)) == listed
+    # Beside one that answers with another key, neither is taken for it.
+    ring.locked, ring.held = False, base64.b64encode(bytes(64)).decode()
+    with pytest.raises(M.MachineKeyError, match="different keys"):
+        M.load_opening_key(env)
+    ring.held = open(where).read().strip()
+    assert _raw(M.load_opening_key(env)) == listed
+
+
+def test_the_backend_the_message_names_is_none(monkeypatch):
+    from keyring.backends import fail
+    monkeypatch.setattr("keyring.get_keyring", lambda: fail.Keyring())
+    assert M._keyring() is None
+
+
 def test_a_secret_of_another_size_is_refused(env):
     for size in (0, 32, 65):
         held = {"MIPITI_MACHINE_KEY": base64.b64encode(bytes(size)).decode() or "="}

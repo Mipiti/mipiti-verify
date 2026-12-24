@@ -251,7 +251,8 @@ jobs:
 
       - name: Formal verification (every read stays in the repository, RepoContainment.tla)
         # Every entry point that reads or counts a file, on a real tree with
-        # links out and in, and three regressions that must be caught.
+        # links out and in, runs started below the repository's root, and the
+        # regressions that must be caught.
         if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
         run: python formal/check_repo_containment.py
 
@@ -272,6 +273,12 @@ jobs:
         # command run in it, and the regressions it must catch.
         if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
         run: python formal/check_path_key_copies.py
+
+      - name: Formal verification (a machine keeps one key, OneMachineKey.tla)
+        # Every state of the module, with a real key file and a keychain that
+        # answers, is silent or is absent, and two regressions.
+        if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
+        run: python formal/check_one_machine_key.py
 
       - name: Formal proofs (TLAPS, in the pinned tools image)
         # Every *Proofs.tla, checked by the tlapm the design-check image
@@ -342,13 +349,15 @@ jobs:
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> cs_check.cfg
             expect_violation cs_check.cfg ChunkedSubmission.tla "$p" "$m" || exit 1
           done
-          echo "--- TLC: RepoContainment (Contained, Permitted) ---"
+          echo "--- TLC: RepoContainment (Contained, Permitted, AsNamed, StatedWhereRead) ---"
           tlc -config RepoContainment.cfg RepoContainment.tla
           for pair in file:Contained mechanism:Contained component:Contained \
                       glob_match:Contained file_list:Permitted mechanism_list:Permitted \
                       span_list:Permitted digest_list:Permitted glob_list:Permitted \
                       scope_list:Permitted raw_name:Permitted vcs:Permitted \
-                      none:WitRefused none:WitMoved none:WitHeld; do
+                      span_from_base:AsNamed component_from_base:AsNamed \
+                      prefix_of_root:StatedWhereRead \
+                      none:WitRefused none:WitMoved none:WitBelow none:WitHeld; do
             m=${pair%%:*}; p=${pair##*:}
             sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' RepoContainment.cfg > rc_check.cfg
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> rc_check.cfg
@@ -393,6 +402,15 @@ jobs:
                 -e '/^INVARIANTS/,$d' PathKeyCopies.cfg > pk_check.cfg
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> pk_check.cfg
             expect_violation pk_check.cfg PathKeyCopies.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: OneMachineKey (OneForEver, OneHeld) ---"
+          tlc -config OneMachineKey.cfg OneMachineKey.tla
+          for pair in silent_is_empty:OneForEver differing_unsaid:OneHeld \
+                      none:WitFile none:WitTwo none:WitSilent; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' OneMachineKey.cfg > mk_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> mk_check.cfg
+            expect_violation mk_check.cfg OneMachineKey.tla "$p" "$m" || exit 1
           done
         working-directory: formal
 

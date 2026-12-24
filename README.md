@@ -32,7 +32,7 @@ mipiti-verify run <model_id> \
 
 API keys are workspace-scoped — `--all` verifies every model accessible by the key that is bound to the repository the verifier runs in: a model whose provenance names another repository is skipped with a notice, one that names this repository has every coverage gap reported, and one that names none is reported only if it has at least one assertion bound here (otherwise a single line says so).
 
-**Code an answer cites.** An answer to a model's behavioural question may cite the lines of code it was read from: the code never leaves your machine, not even to be hashed. `mipiti-verify cite src/auth.py:40-44` prints a JSON array holding one encrypted citation, the path, the lines and their digest together, the form an answer's `cites` takes; the digest is SHA-256 of the lines, each with its trailing whitespace stripped, joined by line breaks. On every run, `run` reads each cited span on the checkout (paths are relative to the repository root) and reports it:
+**Code an answer cites.** An answer to a model's behavioural question may cite the lines of code it was read from: the code never leaves your machine, not even to be hashed. `mipiti-verify cite src/auth.py:40-44` prints a JSON array holding one encrypted citation, the path, the lines and their digest together, the form an answer's `cites` takes; the digest is SHA-256 of the lines, each with its trailing whitespace stripped, joined by line breaks. On every run, `run` reads each cited span on the checkout (for `cite` and `run` alike, paths are from the root of the repository, whatever `--project-root` is) and reports it:
 
 | Status | Meaning |
 |---|---|
@@ -67,7 +67,7 @@ mipiti-verify protect <model_id>                  # encrypts the paths a model h
 mipiti-verify approve <model_id>                  # approves assertions written since, listed in full first
 ```
 
-**Two secrets, neither in the repository.** Each machine has one, from which its approval key and the key that opens what is encrypted for it are derived. It stays in the operating system's keychain, or in an owner-only file outside the repository where there is none; a container is given it in `MIPITI_MACHINE_KEY`. CI has one of its own, `MIPITI_CI_KEY`, held in your CI's secret store. It opens the path key and nothing else: it cannot approve what CI runs.
+**Two secrets, neither in the repository.** Each machine has one, from which its approval key and the key that opens what is encrypted for it are derived. It stays in the operating system's keychain, or in an owner-only file outside the repository where there is none; a container is given it in `MIPITI_MACHINE_KEY`. A keychain that is locked may hold the key already, so no second one is made: unlock it and run the command again. A machine whose keychain can never be unlocked, such as a server, sets `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring` for `init`, which then keeps the key in the file. CI has one of its own, `MIPITI_CI_KEY`, held in your CI's secret store. It opens the path key and nothing else: it cannot approve what CI runs.
 
 **Who can open the path key.** On a machine new to the repository, `init` adds a line that waits. Once that line is committed, someone who has the key gives it a copy:
 
@@ -120,7 +120,7 @@ So that no person has to be the only reader, a key can be held wrapped by your c
 
 One rule covers every file the verifier reads because the platform named it: an assertion's file, a scope's files, a glob's matches, a mechanism's file, the files the source digest hashes, and the code an answer cites (`run`, and `cite` on your machine). A file the rule refuses is never opened, hashed or sent.
 
-1. **Inside the project root.** The path, and what it resolves to through any link, lies under the project root. A file over the reader's size cap is not read.
+1. **Inside its root.** The path, and what it resolves to through any link, lies under the root it is taken from. Cited code and a component's directory are taken from the root of the repository. An assertion's files are taken from that component's directory where `--component` names one, else from the project root. A file over the reader's size cap is not read.
 2. **Not a secret-bearing file.** Matched case-insensitively against the path named and the path it resolves to, so a link cannot reach one under another name:
    - `.env*`: every one, `.env.example` and `.envrc` included, since which is a template is a judgement no rule makes, and verifying behaviour never needs one read
    - `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`

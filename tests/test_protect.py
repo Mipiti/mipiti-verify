@@ -17,6 +17,7 @@ from mipiti_verify.protect import (
     named_files,
     open_references,
     read_items,
+    repository_at,
     seal_request,
 )
 
@@ -84,6 +85,43 @@ def test_a_quotation_of_the_models_own_text_is_given_back_as_it_is(root):
     assert _seal({"citations": [quote]}, root) == {"citations": [quote]}
     with pytest.raises(RefError, match="names a file"):
         _seal({"note": quote["text"]}, root)
+    # Its text alone: what stands beside it is read as anything is.
+    assert _seal({**quote, "path": "src/auth.py"}, root) == {
+        **quote, "path": KEYS.seal_path("src/auth.py")}
+    with pytest.raises(RefError, match="source names a file"):
+        _seal({**quote, "source": "src/auth.py"}, root)
+
+
+def _assertion(**more):
+    return {"model_id": "m1", "evidence_for": FOR, "assertions": [
+        {"type": "file_contains", "params": {"file": "src/auth.py", "pattern": "check"},
+         "description": "it checks", **more}]}
+
+
+@pytest.mark.parametrize("more,where", [
+    ({"note": "see src/auth.py"}, "note"),
+    ({"evidence": {"note": "see src/auth.py"}}, "evidence.note"),
+    ({"src/auth.py": True}, "field's own name"),
+    ({"params": {"file": "src/auth.py", "pattern": "python src/auth.py --check"}}, "params"),
+    ({"params": {"file": "src/auth.py", "pattern": r"src/auth\.py$"}}, "params"),
+    ({"params": {"file": "src/auth.py", "pattern": r"^.*\bsrc/auth\.py\b"}}, "params"),
+    ({"params": {"file": "src/auth.py", "extra": [{"a": "src/auth.py"}]}}, "params"),
+    ({"params": {"file": "src/auth.py", "src/auth.py": 1}}, "params"),
+])
+def test_no_field_of_an_assertion_carries_a_path(root, more, where):
+    with pytest.raises(RefError, match=where):
+        _seal(_assertion(**more), root)
+
+
+def test_an_assertions_other_fields_are_encrypted_as_any_requests_are(root):
+    path = KEYS.seal_path("src/auth.py")
+    got = _seal(_assertion(evidence={"paths": ["src/auth.py"]}, file_path="src/auth.py"), root)
+    a = got["assertions"][0]
+    assert a["evidence"] == {"paths": [path]} and a["file_path"] == path
+    # A file's own name is one of the names a pattern may hold.
+    named = _assertion(params={"file": "src/auth.py", "pattern": r"python auth\.py|README.md"})
+    assert _seal(named, root)["assertions"][0]["params"]["pattern"] == \
+        r"python auth\.py|README.md"
 
 
 def test_what_the_server_sends_back_is_written_out_for_the_agent(root):
@@ -155,6 +193,36 @@ def test_a_word_is_a_file_only_where_the_repository_holds_it():
     assert named_files("https://github.com/other/x/blob/main/src/auth.py", FILES,
                        "acme/app") == []
     assert named_files("https://github.com/acme/app/issues/3", FILES, "acme/app") == []
+
+
+def test_a_file_is_named_however_its_path_is_written():
+    files = {"services/pay/src/Auth.py", "docs/My Notes.md"}
+    for said in ("services/pay/src/Auth.py", "SERVICES/pay/src/auth.py", "src/Auth.py",
+                 r"src\Auth.py", "src/Auth.py::login", "src/Auth.py#L3", "--file=src/Auth.py",
+                 "a|src/Auth.py", "./src/Auth.py:3-9"):
+        assert named_files(f"see {said} there", files), said
+    # What is not told from other words: a name alone, and one with a space.
+    for said in ("Auth.py", "docs/My Notes.md", "ay/src/Auth.py", "pay/src", "src/Auth"):
+        assert named_files(f"see {said} there", files) == [], said
+
+
+def test_the_files_are_the_disks_where_git_cannot_list_them(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "auth.py").write_text("a = 1\n")
+    at = repository_at(tmp_path, _never)
+    # No repository: its disk is not walked.
+    assert at.files() == frozenset()
+    (tmp_path / ".mipiti").mkdir()
+    held = repository_at(tmp_path / "src", _never)
+    assert held.files() == frozenset()
+    here = repository_at(tmp_path, _never)
+    assert here.files() == {"src/auth.py"}
+    with pytest.raises(RefError, match="names a file"):
+        seal_request({"description": "see src/auth.py"}, here)
+    # A working copy git does not answer for.
+    (tmp_path / ".hg").mkdir()
+    with pytest.raises(RefError, match="names a file"):
+        seal_request({"description": "see src/auth.py"}, repository_at(tmp_path / "src", _never))
 
 
 def _served():

@@ -589,9 +589,10 @@ class Runner:
         #: assertion id -> its tier-2 judgment's text as the judge wrote it.
         self._originals: dict[str, dict[str, Any]] = {}
         #: The model's components (id and path token), and the directory a
-        #: check's paths are relative to, from the root components' are.
+        #: check's paths are relative to, itself from the repository's root,
+        #: which components' paths are relative to.
         self._components: list[dict[str, Any]] = []
-        self._prefix = ""
+        self._prefix = self.checkout.below
         self.repo = repo or _auto_detect_repo(self.project_root)
         self.component_id = component_id
         self.auto_component_path = auto_component_path
@@ -944,14 +945,14 @@ class Runner:
     def _resolve_component_path(self, model_id: str) -> None:
         """When ``--component CMP`` is set and the component declares a
         ``path`` (e.g., ``services/auth`` for a monorepo sub-component),
-        join that path onto ``project_root`` so assertion paths resolve
-        relative to the component's directory.
+        make that directory ``project_root``, so assertion paths resolve
+        relative to it. The path is from the repository's root, whichever
+        directory of the repository the run was given.
 
         Idempotent — safe to call multiple times. No-ops when:
           - ``--component`` is not set (CLI verifies the whole repo).
-          - ``--no-component-path`` was passed (operator opted out, e.g.
-            because they're already invoking the CLI from the component
-            sub-directory).
+          - ``--no-component-path`` was passed (the assertions' paths are
+            relative to ``--project-root`` as it was given).
           - the component has no declared ``path`` (component lives at
             repo root).
           - the model fetch fails (network error, auth error, etc.) —
@@ -994,11 +995,11 @@ class Runner:
                 "another tree") from e
         from .verifiers import PathTraversalError, safe_resolve_path
         try:
-            # The component's directory under the project root, never outside
-            # it: every assertion of the run is resolved under the root this
-            # sets (formal/RepoContainment.tla). One that would leave stops the
-            # run rather than verify against the wrong tree.
-            new_root = safe_resolve_path(self.project_root, comp_path)
+            # The component's directory under the repository's root, never
+            # outside it: every assertion of the run is resolved under the root
+            # this sets (formal/RepoContainment.tla). One that would leave stops
+            # the run rather than verify against the wrong tree.
+            new_root = safe_resolve_path(self.checkout.root, comp_path)
         except PathTraversalError as e:
             raise RuntimeError(
                 f"Component {self.component_id!r} declares a path outside the "
@@ -1011,10 +1012,10 @@ class Runner:
         self.project_root = new_root
         self._prefix = comp_path
 
-    def _report_cited_spans(self, model_id: str, root: Path,
-                            pipeline: dict[str, Any]) -> dict[str, Any]:
-        """Read every code span the model's answers cite on this checkout and
-        report what stands there (``cited_spans``): ``{checked, unchanged,
+    def _report_cited_spans(self, model_id: str, pipeline: dict[str, Any]) -> dict[str, Any]:
+        """Read every code span the model's answers cite on this checkout,
+        each by its path from the repository's root, and report what stands
+        there (``cited_spans``): ``{checked, unchanged,
         moved, changed, missing, refused, unverifiable, unchecked,
         unconfirmed}``, empty where the model has no
         spans. A failure to read or report them is shown and leaves the run's
@@ -1031,7 +1032,7 @@ class Runner:
             return {}
         notes: list[str] = []
         try:
-            report = check_sealed(root, spans, self.checkout.keys, notes)
+            report = check_sealed(self.checkout.root, spans, self.checkout.keys, notes)
         except RefError as e:
             console.print(f"  [yellow]Cited code not checked: {e}[/yellow]")
             return {}
@@ -1082,9 +1083,6 @@ class Runner:
 
     def run(self, model_id: str) -> dict[str, Any]:
         """Execute full verification pipeline. Returns summary report."""
-        # Cited spans are repository-relative: read them from the checkout's
-        # root, not a component's directory.
-        repo_root = self.project_root
         self._resolve_component_path(model_id)
         self._repo_bound_assertions = 0
         details: list[dict[str, Any]] = []
@@ -1130,7 +1128,7 @@ class Runner:
             pass
 
         cited = {} if self.dry_run or self._developer_key else \
-            self._report_cited_spans(model_id, repo_root, pipeline)
+            self._report_cited_spans(model_id, pipeline)
 
         # Compute combined content hash across both tiers for attestation
         all_verified = t1_assertions + t2_assertions

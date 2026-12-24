@@ -5,8 +5,9 @@ plain paths, and returns it as it may be sent: every reference encrypted,
 every check approved. :func:`read_items` and :func:`protect` do the same for
 what a model already holds, listed whole for the person who confirms it.
 
-A free text that names one of the repository's files is refused with the word
-named: nothing downstream can encrypt a path inside a sentence.
+A text that names one of the repository's files by its path is refused with the
+word named, in whatever field it stands: nothing downstream can encrypt a path
+inside a sentence. Only the text of a quotation of the model is sent unread.
 
 mipiti-mcp carries this file verbatim; it imports the modules beside it that
 mipiti-mcp carries too, the standard library and ``cryptography`` only.
@@ -19,7 +20,7 @@ import json
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from functools import cache
+from functools import cache, cached_property
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,9 @@ from .approvals import Tie, approve, text_hash
 from .code_refs import (
     KINDS, PATH_PARAMS, PREFIX, TOKEN, PathKeys, RefError, is_token,
 )
-from .file_access import CiteRefused, cite, repository_files, repository_name, repository_root
+from .file_access import (
+    CiteRefused, cite, is_repository, repository_files, repository_name, repository_root,
+)
 from .path_key import load_keys
 
 #: Fields that are one path, by the name they have in a request.
@@ -43,16 +46,39 @@ _NOT_PROSE = frozenset({"model_id", "repo", "repo_url", "commit", "commit_sha", 
 EVIDENCE_FOR = "evidence_for"
 
 
-def named_files(text: str, files: Iterable[str], repo: str = "") -> list[str]:
+class FileNames:
+    """The repository's files, asked whether a word names one: by its path
+    from the root, or by the end of that path with a directory in it, as a
+    path from a component's directory is written. Case is ignored, and either
+    slash is one."""
+
+    def __init__(self, files: Iterable[str]) -> None:
+        self._by_name: dict[str, list[str]] = {}
+        for path in files:
+            path = path.lower()
+            self._by_name.setdefault(path.rpartition("/")[2], []).append(path)
+
+    def __contains__(self, word: str) -> bool:
+        path = word.replace("\\", "/").lower()
+        while path.startswith("./"):
+            path = path[2:]
+        if "/" not in path and "." not in path:
+            return False
+        held = self._by_name.get(path.rpartition("/")[2], ())
+        return any(f == path or ("/" in path and f.endswith("/" + path)) for f in held)
+
+
+def named_files(text: str, files: Iterable[str] | FileNames, repo: str = "") -> list[str]:
     """The repository's files ``text`` names, each as it is written. A bare
     word is a file only where it has a ``/`` or a ``.``; a link is one where
-    it leads into the repository itself (``repo``, ``owner/name``)."""
-    held = files if isinstance(files, (set, frozenset)) else set(files)
+    it leads into the repository itself (``repo``, ``owner/name``). A name
+    with a space in it, or a file's own name without its directory, is not
+    told from other words."""
+    held = files if isinstance(files, FileNames) else FileNames(files)
     out = []
-    for word in re.findall(r"[^\s\"'`()\[\]{}<>,;]+", text):
+    for word in re.findall(r"[^\s\"'`()\[\]{}<>,;=|]+", text):
         word = re.sub(r"(:\d+(-\d+)?)?[.:!?]*$", "", word)
-        path = word[2:] if word.startswith("./") else word
-        named = ("/" in path or "." in path) and path in held
+        named = re.split(r"::|#", word)[0] in held
         if not named and repo and f"/{repo}/" in word.lower():
             tail = re.split(r"[?#]", word[word.lower().index(f"/{repo}/") + len(repo) + 2:])[0]
             parts = tail.split("/")
@@ -77,11 +103,14 @@ class Repository:
 
 def repository_at(project_root: Path,
                   approval_key: Callable[[], Ed25519PrivateKey]) -> Repository:
-    """The repository holding ``project_root``."""
+    """The repository holding ``project_root``. A directory that is none, such
+    as the one a desktop application starts a server in, has no files to
+    name, and its disk is not walked for them."""
     root = repository_root(project_root)
     return Repository(
         root=root, keys=cache(lambda: load_keys(root)), approval_key=cache(approval_key),
-        files=cache(lambda: frozenset(repository_files(root) or ())), name=repository_name(root))
+        files=cache(lambda: frozenset(repository_files(root) if is_repository(root) else ())),
+        name=repository_name(root))
 
 
 class _Sealer:
@@ -105,9 +134,10 @@ class _Sealer:
 
     def _assertion(self, value: dict[str, Any], where: str) -> dict[str, Any]:
         type_, description = str(value["type"]), str(value.get("description") or "")
-        self._prose(description, f"{where}.description")
         params = self.keys.seal_params(type_, value["params"])
-        out = {**value, "params": params}
+        self._readable(params, f"{where}.params")
+        out = {**self._fields({k: v for k, v in value.items() if k != "params"}, where),
+               "params": params}
         if not self.model_id:
             raise RefError(f"{where}: an assertion is approved for one model: name it")
         if self.tie is None:
@@ -117,11 +147,35 @@ class _Sealer:
                                   description, self.tie)
         return out
 
+    @cached_property
+    def _files(self) -> FileNames:
+        return FileNames(self.repository.files())
+
     def _prose(self, text: str, where: str) -> None:
-        named = named_files(text, self.repository.files(), self.repository.name)
+        named = named_files(text, self._files, self.repository.name)
         if named:
             raise RefError(f"{where} names a file of the repository ({', '.join(named[:3])}): "
                            "say what the code does, and cite the file in the field for it")
+
+    def _readable(self, value: Any, where: str) -> None:
+        """What stays readable of a check's parameters (names and patterns)
+        holds no path with its directory, a pattern read as it matches. The
+        file's own name is one of the names that stay."""
+        if isinstance(value, dict):
+            for key, held in value.items():
+                self._readable(key, where)
+                self._readable(held, f"{where}.{key}")
+        elif isinstance(value, list):
+            for held in value:
+                self._readable(held, where)
+        elif isinstance(value, str) and not is_token(value):
+            matched = re.sub(r"\\(\W)|\\\w|[$^*+?]", lambda m: m.group(1) or " ", value)
+            named = [n for text in (value, matched)
+                     for n in named_files(text, self._files, self.repository.name)
+                     if "/" in n or "\\" in n]
+            if named:
+                raise RefError(f"{where} names a file of the repository ({named[0]}), and is "
+                               "sent readable: use the file's name without its directory")
 
     def _location(self, value: dict[str, Any], where: str) -> dict[str, Any]:
         """Where a scan looked: the file and the lines, each encrypted."""
@@ -142,8 +196,10 @@ class _Sealer:
             return value
         if not isinstance(value, dict):
             return value
-        if value.get("kind") == "quote":
-            return value  # The model's own text, given back word for word.
+        if value.get("kind") == "quote" and isinstance(value.get("text"), str):
+            # The text is the model's own, given back word for word.
+            rest = self._fields({k: v for k, v in value.items() if k != "text"}, where)
+            return {**rest, "text": value["text"]}
         if isinstance(value.get("type"), str) and isinstance(value.get("params"), dict):
             return self._assertion(value, where or "the assertion")
         if value.get("path") and any(value.get(k) for k in ("lines", "line")):
@@ -154,9 +210,13 @@ class _Sealer:
             return {**self.walk(rest, where), "cite": token} if rest else token
         if name == "checked_locations":
             return self._location(value, where)
+        return self._fields(value, where, name)
+
+    def _fields(self, value: dict[str, Any], where: str, name: str = "") -> dict[str, Any]:
         out: dict[str, Any] = {}
         for key, held in value.items():
             at = f"{where}.{key}" if where else key
+            self._prose(key, f"{where or 'the request'}, in a field's own name,")
             fields = _WITHIN.get(name, ())
             if (key in _PATH_FIELDS or key in fields) and isinstance(held, str):
                 out[key] = self.keys.seal_path(held) if held else held

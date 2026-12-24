@@ -1485,9 +1485,9 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
     default=True,
     help=(
         "When --component is set, automatically resolve the component's "
-        "declared 'path' under --project-root for monorepos (e.g., "
-        "services/auth). Pass --no-component-path when invoking the CLI "
-        "from inside the component sub-directory to avoid double-prefixing. "
+        "declared 'path' from the repository's root for monorepos (e.g., "
+        "services/auth). Pass --no-component-path where the assertions' paths "
+        "are relative to --project-root instead. "
         "Default: on."
     ),
 )
@@ -1905,15 +1905,16 @@ def verify(
 def cite(spans: tuple[str, ...], project_root: str) -> None:
     """Cite code by its digest, computed here (no API key needed).
 
-    Each SPAN is <path>:<N> or <path>:<N-M>, relative to the project root.
-    Prints a JSON array of citations, each the path, the lines and their
-    digest encrypted with the repository's path key (.mipiti/path-key), the
-    form an answer's ``cites`` takes. The code itself never leaves this
-    machine: the digest is SHA-256 of the lines, each with its trailing
-    whitespace stripped, joined by line breaks, the same digest ``run``
-    checks on every CI run. A file the file-access rule refuses (a secret-bearing file, one
-    the VCS reports ignored or untracked, a link out of the tree) is never
-    hashed: the command fails naming the rule.
+    Each SPAN is <path>:<N> or <path>:<N-M>, the path from the root of the
+    repository, whichever of its directories this is run in. Prints a JSON
+    array of citations, each the path, the lines and their digest encrypted
+    with the repository's path key (.mipiti/path-key), the form an answer's
+    ``cites`` takes. The code itself never leaves this machine: the digest is
+    SHA-256 of the lines, each with its trailing whitespace stripped, joined
+    by line breaks, the same digest ``run`` checks on every CI run. A file
+    the file-access rule refuses (a secret-bearing file, one the VCS reports
+    ignored or untracked, a link out of the tree) is never hashed: the
+    command fails naming the rule.
 
     \b
     Example:
@@ -1925,11 +1926,11 @@ def cite(spans: tuple[str, ...], project_root: str) -> None:
     from .cited_spans import CiteRefused, cite as cite_span
     from .code_refs import RefError
 
-    root = Path(project_root).resolve()
+    checkout = Checkout(Path(project_root))
     out = []
     for spec in spans:
         try:
-            out.append(Checkout(root).keys.seal_cite(cite_span(root, spec)))
+            out.append(checkout.keys.seal_cite(cite_span(checkout.root, spec)))
         except (CiteRefused, RefError) as e:
             click.echo(f"Error: {e}", err=True)
             sys.exit(1)

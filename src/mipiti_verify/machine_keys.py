@@ -98,46 +98,67 @@ class MachineKey:
     def load(self, env: dict[str, str] | None = None) -> tuple[bytes, str]:
         """``(the key's bytes, where they were read)``: the environment
         variable where it is set, else the keychain, else the file. A file
-        inside a git working tree, or one another user can read, is
-        refused."""
+        inside a git working tree, or one another user can read, is refused.
+        So is a file beside a keychain that holds another key, and a machine
+        with no file whose keychain does not answer: it may hold the key, and
+        a second one made here would be another machine's to every
+        repository."""
         env = env if env is not None else dict(os.environ)
         if env.get(self.env_key):
             return self._decoded(env[self.env_key], self.env_key), self.env_key
-        kr = _keyring()
+        kr, path = _keyring(), self.file_path(env)
         if kr is not None:
             try:
                 held = kr.get_password(self.service, self.account)
-            except Exception:
+            except Exception as e:
+                if not path.is_file():
+                    raise MachineKeyError(
+                        f"the keychain does not answer ({type(e).__name__}), and it may hold "
+                        "this machine's key: unlock it and try again. On a machine that has no "
+                        "keychain to unlock, set "
+                        "PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring once, and the key "
+                        "is kept in an owner-only file") from e
                 held = None
             if held:
-                return self._decoded(held, "the keychain"), "the keychain"
-        path = self.file_path(env)
+                key = self._decoded(held, "the keychain")
+                if path.is_file() and self._in_file(path) != key:
+                    raise MachineKeyError(
+                        f"the keychain and {path} hold different keys: remove the one no "
+                        "repository lists")
+                return key, "the keychain"
         if not path.is_file():
             raise NoMachineKey(f"this machine has no {self.noun.split(' ', 1)[1]}: make one "
                                f"with '{self.make}'")
+        return self._in_file(path), str(path)
+
+    def _in_file(self, path: Path) -> bytes:
         if _inside_work_tree(path):
             raise MachineKeyError(f"{path} is inside a git working tree: move it out, so it is "
                             "never committed")
         if os.name == "posix" and path.stat().st_mode & 0o077:
             raise MachineKeyError(f"{path} can be read by other users: chmod 600 it")
-        return self._decoded(path.read_text(), str(path)), str(path)
+        return self._decoded(path.read_text(), str(path))
 
     def keep(self, secret: bytes, env: dict[str, str] | None = None) -> str:
         """Keep ``secret`` and say where. A machine already holding a key of
-        this kind is refused."""
+        this kind, or whose keychain does not say, is refused."""
         env = env if env is not None else dict(os.environ)
         text = base64.b64encode(secret).decode("ascii")
         kr = _keyring()
         if kr is not None:
             try:
-                if kr.get_password(self.service, self.account):
-                    raise MachineKeyError(f"this machine's keychain already holds {self.noun}")
+                held = kr.get_password(self.service, self.account)
+            except Exception as e:
+                raise MachineKeyError(
+                    f"the keychain does not answer ({type(e).__name__}): it may already hold "
+                    f"{self.noun}") from e
+            if held:
+                raise MachineKeyError(f"this machine's keychain already holds {self.noun}")
+            try:
                 kr.set_password(self.service, self.account, text)
                 return "the keychain"
-            except MachineKeyError:
-                raise
             except Exception:
-                pass  # A keychain that cannot be written: the file instead.
+                pass  # It answers, holds none and cannot be written: the file.
         path = self.file_path(env)
         if _inside_work_tree(path):
             raise MachineKeyError(f"{path} is inside a git working tree; set XDG_CONFIG_HOME "

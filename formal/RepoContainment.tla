@@ -1,17 +1,19 @@
 --------------------------- MODULE RepoContainment ---------------------------
 (***************************************************************************)
 (* Every file the runner reads, counts or hashes on the platform's behalf  *)
-(* lies under the project root it was given, and is neither a file on the  *)
-(* secret-file list nor one the checkout's VCS reports ignored or          *)
-(* untracked (file_access.refusal, verifiers.safe_resolve_path, safe_glob, *)
-(* resolve_scope_files, cited_spans, runner._source_digest).               *)
+(* lies in the repository, and is neither a file on the secret-file list   *)
+(* nor one the checkout's VCS reports ignored or untracked                 *)
+(* (file_access.refusal, verifiers.safe_resolve_path, safe_glob,           *)
+(* resolve_scope_files, cited_spans, runner._source_digest); and is the    *)
+(* file its name means, wherever in the repository the run was started.    *)
 (*                                                                         *)
 (* A path an assertion or the platform supplies is raw: what it resolves   *)
 (* to is the file system's business (a ``..`` segment, an absolute path, a *)
 (* link anywhere along it), so resolution here is an arbitrary function    *)
 (* from the base a path is taken against and the raw path to a resolved    *)
 (* one, and TLC ranges over every such function. Inside is the set of      *)
-(* resolved paths under the project root. Listed is the set of resolved   *)
+(* resolved paths under the repository's root. The project root, where the *)
+(* run starts, is any of them. Listed is the set of resolved              *)
 (* paths the secret-file list names, and ListedRaw the raw paths whose own *)
 (* name it names. What the VCS reports is chosen at the start, any set of  *)
 (* paths: the empty set is a checkout with no VCS, or one that failed, so  *)
@@ -25,15 +27,23 @@
 (* outside or listed, a file the VCS reports left out; and a component's   *)
 (* path, which moves the base every later path is taken against.          *)
 (*                                                                         *)
-(* Contained: every path read is inside, and so is the base.               *)
+(* A cited span and a component's path are named from the repository's     *)
+(* root, every other path from the base. What CI states of a file it read  *)
+(* (whether a component holds it) names it from the repository's root too: *)
+(* ``prefix`` is the directory it states the base to be.                   *)
+(*                                                                         *)
+(* Contained: every path read is inside, and so is the base. (The code     *)
+(* holds a path taken from the base to the base itself, which is less.)    *)
 (* Permitted: no path read is listed or one the VCS reports.               *)
+(* AsNamed: what is named from the repository's root is read from there.   *)
+(* StatedWhereRead: a file is stated to be where it was read.              *)
 (***************************************************************************)
 EXTENDS FiniteSets
 
 CONSTANTS
     Paths,      \* resolved paths
-    Inside,     \* the resolved paths under the project root
-    Root,       \* the project root itself
+    Inside,     \* the resolved paths under the repository's root
+    Root,       \* the repository's root itself
     Raw,        \* raw paths an assertion or the platform may supply
     Listed,     \* resolved paths on the secret-file list
     ListedRaw,  \* raw paths whose own name is on the list
@@ -46,11 +56,13 @@ VARIABLES
     resolve,    \* [base -> [raw -> resolved]]: the file system
     excluded,   \* what the VCS reports ignored or untracked ({} = no VCS)
     base,       \* what later paths are taken against
+    prefix,     \* where CI states the base to be
     read,       \* every resolved path read, counted or hashed
+    named,      \* ghost: <<raw, resolved>>, what was named from the root
     refused,    \* whether a request was refused
     held        \* whether a path inside the root was refused by the list or VCS
 
-vars == <<resolve, excluded, base, read, refused, held>>
+vars == <<resolve, excluded, base, prefix, read, named, refused, held>>
 
 M(name) == Mutant = name
 
@@ -58,14 +70,23 @@ TypeOK ==
     /\ resolve \in [Paths -> [Raw -> Paths]]
     /\ excluded \subseteq Paths
     /\ base \in Paths
+    /\ prefix \in Paths
     /\ read \subseteq Paths
+    /\ named \subseteq Raw \X Paths
     /\ refused \in BOOLEAN
     /\ held \in BOOLEAN
 
 Init ==
     /\ resolve \in [Paths -> [Raw -> Paths]]
     /\ excluded \in SUBSET Paths
-    /\ base = Root /\ read = {} /\ refused = FALSE /\ held = FALSE
+    /\ base \in Inside
+    /\ prefix = IF M("prefix_of_root") THEN Root ELSE base
+    /\ read = {} /\ named = {} /\ refused = FALSE /\ held = FALSE
+
+\* What a path of each source is taken against.
+From(src) == IF \/ src = "span" /\ ~M("span_from_base")
+                \/ src = "component" /\ ~M("component_from_base")
+             THEN Root ELSE base
 
 \* Rule 1, the root: the resolved path is under it (the mutant named for the
 \* source: no guard).
@@ -87,12 +108,13 @@ Clear(src, r, p) ==
 \* A verifier's file parameter, a mechanism's file, a cited span, a file the
 \* source digest hashes: read where kept and clear, else refused.
 ReadOne(src, r) ==
-    LET p == resolve[base][r] IN
+    LET p == resolve[From(src)][r] IN
     /\ IF Kept(src, p) /\ Clear(src, r, p)
-          THEN read' = read \cup {p} /\ UNCHANGED <<refused, held>>
-          ELSE /\ refused' = TRUE /\ UNCHANGED read
+          THEN /\ read' = read \cup {p} /\ UNCHANGED <<refused, held>>
+               /\ named' = IF src = "span" THEN named \cup {<<r, p>>} ELSE named
+          ELSE /\ refused' = TRUE /\ UNCHANGED <<read, named>>
                /\ held' = (held \/ p \in Inside)
-    /\ UNCHANGED <<resolve, excluded, base>>
+    /\ UNCHANGED <<resolve, excluded, base, prefix>>
 
 \* A glob pattern matching ``ms``: refused when the pattern itself is
 \* absolute or climbs (``safe``); else every match kept and clear is read or
@@ -107,7 +129,7 @@ Glob(ms, safe) ==
                    x \in {y \in ms: Kept("glob_match", resolve[base][y])
                                     /\ Clear("glob", y, resolve[base][y])}}
                /\ UNCHANGED refused
-    /\ UNCHANGED <<resolve, excluded, base, held>>
+    /\ UNCHANGED <<resolve, excluded, base, prefix, named, held>>
 
 \* A scope's matches ``ms``: refused whole where one resolves outside or is
 \* listed (a claim over every file of a scope cannot leave one out); else
@@ -118,13 +140,16 @@ Scope(ms) ==
           THEN refused' = TRUE /\ UNCHANGED read
           ELSE read' = read \cup {p \in ps: p \notin excluded \/ M("vcs")}
                /\ UNCHANGED refused
-    /\ UNCHANGED <<resolve, excluded, base, held>>
+    /\ UNCHANGED <<resolve, excluded, base, prefix, named, held>>
 
 \* A component's path: the base moves to it where kept, else the run stops.
+\* CI states the base to be where the path, taken from the root, leads.
 Component(r) ==
-    LET p == resolve[base][r] IN
-    /\ IF Kept("component", p) THEN base' = p /\ UNCHANGED refused
-                               ELSE refused' = TRUE /\ UNCHANGED base
+    LET p == resolve[From("component")][r] IN
+    /\ IF Kept("component", p)
+          THEN /\ base' = p /\ prefix' = resolve[Root][r]
+               /\ named' = named \cup {<<r, p>>} /\ UNCHANGED refused
+          ELSE refused' = TRUE /\ UNCHANGED <<base, prefix, named>>
     /\ UNCHANGED <<resolve, excluded, read, held>>
 
 Sources == {"file", "mechanism", "span", "digest"}
@@ -141,11 +166,17 @@ Contained == read \subseteq Inside /\ base \in Inside
 
 Permitted == read \cap (Listed \cup excluded) = {}
 
+AsNamed == \A n \in named: n[2] = resolve[Root][n[1]]
+
+StatedWhereRead == prefix = base
+
 \* Witnesses: each must be reachable (TLC finds it violated).
 \* A request that would leave the root is refused.
 WitRefused == ~refused
 \* A component moves the base, and a file is read under it.
-WitMoved == ~(base # Root /\ read # {})
+WitMoved == ~(base # Root /\ read # {} /\ \E n \in named: n[2] = base)
+\* A run whose base is below the root reads what is named from the root.
+WitBelow == ~(base # Root /\ \E n \in named: n[2] \in read /\ n[2] # resolve[base][n[1]])
 \* A path inside the root is refused by the list or the VCS.
 WitHeld == ~held
 =============================================================================
