@@ -39,6 +39,12 @@ from .path_key import load_keys
 _PATH_FIELDS = frozenset({"file_path", "path"})
 #: Fields that hold paths only inside the object named.
 _WITHIN = {"evidence": ("paths",)}
+#: Fields that hold references, or nothing, once a request is encrypted.
+_REFERENCES = _PATH_FIELDS | {*PATH_PARAMS, "paths", "cite", "cites", "changed_paths"}
+#: Fields that say which lines. Beside a ``url`` they are a page's.
+_LINES = frozenset({"line", "lines", "start_line", "end_line"})
+#: Fields that never name a place: a behavioural element is the model's own.
+_NOT_PLACES = frozenset({"edits", "structured"})
 #: Fields that say which repository is meant.
 _ADDRESSES = frozenset({"repo", "repo_url"})
 #: Says what a request's assertions are evidence for, ``{id, text}``: signed
@@ -143,6 +149,8 @@ class _Sealer:
         """Where a scan looked: the file and the lines, each encrypted."""
         if value.get("snippet"):
             raise RefError(f"{where}: a location carries no code; remove the snippet")
+        if "file" not in value:
+            raise RefError(f"{where}: a location names its file, as file")
         start = value.get("start_line")
         lines = value.get("lines") or (
             f"{start}-{value['end_line']}" if start and value.get("end_line") else start)
@@ -157,7 +165,8 @@ class _Sealer:
         if not isinstance(value, dict):
             return value
         params = value.get("params")
-        if isinstance(params, dict) or (params and name == "assertions"):
+        if isinstance(params, dict) or name == "assertions" or (
+                params and isinstance(value.get("type"), str)):
             if not isinstance(params, dict) or not isinstance(value.get("type"), str):
                 raise RefError(f"{where or 'the assertion'}: name its type, which says which "
                                "of its parameters are paths, and give them as one object")
@@ -181,16 +190,47 @@ class _Sealer:
             if is_path and isinstance(held, str):
                 out[key] = self.keys.seal_path(held) if held else held
             elif is_path and isinstance(held, list):
-                out[key] = [self.keys.seal_path(p) for p in held]
+                out[key] = [self.keys.seal_path(p) if isinstance(p, str) else p for p in held]
             else:
                 out[key] = self.walk(held, at, key)
         return out
 
 
+def _refuse_clear(value: Any, where: str = "") -> None:
+    """Raise :class:`RefError` where a field that names a place in the code
+    holds anything but references. Read on what would be sent, by the field's
+    name alone, so a place written in a shape nothing above reads is refused
+    and not passed on. The message names the field, never what it holds."""
+    if isinstance(value, list):
+        for i, held in enumerate(value):
+            _refuse_clear(held, f"{where}[{i}]")
+        return
+    if not isinstance(value, dict):
+        return
+    for key, held in value.items():
+        given = held if isinstance(held, list) else [held]
+        if key in _REFERENCES or (key in _LINES and not value.get("url")):
+            clear = any(v and not is_token(v) for v in given)
+        elif key == "assertions":
+            clear = any(v and not isinstance(v, dict) for v in given)
+        elif key == "checked_locations":
+            clear = any(v and not (isinstance(v, dict) and set(v) <= {"file", "lines"})
+                        for v in given)
+        else:
+            clear = False
+        if clear:
+            raise RefError(
+                f"{where or 'the request'}: '{key}' names a place in the code, and is not in a "
+                "form that can be encrypted. A place is cited as {\"path\", \"lines\"}, one a scan "
+                "looked at as {\"file\", \"start_line\", \"end_line\"}, and a check's in its params")
+        if key not in _NOT_PLACES:
+            _refuse_clear(held, f"{where}.{key}" if where else key)
+
+
 def seal_request(value: Any, repository: Repository, model_id: str = "") -> Any:
     """``value`` as it may be sent, its free text as it is written. Raises
-    :class:`RefError` for a path that cannot be encrypted or a citation that
-    cannot be made."""
+    :class:`RefError` for a path that cannot be encrypted, a citation that
+    cannot be made, or a place given in a shape that is neither."""
     tie = None
     if isinstance(value, dict):
         model_id = model_id or str(value.get("model_id") or "")
@@ -198,7 +238,9 @@ def seal_request(value: Any, repository: Repository, model_id: str = "") -> Any:
         if isinstance(named, dict) and named.get("id"):
             tie = Tie(str(named["id"]), text_hash(str(named.get("text") or "")))
         value = {k: v for k, v in value.items() if k != EVIDENCE_FOR}
-    return _Sealer(repository, model_id, tie).walk(value)
+    sealed = _Sealer(repository, model_id, tie).walk(value)
+    _refuse_clear(sealed)
+    return sealed
 
 
 def open_references(value: Any, keys: Callable[[], PathKeys]) -> Any:

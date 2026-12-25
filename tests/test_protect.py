@@ -175,6 +175,67 @@ def test_what_cannot_be_sent_is_refused_with_the_reason(root, value, why):
         _seal(value, root)
 
 
+CLEAR = "src/auth.py"
+SHAPES = [CLEAR, f"{CLEAR}:1-2", [CLEAR], [[CLEAR]], {"0": CLEAR}, {CLEAR: 1}, [{"file": CLEAR}],
+          {"file": CLEAR, "lines": "1-2"}, {"path": CLEAR}, {"name": CLEAR}, [{"0": [CLEAR]}]]
+
+
+def _cannot_leave(value, root):
+    try:
+        got = _seal({"model_id": "m1", "evidence_for": FOR, "sent": value}, root)
+    except RefError as e:
+        assert CLEAR not in str(e)
+    else:
+        assert CLEAR not in json.dumps(got)
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=json.dumps)
+@pytest.mark.parametrize("name", [
+    "path", "file_path", "paths", "file", "scope_file", "manifest", "cite", "cites",
+    "checked_locations", "changed_paths"])
+def test_a_field_for_a_place_sends_none_in_clear_whatever_its_shape(root, name, shape):
+    for value in ({name: shape}, [{name: shape}], {"evidence": {name: shape}},
+                  {"citations": [{"kind": "code", name: shape}]},
+                  {"type": "file_exists", "params": {"file": CLEAR, name: shape}}):
+        _cannot_leave(value, root)
+
+
+@pytest.mark.parametrize("shape", [s for s in SHAPES if not isinstance(s, dict)] + [None],
+                         ids=json.dumps)
+def test_an_assertions_parameters_leave_as_one_object_or_not_at_all(root, shape):
+    given = json.dumps({"file": CLEAR}) if shape is None else shape
+    for value in ({"type": "file_exists", "params": given},
+                  {"assertions": [{"type": "file_exists", "params": given}]},
+                  {"assertions": [{"type": "file_exists", "scope": [CLEAR]}]},
+                  {"assertions": [CLEAR]},
+                  {"type": "x", "params": {"allowlist": {"0": given}}}):
+        _cannot_leave(value, root)
+
+
+@pytest.mark.parametrize("entry", [CLEAR, f"{CLEAR}:3", [CLEAR], {"file": CLEAR, "site": "3"},
+                                   {"file": [CLEAR]}, {"path": CLEAR}, {"file": CLEAR, "line": 3}],
+                         ids=json.dumps)
+def test_an_allowlist_names_its_places_encrypted_or_is_refused(root, entry):
+    for held in (entry, [entry]):
+        _cannot_leave({"type": "x", "params": {"allowlist": held}}, root)
+
+
+@pytest.mark.parametrize("name", ["line", "lines", "start_line", "end_line"])
+def test_the_lines_of_code_do_not_leave_in_clear(root, name):
+    for given in (12, "12-14", ["12"], {"0": "12"}):
+        with pytest.raises(RefError, match=name):
+            _seal({"citations": [{"kind": "code", name: given}]}, root)
+    # A page's lines name no place in the code.
+    page = {"citations": [{"kind": "url", "url": "https://example.com/spec", "lines": "12-14"}]}
+    assert _seal(page, root) == page
+
+
+def test_a_models_own_element_and_an_empty_place_are_sent_as_they_are(root):
+    sent = {"edits": [{"function": {"params": [{"kind": "ref"}], "file": "a record's own field"}}],
+            "path": "", "cites": [], "file_path": None, "checked_locations": []}
+    assert _seal(sent, root) == sent
+
+
 def _served():
     return [
         {"ref": "assertion:a1", "etag": "1", "kind": "assertion", "type": "file_exists",

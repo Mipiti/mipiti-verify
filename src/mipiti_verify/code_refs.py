@@ -259,7 +259,9 @@ class PathKeys:
 
         def qualified(value: Any, kind: str) -> Any:
             """``<place>::<name>``: the place is hidden, the name stays."""
-            text = str(value)
+            if not isinstance(value, str):
+                raise RefError(f"a {kind} is not text")
+            text = value
             place, sep, name = text.rpartition("::") if kind == "name" else text.partition("::")
             if not sep:
                 hides = is_token(text) or "/" in text or "\\" in text
@@ -293,11 +295,14 @@ class PathKeys:
         if type_ == "import_present" and out.get("module") and \
                 (str(out["module"]).startswith(".") or is_token(out["module"])):
             out["module"] = plain(out["module"], "name")
-        if isinstance(out.get("allowlist"), list):
+        if out.get("allowlist"):
+            entries = out["allowlist"]
+            if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+                raise RefError("an allowlist is a list of objects, each naming file and site")
             out["allowlist"] = [
                 {**e, **({"file": path(e["file"])} if e.get("file") else {}),
                  **({"site": plain(e["site"], "line")} if e.get("site") else {})}
-                if isinstance(e, dict) else e for e in out["allowlist"]]
+                for e in entries]
         return out
 
     def seal_params(self, type_: str, params: dict[str, Any] | None) -> dict[str, Any]:
