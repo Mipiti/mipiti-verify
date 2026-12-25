@@ -17,15 +17,15 @@ mipiti-mcp carries too, the standard library and ``cryptography`` only.
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
-from functools import cache, cached_property
+from functools import cache, cached_property, partial
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -79,120 +79,311 @@ def repository_of(url: Any) -> str:
     return scheme + sep + host + slash + path
 
 
-#: A link to a page. One of any other scheme (``file:``, an editor's) leads to
-#: this disk, and is read as a path.
-_LINK = re.compile(r"(?i)\bhttps?://[a-z0-9._~:/?#@!$&*+%=\\\-]+")
-#: Characters that show nothing, which could stand unseen inside a path.
-_UNSEEN = re.compile("[\u00ad\u200b-\u200f\u2060\ufeff]")
-#: What a name goes on with: beside a file at the root, whose path is one
-#: word, another name (``docs-README.md``); ends with, it may be emphasis.
-_NAME_BEFORE = re.compile(r"(?:^|[^a-z0-9._\-])[._\-]*$")
-_NAME_AFTER = re.compile(r"[._\-]*(?:$|[^a-z0-9._\-])")
-#: What a path that is not from a root may begin with.
-_FROM = re.compile(r"(?:^|[^a-z0-9.])(?:\.\.?|~|@)$")
-#: What a file at the root may be written from: this directory or one below.
-_HERE = re.compile(r"(?:^|[^a-z0-9.])\.\.?$")
+#: Characters that stand for a slash or a dot; the full-width ones become
+#: theirs when a character is written in its plain form.
+_STANDS_FOR = {**dict.fromkeys("\\\u2044\u2215\u2216\u2571\u2572\u27cb\u27cd\u29f5\u29f8\u29f9", "/"),
+               "\u3002": "."}
 
 
-def _as_compared(path: str) -> str:
-    return unicodedata.normalize("NFC", path).lower()
+class _Reading(dict[int, str]):
+    """:func:`_kept` as a table for ``str.translate``."""
+
+    def __missing__(self, code: int) -> str:
+        self[code] = _kept(chr(code))
+        return self[code]
 
 
-def _joins(text: str, at: int) -> bool:
+_READING = _Reading()
+
+
+@cache
+def _kept(char: str) -> str:
+    """What a character is in the reading of a text: a letter or a digit in
+    its plain form without case or accents, a dot or a slash. Everything else
+    (emphasis, brackets, dashes, spaces, what shows nothing) is left out."""
+    kept = ""
+    for c in unicodedata.normalize("NFKD", char):
+        c = _STANDS_FOR.get(c, c)
+        if c in "./":
+            kept += c
+        elif c.isalnum():
+            kept += "".join(filter(str.isalnum, unicodedata.normalize("NFKD", c.casefold())))
+    return kept
+
+
+@dataclass
+class _Step:
+    """What stands between two slashes: what is kept of it, and where in the
+    text each kept character is."""
+
+    kept: str = ""
+    places: list[int] = field(default_factory=list)
+    #: Whether marks stand before the slash it follows, as a directory whose
+    #: name is marks alone does.
+    after_marks: bool = False
+
+
+def _steps(text: str) -> list[_Step]:
+    out, step, last, marks = [], _Step(), -1, False
+    for i, char in enumerate(text + "/"):
+        for c in _kept(char):
+            if c != "/":
+                step.kept += c
+                step.places.append(i)
+            else:
+                ends_in_marks = bool(text[last + 1:i].strip())
+                if step.kept in ("", "."):
+                    # No step of its own: ``//``, ``/./``, or marks alone.
+                    marks = marks or ends_in_marks
+                else:
+                    step.after_marks = marks
+                    out.append(step)
+                    marks = ends_in_marks
+                step = _Step()
+            last = i
+    return out
+
+
+class _Way:
+    """The steps of a text in a row, and the name of the repository in them."""
+
+    def __init__(self, text: str, steps: list[_Step], repo: str) -> None:
+        self.text, self.steps = text, steps
+        self.read = "/".join(s.kept for s in steps)
+        self.places = [p for s in steps for p in (*s.places, -1)]
+        self._repo = repo
+
+    def own(self, at: int, name: str) -> bool:
+        """Whether the name at ``at`` is the last part of the repository's,
+        written after the rest of it."""
+        owner, slash, last = self._repo.rpartition("/")
+        first = at - len(owner + slash)
+        return bool(slash) and name == last and first >= 0 and \
+            self.read.startswith(owner + slash, first) and \
+            not _joined(self.text, self.places[first] - 1)
+
+
+def _straight(steps: list[_Step]) -> list[_Step]:
+    """The steps without the ways into a directory and back out of it."""
+    out: list[_Step] = []
+    for step in steps:
+        if step.kept == ".." and out and out[-1].kept != "..":
+            out.pop()
+        else:
+            out.append(step)
+    return out
+
+
+def _of_bytes(raw: bytes) -> str:
+    """The text of some bytes; one that is no UTF-8 is a character by itself."""
+    return re.sub("[\udc80-\udcff]", lambda m: chr(ord(m.group()) - 0xDC00),
+                  raw.decode("utf-8", "surrogateescape"))
+
+
+_ESCAPES = re.compile(r"\\u\{[0-9A-Fa-f]{1,6}\}|[\\%]u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}"
+                      r"|(?:\\x[0-9A-Fa-f]{2}|\\[0-7]{3})+|\\[abfnrtv0]")
+
+
+def _escape(m: re.Match[str]) -> str:
+    said = m.group()
+    if said[1] in "uU":
+        code = int(said[2:].strip("{}"), 16)
+        return chr(code) if code < 0x110000 else " "
+    if len(said) == 2:
+        return " "
+    return _of_bytes(bytes(int(b[1:], 16) if b[0] == "x" else int(b, 8) & 255
+                           for b in said.split("\\")[1:]))
+
+
+def _without_escapes(text: str) -> str:
+    """The escapes of programs and of Git as their characters, one written as
+    two halves included."""
+    return re.sub("[\ud800-\udbff][\udc00-\udfff]",
+                  lambda m: m.group().encode("utf-16", "surrogatepass").decode("utf-16"),
+                  _ESCAPES.sub(_escape, text))
+
+
+def _entity(m: re.Match[str]) -> str:
+    """One entity's character, a control character (which HTML has none for)
+    included."""
+    decimal, hexadecimal = m.groups()
+    if not decimal and not hexadecimal:
+        return html.unescape(m.group())
+    code = int(decimal) if decimal else int(hexadecimal, 16)
+    return html.unescape(f"&#{code};") or (chr(code) if code < 0x110000 else "")
+
+
+_TARGET = r"\](?:\((?:[^()]|\([^()]*\))*\)|\[[^\[\]]*\])"
+
+
+def _without_targets(text: str) -> str:
+    """Markdown's links as their texts; of one whose text holds a bracket, the
+    opening one stays."""
+    return re.sub(_TARGET, "", re.sub(rf"\[([^\[\]]*){_TARGET}", r"\1", text))
+
+
+#: What undoes one layer of each way of writing a text over: percent signs,
+#: the escapes of programs and of Git, Markdown's backslashes, tags, the
+#: targets of links, a terminal's colours; and HTML's entities.
+_UNDO: tuple[Callable[[str], str], ...] = (
+    partial(re.compile(r"(?:%[0-9A-Fa-f]{2})+").sub,
+            lambda m: _of_bytes(bytes.fromhex(m.group().replace("%", "")))),
+    _without_escapes,
+    partial(re.compile(r"\\([\W_])").sub, r"\1"),
+    partial(re.compile(r"<[^<>]*>").sub, ""),
+    _without_targets,
+    partial(re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").sub, ""),
+    partial(re.compile(r"&(?:#0*([0-9]{1,8})|#[xX]0*([0-9A-Fa-f]{1,7})|[A-Za-z][A-Za-z0-9]{0,31});?")
+            .sub, _entity),
+)
+#: How many forms a text may have, one undone from another. A long one written
+#: in every way at once, each once, has some two hundred.
+_FORMS = 1000
+
+
+def _forms(text: str) -> Iterator[str]:
+    """``text``, then every text it is when what it is written in is undone,
+    in any order, each once and none kept."""
+    def mark(form: str) -> bytes:
+        return hashlib.sha256(form.encode("utf-8", "surrogatepass")).digest()
+
+    seen = {mark(text)}
+    waiting = [text]
+    while waiting:
+        form = waiting.pop()
+        yield form
+        for undo in _UNDO:
+            plain = undo(form)
+            if (known := mark(plain)) not in seen:
+                seen.add(known)
+                waiting.append(plain)
+        if len(seen) > _FORMS:
+            raise RefError("it is encoded more deeply than can be read; write it plainly")
+
+
+def _joined(text: str, at: int) -> bool:
     """Whether a letter or a digit stands at ``at``, so that a name beside it
-    is a part of another word. Everything else (a bracket, a quote, an arrow,
-    emphasis, a letter of another script) ends a name."""
+    is a part of another word."""
     return 0 <= at < len(text) and text[at].isascii() and text[at].isalnum()
 
 
 class FileNames:
-    """The repository's files, found in a word whatever stands around them:
-    by the path from the root, by the end of that path with a directory in
-    it, as a path from a component's directory is written, or by a longer
-    path that ends in it, as a path from the disk's root is. Case is ignored,
-    either slash is one, and so are several."""
+    """The repository's files, as a text is searched for them: each by its
+    last directory and its name, which every longer way to write its path ends
+    with, and one at the root by its name."""
 
     def __init__(self, files: Iterable[str]) -> None:
-        self._by_name: dict[str, list[list[str]]] = {}
+        #: Name to the last directories of the files that have it, ``""`` for
+        #: a directory whose name is marks alone.
+        self._placed: dict[str, set[str]] = {}
+        #: The name of a file at the root, to whether it holds a space.
+        self._rooted: dict[str, bool] = {}
+        #: Those whose name is marks alone, looked for as they are written.
+        self._marks: list[str] = []
         for path in files:
-            parts = _as_compared(path).split("/")
-            self._by_name.setdefault(parts[-1], []).append(parts)
-        self._longest = max(map(len, self._by_name), default=0)
+            path = path.replace("\\", "/")
+            last = path.rpartition("/")[2]
+            *above, name = "".join(map(_kept, path)).split("/")
+            if not name.strip("."):
+                self._marks += re.findall(r"[^/]+/[^/]+$", path)
+            elif above:
+                directory = above[-1]
+                self._placed.setdefault(name, set()).add("" if directory == "." else directory)
+            else:
+                self._rooted[name] = self._rooted.get(name, False) or bool(re.search(r"\s", last))
+        self._lengths = sorted(set(map(len, self._placed)))
 
-    def named_in(self, word: str, link: bool = False) -> list[str]:
-        """The files a word holding no space names, each as it is written.
-        ``link``: the word is what follows the repository in a link, where a
-        file at the root stands after the revision."""
-        written, word = word, _as_compared(word)
-        if len(written) != len(word):
-            written = word
-        steps = [m for m in re.finditer(r"[^/\\]+", word) if m.group() != "."]
-        out = []
-        for i, step in enumerate(steps):
-            text = step.group()
-            for at in range(len(text)):
-                if at and _joins(text, at - 1):
-                    continue
-                for end in range(at + 1, min(len(text), at + self._longest) + 1):
-                    if _joins(text, end) or text[at:end] not in self._by_name:
-                        continue
-                    start = self._start(word, steps, i, at, end, link)
-                    if start is not None:
-                        out.append(written[start:step.start() + end])
+    def _may_be_in(self, text: str) -> bool:
+        """Whether a file's name stands after a slash in the text's reading,
+        or one of the root's anywhere: where none does, no file is named, and
+        a long text is not taken apart to find it."""
+        read = text.translate(_READING)
+        return any(name in read for name in self._rooted) or any(
+            read[m.end():m.end() + n] in self._placed
+            for m in re.finditer("/", read) for n in self._lengths)
+
+    def named_in(self, text: str, repo: str = "") -> list[tuple[str, bool]]:
+        """Each file ``text`` names, as it is written there, and whether with
+        its directory. The name of the repository ``repo`` is no file's."""
+        steps = _steps(text) if self._may_be_in(text) else []
+        ways = [steps]
+        if any(s.kept == ".." for s in steps):
+            ways.append(_straight(steps))
+        out: list[tuple[str, bool]] = []
+        for way in (_Way(text, steps, "".join(map(_kept, repo))) for steps in ways):
+            out += [(said, True) for said in self._placed_in(way)]
+            out += [(said, False) for said in self._rooted_in(way)]
+        for tail in self._marks:
+            out += [(m.group(), True) for m in re.finditer(
+                rf"(?i)(?<![a-z0-9]){re.escape(tail)}(?![a-z0-9])", text.replace("\\", "/"))]
         return list(dict.fromkeys(out))
 
-    def _start(self, word: str, steps: list[re.Match[str]], i: int, at: int, end: int,
-               link: bool) -> int | None:
-        """Where the path ending in the name at ``at:end`` of step ``i``
-        begins, where it is a file's; else None."""
-        step = steps[i]
-        for parts in self._by_name[step.group()[at:end]]:
-            if len(parts) == 1:
-                # A file at the root: one word, told from others by its dot.
-                alone = link or at or (_HERE.search(steps[i - 1].group()) if i
-                                       else not word.startswith(("/", "\\")))
-                if alone and "." in parts[0] and _NAME_BEFORE.search(step.group()[:at]) \
-                        and _NAME_AFTER.match(step.group(), end):
-                    return step.start() + at
-            elif at == 0 and (start := self._led(word, steps, i, parts)) is not None:
-                return start
-        return None
+    def _placed_in(self, way: _Way) -> Iterator[str]:
+        """The files named with their last directory: the name begins its step,
+        and the directory ends the one before."""
+        text, begins = way.text, 0
+        for before, step in zip([_Step(), *way.steps], way.steps):
+            for name in (step.kept[:n] for n in self._lengths if n <= len(step.kept)):
+                last = step.places[len(name) - 1]
+                for directory in self._placed.get(name, ()):
+                    if directory:
+                        first = before.places[-len(directory)] \
+                            if before.kept.endswith(directory) else None
+                    else:
+                        first = step.places[0] if step.after_marks else None
+                    if first is not None and not _joined(text, first - 1) \
+                            and not _joined(text, last + 1) and not way.own(begins, name):
+                        yield text[first:last + 1]
+            begins += len(step.kept) + 1
 
-    @staticmethod
-    def _led(word: str, steps: list[re.Match[str]], i: int, parts: list[str]) -> int | None:
-        for back, part in enumerate(reversed(parts[:-1]), 1):
-            if back > i:
-                # The word begins here: the end of the file's path, unless
-                # it is a path from another root.
-                return steps[0].start() if back > 1 and not word.startswith(("/", "\\")) else None
-            text, start = steps[i - back].group(), steps[i - back].start()
-            if text == part:
-                continue
-            if text.endswith(part) and not _joins(text, len(text) - len(part) - 1):
-                return start + len(text) - len(part)
-            # Written from another place: this one, the one above, a home.
-            return steps[i - back + 1].start() if back > 1 and _FROM.search(text) else None
-        return steps[i - len(parts) + 1].start()
+    def _rooted_in(self, way: _Way) -> Iterator[str]:
+        """The files at the root: a name with no dot is a word like any
+        other, unless it is written as a path."""
+        text = way.text
+        for name, spaced in self._rooted.items():
+            at = way.read.find(name)
+            while at >= 0:
+                first, last = way.places[at], way.places[at + len(name) - 1]
+                said = text[first:last + 1]
+                if not _joined(text, first - 1) and not _joined(text, last + 1) \
+                        and (spaced or not re.search(r"\s", said)) \
+                        and ("." in name or _as_a_path(text, first, last)) \
+                        and not way.own(at, name):
+                    yield said
+                at = way.read.find(name, at + 1)
 
 
-def named_files(text: str, files: Iterable[str] | FileNames, repo: str = "") -> list[str]:
-    """The repository's files ``text`` names, each as it is written. A link
-    names one where it leads into the repository itself (``repo``,
-    ``owner/name``), its scheme written or not. A name with a space in it, a
-    directory, or a file's own name without its directory, is not told from
-    other words."""
+def _as_a_path(text: str, first: int, last: int) -> bool:
+    """Whether the word at ``first`` to ``last``, which holds no dot, is
+    written as a path: after a slash or a revision's colon, or with a line."""
+    before = re.search(r"\S*$", text[max(0, first - 50):first])
+    led = [c for char in (before.group() if before else "") for c in (_kept(char) or char)]
+    while led and led[-1] not in "/:" and not led[-1].isalnum():
+        led.pop()
+    return bool(led and (led[-1] == "/" or (led[-1] == ":" and len(led) > 1))) or \
+        re.match(r"[^\w\s/]{0,4}?(?::|#L)[0-9]", text[last + 1:last + 10]) is not None
+
+
+def named_files(text: str, files: Iterable[str] | FileNames, repo: str = "",
+                placed: bool = False) -> list[str]:
+    """The repository's files ``text`` names, each as it is written: by any
+    way to write a path that ends with a file's last directory and its name,
+    or with the name of a file at the root, whatever stands around it or
+    inside it that is no letter, digit, dot or slash, and whatever it is
+    encoded in. Only a letter or a digit joined to it makes it another word.
+    ``placed``: only those written with their directory.
+
+    Not told from other words: a file's name without its directory, a
+    directory, and the name of a file at the root that has no dot, alone. The
+    name of the repository ``repo`` (``owner/name``) is no file's.
+
+    Raises :class:`RefError` for a text encoded more deeply than it undoes."""
     held = files if isinstance(files, FileNames) else FileNames(files)
-    text = _UNSEEN.sub("", text)
-
-    def leads_in(link: str) -> bool:
-        tail = link.lower().partition(f"/{repo.lower()}/")[2] if repo else ""
-        return bool(held.named_in(unquote(tail), link=True))
-
-    out = [link for m in _LINK.finditer(text) if leads_in(link := m.group().rstrip(".:!?*_~"))]
-    for word in _LINK.sub(" ", text).split():
-        for said in dict.fromkeys((word, unquote(word))):
-            out += held.named_in(said) or ([word] if leads_in(said) else [])
-    return list(dict.fromkeys(out))
+    for form in _forms(text):
+        said = [s for s, with_directory in held.named_in(form, repo) if with_directory or not placed]
+        if said:
+            return list(dict.fromkeys(said))
+    return []
 
 
 @dataclass
@@ -271,8 +462,14 @@ class _Sealer:
     def _files(self) -> FileNames:
         return FileNames(self.repository.files())
 
-    def _prose(self, text: str, where: str) -> None:
-        named = named_files(text, self._files, self.repository.name)
+    def _named(self, text: str, where: str, repo: str = "", placed: bool = False) -> list[str]:
+        try:
+            return named_files(text, self._files, repo or self.repository.name, placed)
+        except RefError as e:
+            raise RefError(f"{where}: {e}") from e
+
+    def _prose(self, text: str, where: str, repo: str = "") -> None:
+        named = self._named(text, where, repo)
         if named:
             raise RefError(f"{where} names a file of the repository ({', '.join(named[:3])}): "
                            "say what the code does, and cite the file in the field for it; "
@@ -291,9 +488,7 @@ class _Sealer:
                 self._readable(held, where)
         elif isinstance(value, str) and not is_token(value):
             matched = re.sub(r"\\(\W)|\\\w|[$^*+?]", lambda m: m.group(1) or " ", value)
-            named = [n for text in (value, matched)
-                     for n in named_files(text, self._files, self.repository.name)
-                     if "/" in n or "\\" in n]
+            named = [n for text in (value, matched) for n in self._named(text, where, placed=True)]
             if named:
                 raise RefError(f"{where} names a file of the repository ({named[0]}), and is "
                                "sent readable: use the file's name without its directory")
@@ -334,9 +529,15 @@ class _Sealer:
     def _address(self, value: str, where: str) -> str:
         """A repository's address as the repository alone; one that still
         leads to a file of this one, on a host laid out another way, is
-        refused."""
+        refused. Another repository may have the name of a file at the root of
+        this one that has no dot, and is addressed all the same."""
         address = repository_of(value)
-        self._prose(address if "://" in address else f"https://{address}", where)
+        _scheme, sep, rest = address.rpartition("://")
+        name = rest.partition("/")[2] if sep else re.sub(r"^[^/]*:", "", rest)
+        name = re.sub(r"\.git$", "", name.strip("/"), flags=re.IGNORECASE)
+        own = self.repository.name.lower()
+        inside = own and f"/{name}/".lower().find(f"/{own}/") >= 0
+        self._prose(address, where, "" if inside or "." in name.rpartition("/")[2] else name)
         return address
 
     def _fields(self, value: dict[str, Any], where: str, name: str = "") -> dict[str, Any]:
