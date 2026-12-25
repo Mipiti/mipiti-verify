@@ -149,6 +149,8 @@ def test_a_place_that_names_no_file_is_refused_and_not_dropped(type_, params):
 @pytest.mark.parametrize("type_,params,why", [
     *(("test_attested", {"test": "t", "mechanism": m}, "names its file|not text")
       for m in ("auth.py", "auth.py:login", "::src/auth.py", "src/auth.py", ["src/auth.py::x"])),
+    *(("test_attested", {field: named}, "or by its name alone")
+      for field in ("test", "pattern") for named in ("::src/auth.py", " ::src/auth.py", "::t")),
     ("import_present", {"module": ["./src/auth.py"]}, "a module is not text"),
     ("file_exists", {"file": ["src/auth.py"]}, "not text")])
 def test_a_place_no_reader_would_find_is_refused(type_, params, why):

@@ -270,8 +270,8 @@ class PathKeys:
             if not sep:
                 hides = is_token(text) or "/" in text or "\\" in text
                 return plain(text, kind) if hides else value
-            if not place:
-                return value
+            if not place.strip():
+                raise RefError("a test is named as <file>::<name>, or by its name alone")
             return (path(place) if kind == "path" else plain(place, kind)) + sep + name
 
         if not isinstance(params, dict):
