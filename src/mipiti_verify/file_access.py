@@ -143,12 +143,6 @@ def repository_root(project_root: Path) -> Path:
 _NOT_LISTED = frozenset({".git", ".hg", ".svn", "node_modules"})
 
 
-def is_repository(root: Path) -> bool:
-    """Whether ``root`` is a working copy, or holds a repository's own
-    ``.mipiti`` files without being one."""
-    return _working_copy(root) is not None or (root / ".mipiti").is_dir()
-
-
 def repository_files(root: Path) -> list[str]:
     """The repository's files, by their paths from ``root``: those git tracks,
     those new and not ignored, and the same of every submodule checked out in
@@ -169,14 +163,6 @@ def repository_files(root: Path) -> list[str]:
         dirs[:] = [d for d in dirs if d not in _NOT_LISTED]
         found += [(Path(base) / n).relative_to(root).as_posix() for n in names]
     return found
-
-
-def repository_name(root: Path) -> str:
-    """``owner/name`` of the ``origin`` remote, lowercased, or ``""``."""
-    out = _run(["git", "-c", f"safe.directory={root}", "-C", str(root), "remote", "get-url",
-                "origin"])
-    url = (out or b"").decode("utf-8", "replace").strip().lower().removesuffix(".git")
-    return "/".join(url.replace(":", "/").split("/")[-2:]) if url else ""
 
 
 def _view(kind: str, wc: Path, top: Path) -> VcsView | None:
@@ -336,5 +322,5 @@ def cite(project_root: Path, spec: str) -> dict[str, str]:
 
 
 __all__ = ["CITE_MAX_BYTES", "CiteRefused", "OUTSIDE", "REFUSED", "SIZE", "VcsView",
-           "clear_cache", "cite", "digest_lines", "is_repository", "listed", "refusal",
-           "repository_files", "repository_name", "repository_root", "vcs_view"]
+           "clear_cache", "cite", "digest_lines", "listed", "refusal", "repository_files",
+           "repository_root", "vcs_view"]

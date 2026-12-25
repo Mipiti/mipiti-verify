@@ -86,13 +86,16 @@ def repo_identity(root: Path, env: dict[str, str] | None = None) -> str:
 
 
 def normalise_repo(url: str) -> str:
-    """``https://github.com/O/N.git``, ``git@github.com:O/N`` and
-    ``github.com/O/N`` all read ``github.com/o/n``."""
+    """``https://github.com/O/N.git``, ``git@github.com:O/N``,
+    ``ssh://git@github.com:22/O/N`` and ``github.com/O/N`` all read
+    ``github.com/o/n``: the port of an SSH address is the SSH service's."""
     text = (url or "").strip()
     if "://" in text:
-        text = text.split("://", 1)[1]
+        scheme, text = text.split("://", 1)
         if "@" in text.split("/", 1)[0]:
             text = text.split("@", 1)[1]
+        if "ssh" in scheme.lower():
+            text = re.sub(r"^([^/]*):\d+(?=/|$)", r"\1", text)
     elif "@" in text and ":" in text:
         text = text.split("@", 1)[1].replace(":", "/", 1)
     text = text.strip("/")
@@ -433,6 +436,9 @@ class Result:
     # Of the baselines used, the components found where they were when it was
     # taken, each by the reference it has now (``opened_state``).
     restated: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Which scope the platform served: the report says what it read, so a
+    # component moved meanwhile is not taken as read where it is.
+    scope_id: str = ""
     # The agents the repository lists at this commit: the report's locations
     # are sealed to them alone.
     agents: list[Agent] = field(default_factory=list)
@@ -482,7 +488,8 @@ def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
     commits = maximal_ancestors(root, list(offered), head)
     result = Result(commit=head, repo=repo, baselines=commits, whole_repo=whole,
                     scope=[WHOLE] if whole else sorted(c.id for c in comps), agents=agents,
-                    restated={c: restated[c] for c in commits if restated[c]})
+                    restated={c: restated[c] for c in commits if restated[c]},
+                    scope_id=str(seen_state.get("scope_id") or ""))
     if not commits:
         result.no_baseline = True
         return result
@@ -652,6 +659,8 @@ def report_body(result: Result, key: SeenKey | None, *, ref: str,
     }
     if result.restated:
         body["restated"] = result.restated
+    if result.scope_id:
+        body["scope_id"] = result.scope_id
     if key is None:
         body["keyed"] = False
         return body

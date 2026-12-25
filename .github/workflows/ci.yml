@@ -286,12 +286,6 @@ jobs:
         if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
         run: python formal/check_one_machine_key.py
 
-      - name: Formal verification (no text that names a file is sent, TextNames.tla)
-        # Every state of the module in every way it is written, every short
-        # text against the module's reader, and the regressions it must catch.
-        if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
-        run: python formal/check_text_names.py
-
       - name: Formal proofs (TLAPS, in the pinned tools image)
         # Every *Proofs.tla, checked by the tlapm the design-check image
         # pins (design_check_image.json), network off.
@@ -446,16 +440,6 @@ jobs:
             sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' OneMachineKey.cfg > mk_check.cfg
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> mk_check.cfg
             expect_violation mk_check.cfg OneMachineKey.tla "$p" "$m" || exit 1
-          done
-          echo "--- TLC: TextNames (NothingLeaves) ---"
-          tlc -config TextNames.cfg TextNames.tla
-          for pair in marks_kept:NothingLeaves detours_kept:NothingLeaves \
-                      marks_join:NothingLeaves one_layer:NothingLeaves \
-                      deep_passes:NothingLeaves none:WitWithin none:WitDeep; do
-            m=${pair%%:*}; p=${pair##*:}
-            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' TextNames.cfg > tn_check.cfg
-            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> tn_check.cfg
-            expect_violation tn_check.cfg TextNames.tla "$p" "$m" || exit 1
           done
         working-directory: formal
 

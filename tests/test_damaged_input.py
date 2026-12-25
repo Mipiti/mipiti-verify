@@ -306,8 +306,7 @@ def test_an_assertions_parameters(type_):
 
 def _repository():
     return protect.Repository(root=Path("/nonexistent"), keys=lambda: KEYS,
-                              approval_key=lambda: KEY,
-                              files=lambda: frozenset({"a/b.py"}), name="o/r")
+                              approval_key=lambda: KEY)
 
 
 def test_a_request_and_what_the_server_answers():

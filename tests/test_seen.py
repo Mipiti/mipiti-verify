@@ -369,6 +369,16 @@ def test_a_keyless_report_carries_no_path_and_no_token(repo):
     assert body["changed_files"] == {"C1": 1} and body["keyed"] is False
 
 
+@pytest.mark.parametrize("key", [SECRET, None])
+def test_a_report_names_the_scope_it_was_served(repo, key):
+    """So a component moved while the run was under way is not taken as read."""
+    held = S.load_key(key) if key else None
+    served = state(git(repo, "rev-parse", "HEAD"))
+    for scope, want in (({"scope_id": "s1"}, "s1"), ({}, None)):
+        result = C.check(repo, {**served, **scope}, held, env={}, marks_for=lambda t: {})
+        assert C.report_body(result, held, ref="main").get("scope_id") == want
+
+
 def test_a_keyed_report_carries_no_path(repo):
     base = git(repo, "rev-parse", "HEAD")
     write(repo, "src/secret_name_here.py", ["x"])
@@ -1084,3 +1094,8 @@ def test_repo_identity_forms_agree():
     assert C.normalise_repo("https://github.com/Acme/Shop.git") == "github.com/acme/shop"
     assert C.normalise_repo("git@github.com:Acme/Shop") == "github.com/acme/shop"
     assert C.normalise_repo("https://user@github.com/Acme/Shop") == "github.com/acme/shop"
+    # The port of an SSH address is the SSH service's, not the repository's.
+    for ssh in ("ssh://git@git.acme.io:2222/Acme/Shop.git", "git+ssh://git.acme.io:22/acme/shop"):
+        assert C.normalise_repo(ssh) == "git.acme.io/acme/shop"
+    assert C.normalise_repo("ssh://git@[::1]:22/acme/shop") == "[::1]/acme/shop"
+    assert C.normalise_repo("http://localhost:3000/acme/shop") == "localhost:3000/acme/shop"

@@ -250,6 +250,19 @@ def test_a_failure_filed_as_a_pass_fails_the_audit_held_or_left_out(tmp_path, ke
 
 
 @pytest.mark.parametrize("keyless", [False, True])
+def test_a_pass_a_later_run_denies_fails_the_audit(tmp_path, keyless):
+    """The run the package names did pass it: another one it holds, signed
+    since, did not."""
+    package = _two_runs(keyless, filed_a2="pass", hold=False)
+    package["contributing_runs"].append(_run("r0", _row("a2", day=1), keyless=keyless))
+    assert _pinned(tmp_path, keyless, package)[0] == 0
+    package["contributing_runs"].append(
+        _run("r3", _row("a2", result="fail", day=3), keyless=keyless))
+    code, out = _pinned(tmp_path, keyless, package)
+    assert code == 1 and "Verdict: FAILED" in out and "Contradicted: a2" in out, out
+
+
+@pytest.mark.parametrize("keyless", [False, True])
 def test_a_failure_of_an_earlier_run_fails_the_audit(tmp_path, keyless):
     """What is counted is what is filed, not the latest run's rows."""
     code, out = _pinned(tmp_path, keyless, _two_runs(keyless, filed_a2="fail", hold=True))

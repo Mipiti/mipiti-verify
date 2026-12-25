@@ -340,6 +340,50 @@ def test_ci_opens_paths_with_its_own_secret_and_approves_nothing(repo, server, t
     assert "mipiti-ci-1:" in printed
 
 
+@pytest.mark.parametrize("name, args", [
+    ("path-key", ("path-key", "new-ci-key", "--store")),
+    ("path-key", ("init", "--name", "desk")),
+    ("approvers", ("init", "--name", "desk")),
+    ("readers", ("init", "--reader", "--name", "desk")),
+])
+def test_a_list_that_is_full_is_left_as_it_is(repo, monkeypatch, tmp_path, name, args):
+    """One line more would refuse the whole file wherever it is read, and a
+    secret stored for a line nobody wrote would open nothing."""
+    from cryptography.hazmat.primitives.asymmetric import mlkem
+
+    from mipiti_verify import path_key
+    from mipiti_verify.approvals import approver_line, parse_approvers
+    from mipiti_verify.originals import parse_readers, reader_line
+
+    _cli(repo, "init", "--reader", "--name", "laptop")
+    path = repo / ".mipiti" / name
+    if name == "approvers":
+        more = [approver_line(f"m{i}", ec_free) for i, ec_free in enumerate(_ed25519_keys(49))]
+    else:
+        keys = [mlkem.MLKEM1024PrivateKey.generate().public_key().public_bytes_raw()
+                for _ in range(49)]
+        more = ([reader_line(f"m{i}", k) for i, k in enumerate(keys)] if name == "readers" else
+                [path_key.rewritten("", path_key.KeyFile((path_key.Holder(f"m{i}", k),))).strip()
+                 for i, k in enumerate(keys)])
+    path.write_text(path.read_text() + "".join(f"{line}\n" for line in more))
+    read = {"approvers": parse_approvers, "readers": parse_readers,
+            "path-key": lambda text: path_key.parse(text).holders}[name]
+    held = path.read_text()
+    assert len(read(held)) == 50
+    kept = tmp_path / "secret"
+    if args[-1] == "--store":
+        args = (*args, _filter(tmp_path, "keep.py", f"open({str(kept)!r}, 'wb').write(d)"))
+    else:
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(repo.parent / "other"))
+    assert "at most 50" in _cli(repo, *args, ok=False)
+    assert path.read_text() == held and not kept.exists()
+
+
+def _ed25519_keys(n):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    return [Ed25519PrivateKey.generate().public_key().public_bytes_raw() for _ in range(n)]
+
+
 def test_a_second_machine_adds_its_own_line_and_never_takes_a_name(repo, monkeypatch):
     _cli(repo, "init", "--name", "laptop")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(repo.parent / "other"))

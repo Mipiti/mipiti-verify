@@ -19,6 +19,7 @@ import sys
 import webbrowser
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -32,12 +33,14 @@ from .approvals import (
     ApprovalError,
     approver_line,
     listed_key,
+    parse_approvers,
     problem,
     tie_problem,
 )
 from .checkout import Checkout, committed_readers
 from .client import MipitiClient, UnsafePath
 from .code_refs import PATH_KEY_FILE, RefError
+from .file_access import repository_files
 from .machine_keys import (
     CI_ENV_KEY,
     MachineKeyError,
@@ -53,6 +56,7 @@ from .originals import (
     OriginalsError,
     Reader,
     lock,
+    parse_readers,
     reader_line,
     share,
 )
@@ -160,11 +164,14 @@ def _name(name: str | None) -> str:
     return name
 
 
-def _append(path: Path, line: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _append(path: Path, line: str, read: Any) -> None:
+    """``line`` added to a list, unless ``read`` would refuse the list with
+    it, as it does one holding too many."""
     held = path.read_text(encoding="utf-8") if path.exists() else ""
     if held and not held.endswith("\n"):
         held += "\n"
+    read(held + line + "\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(held + line + "\n", encoding="utf-8")
 
 
@@ -191,10 +198,19 @@ def _key_file(checkout: Checkout) -> tuple[str, K.KeyFile]:
     return text, K.parse(text)
 
 
+def _saying(text: str, held: K.KeyFile) -> str:
+    """The file's text made to say ``held``; refused where nobody could read
+    it, as one listing too many."""
+    now = K.rewritten(text, held)
+    K.parse(now)
+    return now
+
+
 def _keep(checkout: Checkout, text: str, held: K.KeyFile) -> None:
+    now = _saying(text, held)
     path = checkout.root / PATH_KEY_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(K.rewritten(text, held), encoding="utf-8")
+    path.write_text(now, encoding="utf-8")
 
 
 def _join(checkout: Checkout, name: str | None, public: bytes) -> bool:
@@ -277,8 +293,9 @@ def _rotated(now: tuple[K.Holder, ...]) -> None:
     _have_it(now)
     say(f"Commit {PATH_KEY_FILE} by pull request. Then run 'mipiti-verify protect MODEL_ID' for "
         "each model, which encrypts what it holds with the new key. Citations are encrypted "
-        "again by the next run on the default branch. Drop the earlier key after that run, with "
-        "'mipiti-verify path-key retire'.")
+        "again by the next run on the default branch, and the baselines of the code seen by a run "
+        "on each branch they are on. Drop the earlier key after those runs, with 'mipiti-verify "
+        "path-key retire'.")
 
 
 @path_key.command(name="remove")
@@ -348,10 +365,12 @@ def path_key_rotate(project_root: str) -> None:
 def path_key_retire(key_id: str, project_root: str) -> None:
     """Drop the earlier key KEY_ID.
 
-    What it encrypted no longer opens: run 'mipiti-verify protect' on every
-    model, and let CI run on the default branch, first. Earlier versions of a
-    model keep what they were written with, and so does a proposal not yet
-    decided.
+    What it encrypted no longer opens. First run 'mipiti-verify protect' on
+    every model, then let CI run on the default branch and on every other
+    branch you keep. A baseline of the code seen on a branch CI did not run
+    on, or whose runs are not signed with Sigstore, is declared again. Earlier
+    versions of a model keep what they were written with, and so does a
+    proposal not yet decided.
     """
     with _told():
         _changed(project_root, lambda held, private: K.retire(held, private, key_id))
@@ -380,6 +399,7 @@ def path_key_new_ci_key(name: str, store: str | None, printed: bool, project_roo
         text, held = _key_file(checkout)
         _free(_name(name), [h.name for h in held.holders])
         listed = K.give(K.waiting(held, name, public), load_unlocking_key(), [name])
+        _saying(text, listed)  # Before the secret goes anywhere.
         if store:
             _run(store, secret.encode("ascii"))
         else:
@@ -412,13 +432,14 @@ def init(name: str | None, reader: bool, project_root: str) -> None:
         public = load_approval_key().public_key().public_bytes_raw()
         if all(a.public != public for a in approvers):
             line = approver_line(_free(_name(name), [a.name for a in approvers]), public)
-            _append(checkout.root / APPROVERS_FILE, line)
+            _append(checkout.root / APPROVERS_FILE, line, parse_approvers)
             changed.append(APPROVERS_FILE)
         if reader:
             readers = checkout.readers
             if all(r.public != opens for r in readers):
                 _append(checkout.root / READERS_FILE,
-                        reader_line(_free(_name(name), [r.name for r in readers]), opens))
+                        reader_line(_free(_name(name), [r.name for r in readers]), opens),
+                        parse_readers)
                 changed.append(READERS_FILE)
         if not changed:
             say("This machine is listed: nothing to change.")
@@ -470,7 +491,7 @@ def _apply(model_id: str, project_root: str, repo_name: str, yes: bool, expect: 
         if only_approve:
             served = [s for s in served if s.get("kind") == "assertion"]
         items = P.read_items(served, keys, model_id, private, unapproved,
-                             P.repository_at(checkout.root, load_approval_key).files)
+                             cache(lambda: frozenset(repository_files(checkout.root))))
         failed = [i for i in items if i.problem and not i.elsewhere]
         todo = P.changes(items)
         _listed(items)
@@ -552,7 +573,8 @@ def protect_json(file: Any, model_id: str, project_root: str) -> None:
     Reads FILE, or standard input, and prints the JSON to send. Contacts
     nothing. Assertions need what they are evidence for beside them:
     "evidence_for": {"id": "CTRL-01", "text": "the control's text"}. It is
-    signed with each, and left out of what is printed.
+    signed with each, and left out of what is printed. Descriptions, notes and
+    patterns are printed as they are: name no file in them.
     """
     with _told():
         click.echo(json.dumps(P.seal_request(
