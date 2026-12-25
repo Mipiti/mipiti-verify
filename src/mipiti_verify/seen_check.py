@@ -12,12 +12,15 @@ key's fingerprint, per component each unseen unit as ``{path_token,
 unit_token, kind}``, and the units' locations sealed to the agents the
 repository lists at this commit (:mod:`mipiti_verify.seen_locations`).
 Without a key: the commit, the baselines and how many files changed per
-component, nothing else.
+component. After a new path key it also says, with either, which components
+are where they were when a baseline was taken, by the encrypted path the
+platform served.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -50,6 +53,8 @@ MAX_FILES = 1000
 #: How many path tokens one read of the marks names.
 MARKS_PAGE = 2000
 
+_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
 
 class SeenError(RuntimeError):
     """The check cannot run: no git checkout, git missing, a baseline the
@@ -81,13 +86,16 @@ def repo_identity(root: Path, env: dict[str, str] | None = None) -> str:
 
 
 def normalise_repo(url: str) -> str:
-    """``https://github.com/O/N.git``, ``git@github.com:O/N`` and
-    ``github.com/O/N`` all read ``github.com/o/n``."""
+    """``https://github.com/O/N.git``, ``git@github.com:O/N``,
+    ``ssh://git@github.com:22/O/N`` and ``github.com/O/N`` all read
+    ``github.com/o/n``: the port of an SSH address is the SSH service's."""
     text = (url or "").strip()
     if "://" in text:
-        text = text.split("://", 1)[1]
+        scheme, text = text.split("://", 1)
         if "@" in text.split("/", 1)[0]:
             text = text.split("@", 1)[1]
+        if "ssh" in scheme.lower():
+            text = re.sub(r"^([^/]*):\d+(?=/|$)", r"\1", text)
     elif "@" in text and ":" in text:
         text = text.split("@", 1)[1].replace(":", "/", 1)
     text = text.strip("/")
@@ -118,6 +126,72 @@ def components_of(seen_state: dict[str, Any], repo: str) -> tuple[list[Component
     if named:
         return named, False
     return [Component("*", repo, "")], True
+
+
+def opened_state(seen_state: dict[str, Any], root: Path, repo: str) -> dict[str, Any]:
+    """The platform's read with its encrypted paths opened by this
+    repository's keys (``.mipiti/path-key``), which are read only where it
+    holds one. A component of the model naming ``repo`` whose path does not
+    open stops the check: without it the scope would be a guess. One of
+    another model is left out, so its files count as in no model. A path the
+    model points at that does not open is another repository's.
+
+    A baseline answers for a component where the component is now. One whose
+    path was encrypted again since is served beside the baseline as it was
+    recorded (``restated``), and only this checkout can tell that both are
+    one place: the baseline covers it where they are. ``restated`` is left
+    naming those, each with the reference the component has now, which is what
+    the run says of them."""
+    from .checkout import Checkout
+    from .code_refs import is_token, normalise
+
+    checkout = Checkout(root)
+
+    def here(c: dict[str, Any]) -> bool:
+        return bool(c.get("path")) and normalise_repo(str(c.get("repo_url") or "")) == repo
+
+    comps, others, named = [], [], []
+    for c in seen_state.get("components") or []:
+        if here(c):
+            try:
+                c = {**c, "path": checkout.keys.open_path(str(c["path"]))}
+            except ValueError as e:
+                raise SeenError(f"component {c.get('id')}: {e}") from e
+        comps.append(c)
+    for c in seen_state.get("other_components") or []:
+        if here(c):
+            try:
+                c = {**c, "path": checkout.keys.open_path(str(c["path"]))}
+            except ValueError:
+                continue
+        others.append(c)
+    for token in seen_state.get("protected_paths") or []:
+        try:
+            named.append(checkout.keys.open_place(str(token)))
+        except ValueError:
+            continue
+    now = {str(c.get("id")): normalise(str(c["path"])) for c in comps if here(c)}
+
+    def same_place(cid: str, was: Any) -> bool:
+        try:
+            path = checkout.keys.open_path(str(was)) if is_token(was) else normalise(str(was))
+        except ValueError:
+            return False
+        return bool(path) and now.get(cid) == path
+
+    refs = {str(c.get("id")): c.get("path") for c in seen_state.get("components") or []}
+    baselines = []
+    for b in seen_state.get("baselines") or []:
+        restated = b.get("restated") if isinstance(b, dict) else None
+        if restated is not None:
+            same = {c: refs[c] for c, was in restated.items() if same_place(c, was)} \
+                if isinstance(restated, dict) else {}
+            b = {**b, "components": [*(b.get("components") or []), *same],
+                 "restated": {c: ref for c, ref in same.items() if is_token(ref)}}
+        baselines.append(b)
+    return {**seen_state, "components": comps, "other_components": others,
+            "baselines": baselines,
+            "protected_paths": [p for p in named if p and not any(c in p for c in "*?[")]}
 
 
 def component_of(comps: list[Component], repo: str, rel: str) -> str | None:
@@ -164,7 +238,10 @@ def _ok(root: Path, *args: str) -> bool:
 
 def has_commit(root: Path, sha: str) -> bool:
     """Whether the checkout holds commit ``sha``, fetching it (without
-    blobs) where it does not."""
+    blobs) where it does not. The server names it, so only a whole commit id
+    is given to git: anything else could be an option, or a ref to write."""
+    if not _COMMIT.fullmatch(sha):
+        return False
     if _ok(root, "cat-file", "-e", f"{sha}^{{commit}}"):
         return True
     _ok(root, "fetch", "--quiet", "--filter=blob:none", "origin", sha)
@@ -356,6 +433,12 @@ class Result:
     in_no_model: int = 0
     refused: list[tuple[str, str]] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)
+    # Of the baselines used, the components found where they were when it was
+    # taken, each by the reference it has now (``opened_state``).
+    restated: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Which scope the platform served: the report says what it read, so a
+    # component moved meanwhile is not taken as read where it is.
+    scope_id: str = ""
     # The agents the repository lists at this commit: the report's locations
     # are sealed to them alone.
     agents: list[Agent] = field(default_factory=list)
@@ -395,14 +478,18 @@ def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
         agents = parse_roster(blob_at(root, head, AGENTS_FILE))
     except LocationsError as e:
         raise SeenError(str(e)) from e
-    offered = {}
+    offered: dict[str, set[str]] = {}
+    restated: dict[str, dict[str, str]] = {}
     for b in seen_state.get("baselines") or []:
         if normalise_repo(str(b.get("repo") or repo)) == repo and b.get("commit"):
             offered.setdefault(str(b["commit"]), set()).update(
                 str(c) for c in b.get("components") or [])
+            restated.setdefault(str(b["commit"]), {}).update(b.get("restated") or {})
     commits = maximal_ancestors(root, list(offered), head)
     result = Result(commit=head, repo=repo, baselines=commits, whole_repo=whole,
-                    scope=[WHOLE] if whole else sorted(c.id for c in comps), agents=agents)
+                    scope=[WHOLE] if whole else sorted(c.id for c in comps), agents=agents,
+                    restated={c: restated[c] for c in commits if restated[c]},
+                    scope_id=str(seen_state.get("scope_id") or ""))
     if not commits:
         result.no_baseline = True
         return result
@@ -555,11 +642,13 @@ def _compare(root: Path, key: SeenKey, bases: list[Base], rel: str, comp: str,
 def report_body(result: Result, key: SeenKey | None, *, ref: str,
                 model_id: str = "") -> dict[str, Any]:
     """The report sent to the platform. Without a key it carries no path and
-    no token; with one, no path or line range in the clear: the locations
+    no unit; with one, no path or line range in the clear: the locations
     are sealed to the agents the repository lists (none listed, none sent).
     The model id and the locations are part of what a run signs, so a report
     signed for one model is not taken for another, nor its locations
-    changed."""
+    changed. ``restated`` names a component's encrypted path as the platform
+    served it, so what a baseline covers no longer needs the key it was
+    recorded with."""
     body: dict[str, Any] = {
         "model_id": model_id, "commit": result.commit, "ref": ref, "repo": result.repo,
         "chunker_version": CHUNKER_VERSION, "baselines": result.baselines,
@@ -568,6 +657,10 @@ def report_body(result: Result, key: SeenKey | None, *, ref: str,
         "changed_files": result.changed_files, "outside_files": result.outside,
         "in_no_model": result.in_no_model,
     }
+    if result.restated:
+        body["restated"] = result.restated
+    if result.scope_id:
+        body["scope_id"] = result.scope_id
     if key is None:
         body["keyed"] = False
         return body
@@ -608,4 +701,5 @@ def report_body(result: Result, key: SeenKey | None, *, ref: str,
 
 
 __all__ = ["Change", "Component", "EXCLUDE_FILE", "Item", "Result", "SeenError", "check",
-           "component_of", "components_of", "normalise_repo", "repo_identity", "report_body"]
+           "component_of", "components_of", "normalise_repo", "opened_state", "repo_identity",
+           "report_body"]

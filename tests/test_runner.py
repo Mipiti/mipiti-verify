@@ -469,118 +469,6 @@ class TestPipelineMetadata:
         assert meta["run_id"] == "67890"
 
 
-class TestResolveComponentPath:
-    """`--component` triggers a model fetch to resolve the component's
-    declared `path` and prepend it to `--project-root`. The behavior
-    mirrors how monorepo CI workflows expect to invoke the CLI from
-    the repo root and have assertion paths resolve to the component
-    sub-directory.
-    """
-
-    def _runner(self, **overrides):
-        client = MagicMock()
-        client.key_scope = "verifier"
-        kwargs = dict(client=client, project_root=".", verbose=True)
-        kwargs.update(overrides)
-        return Runner(**kwargs)
-
-    def test_no_component_set_is_noop(self, tmp_path):
-        runner = self._runner(project_root=str(tmp_path))
-        runner.client.get_model = MagicMock()
-        runner._resolve_component_path("m-1")
-        assert runner.project_root == tmp_path.resolve()
-        runner.client.get_model.assert_not_called()
-
-    def test_auto_component_path_disabled_is_noop(self, tmp_path):
-        runner = self._runner(
-            project_root=str(tmp_path),
-            component_id="CMP1",
-            auto_component_path=False,
-        )
-        runner.client.get_model = MagicMock()
-        runner._resolve_component_path("m-1")
-        assert runner.project_root == tmp_path.resolve()
-        runner.client.get_model.assert_not_called()
-
-    def test_component_path_joined_to_project_root(self, tmp_path):
-        sub = tmp_path / "services" / "auth"
-        sub.mkdir(parents=True)
-        runner = self._runner(
-            project_root=str(tmp_path),
-            component_id="CMP1",
-        )
-        runner.client.get_model = MagicMock(return_value={
-            "components": [
-                {"id": "CMP0", "path": "ignore"},
-                {"id": "CMP1", "path": "services/auth"},
-            ],
-        })
-        runner._resolve_component_path("m-1")
-        assert runner.project_root == sub.resolve()
-
-    def test_component_with_no_path_keeps_project_root(self, tmp_path):
-        runner = self._runner(
-            project_root=str(tmp_path),
-            component_id="CMP1",
-        )
-        runner.client.get_model = MagicMock(return_value={
-            "components": [{"id": "CMP1", "path": ""}],
-        })
-        runner._resolve_component_path("m-1")
-        assert runner.project_root == tmp_path.resolve()
-
-    def test_component_not_found_keeps_project_root(self, tmp_path):
-        runner = self._runner(
-            project_root=str(tmp_path),
-            component_id="CMP-MISSING",
-        )
-        runner.client.get_model = MagicMock(return_value={
-            "components": [{"id": "CMP1", "path": "services/auth"}],
-        })
-        runner._resolve_component_path("m-1")
-        assert runner.project_root == tmp_path.resolve()
-
-    def test_model_fetch_failure_keeps_project_root(self, tmp_path):
-        runner = self._runner(
-            project_root=str(tmp_path),
-            component_id="CMP1",
-        )
-        runner.client.get_model = MagicMock(side_effect=RuntimeError("offline"))
-        runner._resolve_component_path("m-1")
-        assert runner.project_root == tmp_path.resolve()
-
-    def test_resolve_is_idempotent(self, tmp_path):
-        sub = tmp_path / "services" / "auth"
-        sub.mkdir(parents=True)
-        runner = self._runner(
-            project_root=str(tmp_path),
-            component_id="CMP1",
-        )
-        runner.client.get_model = MagicMock(return_value={
-            "components": [{"id": "CMP1", "path": "services/auth"}],
-        })
-        runner._resolve_component_path("m-1")
-        runner._resolve_component_path("m-1")
-        runner._resolve_component_path("m-1")
-        # Mock called once, not three times — idempotency guards against
-        # re-applying the path-prefix on every tier-N invocation.
-        assert runner.client.get_model.call_count == 1
-        assert runner.project_root == sub.resolve()
-
-    def test_path_with_leading_or_trailing_slash_is_normalized(self, tmp_path):
-        sub = tmp_path / "services" / "auth"
-        sub.mkdir(parents=True)
-        runner = self._runner(
-            project_root=str(tmp_path),
-            component_id="CMP1",
-        )
-        runner.client.get_model = MagicMock(return_value={
-            "components": [{"id": "CMP1", "path": "/services/auth/"}],
-        })
-        runner._resolve_component_path("m-1")
-        assert runner.project_root == sub.resolve()
-
-
 class TestChooseAttestation:
     """Precedence dispatch: sigstore vs. workspace-key vs. unsigned.
 
@@ -595,11 +483,20 @@ class TestChooseAttestation:
         client.key_scope = "verifier"
         return Runner(client=client, **kwargs)
 
-    def _rows_hash(self) -> str:
-        """The results hash of the rows ``_call_kwargs`` submits: what a
-        workspace key signs (never the content hash)."""
-        from mipiti_verify.workspace_key_signer import results_hash
-        return results_hash(self._call_kwargs()["results"])
+    def _signed_the_run(self, dsse_bundle: str) -> bool:
+        """The bundle verifies and is over the run ``_call_kwargs`` names:
+        its model, pipeline, assertions and rows."""
+        import json
+
+        from mipiti_verify.customer_dsse_verifier import key_fingerprint, verify_customer_dsse_bundle
+        from mipiti_verify.evidence_ties import rows, shown_problem
+        run = self._call_kwargs()
+        pem = json.loads(dsse_bundle)["public_key_pem"]
+        said = verify_customer_dsse_bundle(dsse_bundle, content_hash=run["content_hash"],
+                                           expected_fingerprint=key_fingerprint(pem)).predicate
+        return (rows(said)[0] == run["assertions"] and said["tier"] == run["tier"] and not
+                shown_problem(said, model_id=run["model_id"], results=run["results"],
+                              pipeline=run["pipeline"]))
 
     def _call_kwargs(self):
         return dict(
@@ -618,10 +515,8 @@ class TestChooseAttestation:
             oidc_token="eyJ.token",
             workspace_signing_key_path=str(_write_p256_pem(tmp_path)),
         )
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
+        bundle, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
         assert bundle == '{"mediaType":"sigstore-bundle"}'
-        assert signature == ""
-        assert signed_hash == ""
         assert dsse_bundle == ""
 
     @patch("mipiti_verify.runner.sign_verification_statement")
@@ -632,12 +527,10 @@ class TestChooseAttestation:
             oidc_token=None,
             workspace_signing_key_path=str(_write_p256_pem(tmp_path)),
         )
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
+        bundle, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
         mock_sign.assert_not_called()
         assert bundle == ""
-        assert signature  # base64 DER
-        assert signed_hash == self._rows_hash()
-        assert dsse_bundle == ""
+        assert self._signed_the_run(dsse_bundle)
 
     @patch("mipiti_verify.runner.sign_verification_statement")
     def test_signing_prefer_workspace_skips_sigstore(
@@ -648,12 +541,10 @@ class TestChooseAttestation:
             workspace_signing_key_path=str(_write_p256_pem(tmp_path)),
             signing_prefer="workspace",
         )
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
+        bundle, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
         mock_sign.assert_not_called()
         assert bundle == ""
-        assert signature
-        assert signed_hash == self._rows_hash()
-        assert dsse_bundle == ""
+        assert self._signed_the_run(dsse_bundle)
 
     @patch("mipiti_verify.runner.sign_verification_statement")
     def test_sigstore_failure_falls_through_to_workspace(
@@ -667,19 +558,13 @@ class TestChooseAttestation:
             oidc_token="eyJ.token",
             workspace_signing_key_path=str(_write_p256_pem(tmp_path)),
         )
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
+        bundle, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
         assert bundle == ""
-        assert signature
-        assert signed_hash == self._rows_hash()
-        assert dsse_bundle == ""
+        assert self._signed_the_run(dsse_bundle)
 
     def test_no_signer_returns_all_empty(self) -> None:
         runner = self._runner(oidc_token=None)
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
-        assert bundle == ""
-        assert signature == ""
-        assert signed_hash == ""
-        assert dsse_bundle == ""
+        assert runner._choose_attestation(**self._call_kwargs()) == ("", "")
 
     def test_invalid_signing_prefer_raises(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="signing-prefer must be"):
@@ -708,13 +593,13 @@ class TestChooseAttestation:
         from mipiti_verify.runner import AttestationRequiredError
 
         mock_sign.side_effect = RuntimeError("Fulcio unreachable")
-        # Construct a workspace signer whose sign() also fails.
+        # Construct a workspace signer that also fails.
         runner = self._runner(
             oidc_token="eyJ.token",
             workspace_signing_key_path=str(_write_p256_pem(tmp_path)),
             require_attestation=True,
         )
-        runner.workspace_signer.sign = MagicMock(
+        runner.workspace_signer.sign_run = MagicMock(
             side_effect=RuntimeError("workspace signing failed"),
         )
         with pytest.raises(AttestationRequiredError, match="No attestation available"):
@@ -731,12 +616,8 @@ class TestChooseAttestation:
             oidc_token="eyJ.token",
             require_attestation=True,
         )
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(
-            **self._call_kwargs()
-        )
+        bundle, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
         assert bundle == '{"mediaType":"sigstore-bundle"}'
-        assert signature == ""
-        assert signed_hash == ""
         assert dsse_bundle == ""
 
     def test_require_attestation_default_off_preserves_unsigned_path(
@@ -747,10 +628,7 @@ class TestChooseAttestation:
         rather than raise."""
         runner = self._runner(oidc_token=None)
         # No exception raised; tuple of empties returned.
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(
-            **self._call_kwargs()
-        )
-        assert (bundle, signature, signed_hash, dsse_bundle) == ("", "", "", "")
+        assert runner._choose_attestation(**self._call_kwargs()) == ("", "")
 
     def test_bad_workspace_key_path_raises(self, tmp_path: Path) -> None:
         bad = tmp_path / "bad.pem"
@@ -777,18 +655,10 @@ class TestChooseAttestation:
             oidc_token="eyJ.token",
             customer_key_path=str(_write_p256_pem(tmp_path)),
         )
-        bundle, signature, signed_hash, dsse_bundle = runner._choose_attestation(
-            **self._call_kwargs()
-        )
+        bundle, dsse_bundle = runner._choose_attestation(**self._call_kwargs())
         mock_sign.assert_not_called()  # Sigstore path not taken
         assert bundle == ""
-        assert signature == ""
-        assert signed_hash == ""
-        assert dsse_bundle  # JSON customer-dsse bundle
-        import json as _j
-
-        parsed = _j.loads(dsse_bundle)
-        assert parsed["kind"] == "customer-dsse"
+        assert self._signed_the_run(dsse_bundle)
 
     def test_customer_key_env_var_autodetected(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

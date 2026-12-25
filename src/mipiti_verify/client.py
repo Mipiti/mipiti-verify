@@ -4,12 +4,42 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterator
+from importlib import metadata
 from typing import Any
 from urllib.parse import quote, unquote
 
 import httpx
 
 DEFAULT_BASE_URL = "https://api.mipiti.io"
+
+#: Names the package and version a request comes from, so the platform can
+#: tell one too old for it which to install.
+CLIENT_HEADER = "X-Mipiti-Client"
+
+
+#: What the server serves assertions under: each maps what they are evidence
+#: for (a control, an assumption, a functional test) to its assertions.
+GROUPS = ("controls", "assumptions", "functional_tests")
+
+
+def by_subject(payload: Any) -> dict[str, list[Any]]:
+    """The assertions ``payload`` serves, of every group, by what they are
+    evidence for."""
+    found: dict[str, list[Any]] = {}
+    for group in GROUPS:
+        held = payload.get(group) if isinstance(payload, dict) else None
+        for subject, assertions in (held.items() if isinstance(held, dict) else ()):
+            if isinstance(assertions, list):
+                found.setdefault(subject, []).extend(assertions)
+    return found
+
+
+def _client_name() -> str:
+    try:
+        return f"mipiti-verify/{metadata.version('mipiti-verify')}"
+    except metadata.PackageNotFoundError:  # run from a source tree
+        return "mipiti-verify/0"
 
 # How much of the response body to surface in the diagnostic message on
 # HTTP errors. Trimmed because some endpoints return verbose validation
@@ -122,7 +152,7 @@ class MipitiClient:
         from ._tls import tls_context
         self._client = _GuardedClient(
             base_url=self.base_url,
-            headers={"X-API-Key": self.api_key},
+            headers={"X-API-Key": self.api_key, CLIENT_HEADER: _client_name()},
             timeout=httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0),
             verify=tls_context(),
         )
@@ -145,7 +175,8 @@ class MipitiClient:
     ) -> dict[str, Any]:
         """GET /api/models/{id}/verification/pending?tier={t}&repo={r}
 
-        Returns ``{"model_id": ..., "tier": ..., "controls": {ctrl_id: [assertions]}, "assumptions": {as_id: [assertions]}}``
+        Returns ``{"model_id": ..., "tier": ..., <group>: {id: [assertions]}}``, the groups
+        :data:`GROUPS` (:func:`by_subject`).
         """
         params: dict[str, Any] = {"tier": tier, "stale_after": stale_after}
         if repo:
@@ -164,7 +195,8 @@ class MipitiClient:
     def get_all_assertions(self, model_id: str, repo: str = "") -> dict[str, Any]:
         """GET /api/models/{id}/verification/assertions?repo={r}
 
-        Returns ``{"model_id": ..., "controls": {ctrl_id: [assertions]}, "assumptions": {as_id: [assertions]}}``
+        Returns ``{"model_id": ..., <group>: {id: [assertions]}}``, the groups
+        :data:`GROUPS` (:func:`by_subject`).
         """
         params: dict[str, Any] = {}
         if repo:
@@ -186,13 +218,13 @@ class MipitiClient:
         pipeline: dict[str, Any],
         results: list[dict[str, Any]],
         bundle: str = "",
-        signature: str = "",
         signed_hash: str = "",
         content_hash: str = "",
         dsse_bundle: str = "",
         pq_algorithm: str = "",
         pq_signature: str = "",
         pq_key_fingerprint: str = "",
+        originals: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """POST /api/models/{id}/verification/results
 
@@ -201,28 +233,30 @@ class MipitiClient:
         The raw token never leaves the runner; the backend verifies the bundle
         against the Sigstore transparency log.
 
-        Self-hosted deployments without OIDC supply `signature` + `signed_hash`
-        produced with a workspace ECDSA key instead.
+        CI without OIDC supplies `dsse_bundle`: the same statement as a
+        self-contained DSSE attestation (standard DSSE / in-toto) signed
+        offline with the ECDSA P-256 key the workspace registered. The backend
+        verifies it against that key and stores it opaquely in the audit
+        envelope; no network at sign or verify time.
 
-        Air-gapped / non-Sigstore CI supplies `dsse_bundle` — a self-contained
-        customer-keyed DSSE attestation (standard DSSE / in-toto, signed
-        offline with the customer's ECDSA P-256 key). The backend verifies it
-        against the customer's registered workspace public key and stores it
-        opaquely in the audit envelope; no network at sign or verify time.
+        ``signed_hash`` and ``pq_*`` go with `bundle` alone: the run's results
+        hash and the workspace's ML-DSA-87 companion signature over it,
+        required by a workspace that registered one. A `dsse_bundle` carries
+        the companion's signature itself.
 
-        ``pq_*`` carry the workspace key's ML-DSA-87 companion signature over
-        the same ``signed_hash`` string, required by a workspace that
-        registered a post-quantum key beside its ECDSA one.
+        ``originals`` are the unfiltered explanations, encrypted for the
+        readers the repository lists; the server holds no key to them. Each
+        result names its own by commitment.
         """
         body: dict[str, Any] = {
             "pipeline": pipeline,
             "results": results,
             "content_hash": content_hash,
         }
+        if originals:
+            body["originals"] = originals
         if bundle:
             body["bundle"] = bundle
-        if signature:
-            body["signature"] = signature
         if signed_hash:
             body["signed_hash"] = signed_hash
         if dsse_bundle:
@@ -319,14 +353,81 @@ class MipitiClient:
         _raise_for_status_with_body(resp)
         return resp.json()
 
-    def report_cited_spans(self, model_id: str, spans: list[dict[str, Any]],
-                           commit: str = "") -> dict[str, Any]:
+    def report_cited_spans(self, model_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """POST /api/models/{id}/behavioural-model/cited-spans/report: what this
-        checkout holds at each cited span."""
+        checkout holds at each cited span (``commit``, ``spans``), with the
+        run's signature where it has one."""
         resp = self._client.post(
-            f"/api/models/{_seg(model_id)}/behavioural-model/cited-spans/report",
-            json={"commit": commit, "spans": spans})
+            f"/api/models/{_seg(model_id)}/behavioural-model/cited-spans/report", json=body)
         _raise_for_status_with_body(resp)
         return resp.json()
 
+    # ------------------------------------------------------------------
+    # References to code, and the encrypted explanations
+    # ------------------------------------------------------------------
 
+    def get_code_references(self, model_id: str, repo: str) -> list[dict[str, Any]]:
+        """GET /api/models/{id}/code-references: everything the model holds
+        that names a place in ``repo``, each with the ``etag`` a change of it
+        names."""
+        out: list[dict[str, Any]] = []
+        cursor = ""
+        while True:
+            resp = self._client.get(
+                f"/api/models/{_seg(model_id)}/code-references",
+                params={"repo": repo, **({"cursor": cursor} if cursor else {})})
+            _raise_for_status_with_body(resp)
+            page = resp.json()
+            out += page.get("items") or []
+            cursor = str(page.get("next") or "")
+            if not cursor:
+                return out
+
+    def protect_references(self, model_id: str, repo: str,
+                           changes: list[dict[str, Any]]) -> dict[str, Any]:
+        """POST /api/models/{id}/code-references: each ``{ref, etag, ...}``
+        replaced with its encrypted form, all or none; 409 where one changed
+        since it was read."""
+        resp = self._client.post(f"/api/models/{_seg(model_id)}/code-references",
+                                 json={"repo": repo, "changes": changes})
+        _raise_for_status_with_body(resp)
+        return resp.json()
+
+    def sealed_runs(self, model_id: str, repo: str, assertions: list[str] | None = None,
+                    bodies: bool = True) -> Iterator[dict[str, Any]]:
+        """GET /api/models/{id}/originals: the runs holding encrypted
+        originals, newest first, a page at a time: each its context, its
+        locked keys, the run's signature and, with ``bodies``, the
+        ciphertexts."""
+        cursor = ""
+        while True:
+            params: dict[str, Any] = {"repo": repo, "bodies": "true" if bodies else "false"}
+            if assertions:
+                params["assertion_ids"] = ",".join(assertions)
+            if cursor:
+                params["cursor"] = cursor
+            resp = self._client.get(f"/api/models/{_seg(model_id)}/originals", params=params)
+            _raise_for_status_with_body(resp)
+            page = resp.json()
+            yield from page.get("runs") or []
+            cursor = str(page.get("next") or "")
+            if not cursor:
+                return
+
+    def add_lock(self, model_id: str, seal: str, lock: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/models/{id}/originals/locks: one run's key, locked to
+        one more reader."""
+        resp = self._client.post(f"/api/models/{_seg(model_id)}/originals/locks",
+                                 json={"seal": seal, "lock": lock})
+        _raise_for_status_with_body(resp)
+        return resp.json()
+
+    def remove_locks(self, model_id: str, key_id: str,
+                     even_if_unreadable: bool = False) -> dict[str, Any]:
+        """DELETE /api/models/{id}/originals/locks/{key_id}: every key of the
+        model's runs locked to one reader, but the last of a run."""
+        resp = self._client.delete(
+            f"/api/models/{_seg(model_id)}/originals/locks/{_seg(key_id)}",
+            params={"even_if_unreadable": "true" if even_if_unreadable else "false"})
+        _raise_for_status_with_body(resp)
+        return resp.json()

@@ -187,8 +187,8 @@ SEEN_PREDICATE_TYPE = "https://mipiti.io/attestations/v1/seen-report"
 
 
 def seen_content_hash(body: dict[str, Any]) -> str:
-    """``sha256:<hex>`` of a seen report's canonical JSON, its signature
-    fields left out."""
+    """``sha256:<hex>`` of a report's canonical JSON, its signature fields
+    left out."""
     unsigned = {k: v for k, v in body.items() if k not in ("sigstore_bundle", "content_hash")}
     raw = json.dumps(unsigned, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return "sha256:" + hashlib.sha256(raw).hexdigest()
@@ -207,20 +207,75 @@ def sign_seen_report(
     repository and commit the CI identity names, which is what lets the
     platform take a clean report as a baseline. The report itself carries
     keyed tokens and counts only."""
+    return _sign_report(identity_token, f"mipiti:seen:{model_id}", SEEN_PREDICATE_TYPE, body,
+                        {"model_id": model_id, "commit": body.get("commit", ""),
+                         "repo": body.get("repo", "")},
+                        tuf_url=tuf_url, trust_config_path=trust_config_path)
+
+
+# In-toto predicate type for a report of what stands at the cited code.
+CITED_SPAN_PREDICATE_TYPE = "https://mipiti.io/attestations/v1/cited-span-report"
+
+
+def sign_cited_span_report(
+    identity_token: str,
+    *,
+    body: dict[str, Any],
+    tuf_url: str | None = None,
+    trust_config_path: str | None = None,
+) -> tuple[str, str]:
+    """Sign a report of the cited code as an in-toto DSSE attestation:
+    ``(bundle JSON, content hash)``. The hash covers the model, the commit,
+    the default branch and every status, and the Fulcio certificate says which
+    repository, branch and commit the run was on: only such a run's word
+    withdraws a decision or restores one. The report carries references and
+    statuses, never a path or code."""
+    return _sign_report(
+        identity_token, f"mipiti:cited-spans:{body['model_id']}", CITED_SPAN_PREDICATE_TYPE,
+        body, {k: body.get(k, "") for k in ("model_id", "commit", "default_branch")},
+        tuf_url=tuf_url, trust_config_path=trust_config_path)
+
+
+def sign_originals_statement(
+    identity_token: str,
+    *,
+    predicate: dict[str, Any],
+    tuf_url: str | None = None,
+    trust_config_path: str | None = None,
+) -> str:
+    """The inner signature of a run's originals (:mod:`.originals`), by the
+    CI identity that signs the run's results. The transparency log publishes
+    a hash of the statement, which names each text by a salted hash alone."""
+    from .originals import PREDICATE_TYPE as ORIGINALS, predicate_hash
+
+    return _sign(identity_token, f"mipiti:originals:{predicate['model_id']}",
+                 predicate_hash(predicate), ORIGINALS, predicate,
+                 tuf_url=tuf_url, trust_config_path=trust_config_path)
+
+
+def _sign_report(identity_token: str, subject: str, predicate_type: str, body: dict[str, Any],
+                 named: dict[str, Any], *, tuf_url: str | None,
+                 trust_config_path: str | None) -> tuple[str, str]:
+    content_hash = seen_content_hash(body)
+    return _sign(identity_token, subject, content_hash, predicate_type,
+                 {**named, "content_hash": content_hash}, tuf_url=tuf_url,
+                 trust_config_path=trust_config_path), content_hash
+
+
+def _sign(identity_token: str, subject: str, content_hash: str, predicate_type: str,
+          predicate: dict[str, Any], *, tuf_url: str | None,
+          trust_config_path: str | None) -> str:
     if not identity_token:
         raise ValueError("identity_token is required")
-    content_hash = seen_content_hash(body)
     statement = (
         StatementBuilder()
-        .subjects([Subject(name=f"mipiti:seen:{model_id}",
-                           digest={"sha256": content_hash.split(":", 1)[1]})])
-        .predicate_type(SEEN_PREDICATE_TYPE)
-        .predicate({"model_id": model_id, "content_hash": content_hash,
-                    "commit": body.get("commit", ""), "repo": body.get("repo", "")})
+        .subjects([Subject(name=subject, digest={"sha256": content_hash.split(":", 1)[1]})])
+        .predicate_type(predicate_type)
+        .predicate(predicate)
         .build()
     )
     trust_config = _load_trust_config(tuf_url, trust_config_path)
     signing_context = SigningContext.from_trust_config(trust_config)
     with signing_context.signer(IdentityToken(identity_token)) as signer:
         bundle = signer.sign_dsse(statement)
-    return bundle.to_json(), content_hash
+    return bundle.to_json()

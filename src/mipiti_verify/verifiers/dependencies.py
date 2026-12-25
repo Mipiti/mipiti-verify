@@ -210,11 +210,11 @@ class DependencyVersionVerifier:
                 if ver in spec:
                     return VerifierResult(
                         passed=True,
-                        details=f"Package '{package}' version {ver} satisfies {constraint}",
+                        details=f"Package '{package}' has a version that satisfies {constraint}",
                     )
                 return VerifierResult(
                     passed=False,
-                    details=f"Package '{package}' version {ver} does not satisfy {constraint}",
+                    details=f"Package '{package}' has a version that does not satisfy {constraint}",
                 )
         except ImportError:
             pass
@@ -223,8 +223,8 @@ class DependencyVersionVerifier:
 
         # Fallback: string match
         if constraint in version_spec or version_spec in constraint:
-            return VerifierResult(passed=True, details=f"Package '{package}': {version_spec} matches {constraint}")
+            return VerifierResult(passed=True, details=f"Package '{package}' has a version that matches {constraint}")
         return VerifierResult(
             passed=False,
-            details=f"Package '{package}': {version_spec} may not satisfy {constraint} (install 'packaging' for precise checking)",
+            details=f"Package '{package}' has a version that may not satisfy {constraint} (install 'packaging' for precise checking)",
         )

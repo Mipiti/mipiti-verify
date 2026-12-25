@@ -67,10 +67,11 @@ SAN_SELF = "https://gitlab.example.com/g/p//.gitlab-ci.yml@main"
 ISS_GH = "https://token.actions.githubusercontent.com"
 ISS_SELF = "https://gitlab.example.com"
 
-# Model and commit identifiers for I12 / I13 coverage.
+# Model and commit identifiers for I12 / I13 coverage. C1 is the commit the
+# job's certificate names, so a bundle minted here can say it truthfully.
 M1 = "model-bfs-1"
 M2 = "model-bfs-2"
-C1 = "commit-sha-1"
+C1 = os.environ.get("GITHUB_SHA") or "commit-sha-1"
 C2 = "commit-sha-2"
 
 NONE = None
@@ -119,16 +120,6 @@ KEY_B = _derive_key(b"mipiti-test-spec-invariants-key-b")
 FP_A = _fp(KEY_A)
 FP_B = _fp(KEY_B)
 
-# Customer-keyed offline DSSE path: a deterministically-derived P-256
-# "customer" key. The auditor pins its fingerprint out-of-band via
-# --expected-customer-key (the vendor-independence gate); a distinct
-# "wrong" key models a swapped/forged customer key. Same deterministic
-# derivation rationale as KEY_A/KEY_B (stable parametrize IDs under
-# pytest-xdist; no private key material in source).
-KEY_CUSTOMER = _derive_key(b"mipiti-test-spec-invariants-customer-dsse")
-KEY_CUSTOMER_WRONG = _derive_key(b"mipiti-test-spec-invariants-customer-dsse-wrong")
-FP_CUSTOMER = _fp(KEY_CUSTOMER)
-
 
 # --- Customer-keyed offline DSSE bundle (no network) -------------------
 
@@ -149,6 +140,7 @@ def _build_customer_dsse_bundle(
     embed_key: ec.EllipticCurvePrivateKey | None = None,
     model_id: str = M1,
     commit_sha: str = C1,
+    results: tuple = (),
 ) -> str:
     """Build a real ``customer-dsse`` bundle, fully offline.
 
@@ -165,7 +157,8 @@ def _build_customer_dsse_bundle(
     """
     if embed_key is None:
         embed_key = signing_key
-    _ck = (content_hash, id(signing_key), id(embed_key), model_id, commit_sha)
+    _ck = (content_hash, id(signing_key), id(embed_key), model_id, commit_sha,
+           json.dumps(results))
     _hit = _CUSTOMER_DSSE_BUNDLE_CACHE.get(_ck)
     if _hit is not None:
         return _hit
@@ -182,7 +175,7 @@ def _build_customer_dsse_bundle(
         content_hash=content_hash,
         pipeline={"provider": "spec-invariants-bfs", "commit_sha": commit_sha},
         assertions=[],
-        results=[],
+        results=list(results),
     )
     pae = compute_pae(payload)
     sig = signing_key.sign(pae, ec.ECDSA(hashes.SHA256()))
@@ -338,10 +331,12 @@ def _trust_config_args() -> list[str]:
 
 # Predicate combinations the BFS exercises. Kept small to bound the
 # Fulcio mint cost in CI (~2s × |bound_hash_labels| × |combos|
-# = 2 × 2 × 2 = 8 mints, ~16s session setup).
+# = 2 × 2 × 3 = 12 s of session setup). A statement of commit C2 is one the
+# certificate does not name: the bundle is refused whatever is pinned (V15).
 _BFS_PREDICATE_COMBOS = [
     (M1, C1),
-    (M2, C2),
+    (M2, C1),
+    (M1, C2),
 ]
 
 
@@ -458,56 +453,71 @@ def audit_spec(pkg: dict, pins: dict) -> str:
     return envelope_verdict
 
 
+def _is_customer_dsse(pkg: dict) -> bool:
+    """Mirror of audit.tla's IsCustomerDsse."""
+    ws_sig = pkg["ws_sig"]
+    return ws_sig is not ABSENT and ws_sig.get("key_source") == "customer_dsse"
+
+
+def _shown(pkg: dict) -> dict:
+    """What the package shows of its runs (audit.tla's ``shown``): the latest
+    as it was signed and no contributing run, unless the row says otherwise.
+    A certificate names the job's own commit alone, so a bundle whose
+    statement gives another is one its certificate does not name."""
+    bundle = pkg["bundle"]
+    named = bundle is ABSENT or bundle.get("predicate_commit_sha", C1) == C1
+    return {"as_signed": True, "other": None, "named": named, **pkg.get("shown", {})}
+
+
+def _shown_fails(pkg: dict, pins: dict) -> bool:
+    """Mirror of audit.tla's ShownFails."""
+    shown = _shown(pkg)
+    other = shown["other"]
+    if (pkg["bundle"] is not ABSENT or _is_customer_dsse(pkg)) and not shown["as_signed"]:
+        return True
+    if pkg["bundle"] is not ABSENT and not shown["named"]:
+        return True
+    if other is None:
+        return False
+    if other["kind"] == "rows_only" or not other.get("as_signed", True):
+        return True
+    if other["kind"] == "keyed":
+        return other["signer"] != pins["workspace_fp"]
+    # The platform's word alone, taken only where no identity is pinned.
+    return pins["san"] is not None or pins["workspace_fp"] is not None
+
+
 def _audit_spec_envelope(pkg: dict, pins: dict) -> str:
-    """Envelope-dispatch portion of audit_spec — the original verdict
-    function over (Package, Pins) without scenario-knob post-processing.
-    Extracted so the wrapper can compose model-only / orphan /
-    sufficiency demotions around a stable inner verdict.
-    """
+    """The verdict on the package's runs, before the scenario knobs: the
+    latest run's own (audit.tla's AuditEnvelope), then what is shown."""
+    verdict = _envelope_dispatch(pkg, pins)
+    return "FAILED" if verdict != "USAGE_ERROR" and _shown_fails(pkg, pins) else verdict
+
+
+def _envelope_dispatch(pkg: dict, pins: dict) -> str:
     bundle = pkg["bundle"]
     ws_sig = pkg["ws_sig"]
 
-    # Customer-keyed offline DSSE discriminator. Mirrors audit.tla's
-    # IsCustomerDsse(k): a ws_sig present and tagged customer_dsse.
-    # The real CLI routes such a row entirely through the offline
-    # DSSE verifier whose sole identity gate is --expected-customer-
-    # key; the Sigstore-SAN pins and --expected-workspace-key do NOT
-    # gate it. The materialiser builds the customer-signed DSSE
-    # Statement with model_id=M1 / commit_sha=C1 and signs it with the
-    # pinned customer key, so a materialised customer_dsse row has
-    # dsse_predicate_model_id=M1, dsse_predicate_commit_sha=C1, and
-    # customer_key_fp_match=True (the auditor always supplies the
-    # matching --expected-customer-key via _customer_key_args).
-    is_customer_dsse = (
-        ws_sig is not ABSENT
-        and ws_sig.get("key_source") == "customer_dsse"
-    )
+    # A run signed with the customer's own key, whose statement the
+    # materialiser builds for model M1 at commit C1. Its identity gate is
+    # the key pin; the SAN pins do not gate it.
+    is_customer_dsse = _is_customer_dsse(pkg)
     cd_pred_model_id = M1
     cd_pred_commit_sha = C1
-    cd_key_fp_match = True
 
-    # I7: --expected-issuer alone is a usage error — key_source-
-    # UNCONDITIONAL (cli.py line ~1840: issuer needs a SAN to bind to
-    # regardless of key_source; --expected-customer-key does not
-    # rescue a bare issuer pin).
+    # I7: --expected-issuer alone is a usage error, whatever else is
+    # pinned: an issuer needs a SAN to bind to.
     if pins["issuer_explicit"] is not None and pins["san"] is None:
         return "USAGE_ERROR"
 
-    # I7-extended: predicate pins (model_id / commit_sha) without
-    # SAN pin are a usage error too. Without SAN constraining whose
-    # OIDC produced the bundle, an attacker minting under their own
-    # OIDC can craft any predicate values matching the auditor's
-    # pins — the predicate pins alone don't deliver compromised-
-    # platform defense (the flag's documented purpose).
-    #
-    # key_source-aware carve-out for customer_dsse: --expected-
-    # customer-key is the SAN-substitute for the customer-keyed
-    # offline DSSE path (cli.py line ~1866), so a model_id /
-    # commit_sha co-pin WITHOUT a SAN is NOT a usage error there.
+    # I7-extended: predicate pins (model_id / commit_sha) with neither a
+    # SAN nor a key pinned are a usage error too. With nothing saying
+    # whose signature counts, an attacker signing as themselves can craft
+    # any predicate values matching the auditor's pins.
     if (
         (pins.get("model_id") is not None or pins.get("commit_sha") is not None)
         and pins["san"] is None
-        and not is_customer_dsse
+        and pins["workspace_fp"] is None
     ):
         return "USAGE_ERROR"
 
@@ -529,23 +539,25 @@ def _audit_spec_envelope(pkg: dict, pins: dict) -> str:
     ):
         return "FAILED"
 
-    # I2: workspace pin + no content_integrity = FAILED.
-    if pins["workspace_fp"] is not None and ws_sig is ABSENT:
+    # I2: a key pinned, no CI identity beside it, and a run that key did
+    # not sign.
+    if pins["workspace_fp"] is not None and pins["san"] is None and not is_customer_dsse:
+        return "FAILED"
+
+    # V16: a signature over the results alone names no model and no
+    # pipeline.
+    if ws_sig is not ABSENT and ws_sig.get("key_source") == "workspace":
         return "FAILED"
 
     # ---- customer_dsse terminal dispatch -------------------------
     # Mirrors audit.tla's KS_CUSTOMER_DSSE terminal dispatch and the
-    # CLI's `customer_dsse_handled` branch: identity is gated by the
-    # --expected-customer-key fingerprint pin (step 3 of
-    # verify_customer_dsse_bundle); --expected-model-id /
-    # --expected-commit-sha are cross-checked against the CUSTOMER-
-    # signed predicate; the SAN pin and --expected-workspace-key do
-    # NOT gate this key_source. The key_source-independent canonical-
-    # hash check still applies further below (so a tampered
-    # results_hash → FAILED), reached by falling through rather than
-    # short-circuiting VERIFIED here.
+    # CLI's `customer_dsse_handled` branch: identity is gated by the key
+    # pin (step 3 of verify_customer_dsse_bundle), as a file or as a
+    # fingerprint; --expected-model-id / --expected-commit-sha are
+    # cross-checked against the CUSTOMER-signed predicate; the SAN pin
+    # does NOT gate this key_source.
     if is_customer_dsse:
-        if not cd_key_fp_match:
+        if ws_sig["signing_key_fp"] != pins["workspace_fp"]:
             return "FAILED"
         if (
             pins.get("model_id") is not None
@@ -680,27 +692,6 @@ def _audit_spec_envelope(pkg: dict, pins: dict) -> str:
     ):
         return "FAILED"
 
-    # Workspace sig + pin: KS_ORPHAN with any workspace_fp pin =
-    # FAILED unconditionally. Orphan = no resolvable public key,
-    # cannot verify cryptographically; metadata-level fingerprint
-    # match isn't a cryptographic guarantee. Mirrors V3 in audit.tla
-    # and the implementation's orphan branch (which fails uniformly
-    # on pin set).
-    if (
-        ws_sig is not ABSENT
-        and ws_key_source == "unverifiable_orphan"
-        and pins["workspace_fp"] is not None
-    ):
-        return "FAILED"
-
-    # Workspace sig + pin: signing_key_fp must match pinned fp.
-    if (
-        ws_sig is not ABSENT
-        and pins["workspace_fp"] is not None
-        and ws_sig["signing_key_fp"] != pins["workspace_fp"]
-    ):
-        return "FAILED"
-
     # Workspace sig present but signature itself invalid.
     # Skipped for KS_SIGSTORE (the bundle is the trust anchor — the
     # redundant ws_sig is not re-verified), KS_CUSTOMER_DSSE (the
@@ -814,21 +805,13 @@ def _materialise(tmp_path, pkg: dict) -> str:
             # Customer-keyed offline DSSE. The trust anchor for this
             # row is the customer-signed in-toto Statement carried in
             # content_integrity.dsse_bundle (verified offline against
-            # the out-of-band-pinned customer fingerprint), NOT
-            # ci["signature"]. The verifier binds the Statement subject
-            # to bundle_bind_hash when present, else results_hash; for
-            # the no-Sigstore-bundle rows the BFS exercises here
-            # bundle_bind_hash is absent, so the DSSE Statement is
-            # signed over stored_hash (== ci["results_hash"]). The
-            # abstract ws_sig.valid flag still varies for these rows but
-            # models only the redundant envelope ws_sig (the verifier
-            # ignores it on the customer_dsse path — same trust-anchor
-            # class as sigstore). A real customer key signs the
-            # Statement; the auditor pins its fingerprint via
-            # --expected-customer-key (wired in _pin_args).
+            # the pinned key), NOT ci["signature"]. The verifier binds
+            # the Statement subject to bundle_bind_hash when present,
+            # else results_hash; bundle_bind_hash is absent here, so the
+            # Statement is signed over stored_hash.
             ci["dsse_bundle"] = _build_customer_dsse_bundle(
                 content_hash=stored_hash,
-                signing_key=KEY_CUSTOMER,
+                signing_key=signing_key,
             )
 
     # --- provenance (Sigstore bundle) ---
@@ -967,8 +950,12 @@ def _materialise(tmp_path, pkg: dict) -> str:
                     )
                 ci["bundle_bind_signature"] = base64.b64encode(bb_sig).decode()
 
+    # The model the package is of is the one the run's statement names, unless
+    # the row shows another.
+    shown = _shown(pkg)
+    model_id = bundle_abs.get("predicate_model_id", M1) if bundle_abs is not ABSENT else M1
     payload = {
-        "model": {"id": "m1", "title": "t"},
+        "model": {"id": model_id if shown["as_signed"] else "another-model", "title": "t"},
         "control_objectives": [],
         "controls": [],
         "verification_run": {"id": "r1", "results": [], "submitted_at": ""},
@@ -978,9 +965,38 @@ def _materialise(tmp_path, pkg: dict) -> str:
         "assertions_by_control": {},
         "sufficiency": {},
     }
+    if shown["other"] is not None:
+        payload["contributing_runs"] = [
+            _contributing_run(shown["other"], payload["model"]["id"])]
     p = tmp_path / "pkg.json"
     p.write_text(json.dumps(payload), encoding="utf-8")
     return str(p)
+
+
+def _contributing_run(other: dict, model_id: str) -> dict:
+    """A contributing run of model ``model_id`` as audit.tla's ``other``
+    describes it: ``keyed`` (a statement signed with the customer's key),
+    ``platform`` (nothing but the platform's signature over its results'
+    hash) or ``rows_only`` (the same by a key of the customer's)."""
+    held = [{"assertion_id": "a2", "tier": 1, "result": "pass"}]
+    canonical = json.dumps(held, sort_keys=True, separators=(",", ":"))
+    content_hash = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
+    if other["kind"] == "keyed":
+        signed = held if other.get("as_signed", True) else [{**held[0], "result": "fail"}]
+        ci = {"key_source": "customer_dsse", "results_hash": content_hash,
+              "dsse_bundle": _build_customer_dsse_bundle(
+                  content_hash=content_hash, model_id=model_id, results=tuple(signed),
+                  signing_key=KEY_A if other["signer"] == FP_A else KEY_B)}
+    else:
+        ci = {"key_source": "platform" if other["kind"] == "platform" else "workspace",
+              "results_hash": content_hash, "key_fingerprint": FP_A,
+              "signature": base64.b64encode(
+                  KEY_A.sign(content_hash.encode(), ec.ECDSA(hashes.SHA256()))).decode(),
+              "public_key_pem": KEY_A.public_key().public_bytes(
+                  serialization.Encoding.PEM,
+                  serialization.PublicFormat.SubjectPublicKeyInfo).decode()}
+    return {"run_id": "r2", "assertion_ids": ["a2"], "results_canonical": canonical,
+            "content_integrity": ci}
 
 
 def _classify(result) -> str:
@@ -1053,13 +1069,10 @@ def _all_packages(include_bundle_rows: bool):
     # No Sigstore bundle by construction — this path exists precisely
     # for air-gapped / non-Sigstore CI that structurally cannot mint a
     # Fulcio bundle, so these rows are always materialised (not gated
-    # on CI OIDC) and exercise the new trust-anchor class even on a
-    # local run. The customer-signed DSSE Statement carried in
-    # content_integrity.dsse_bundle is the trust anchor; the auditor
-    # pins the customer key fingerprint out-of-band
-    # (--expected-customer-key, wired in _customer_key_args). These
-    # rows faithfully exercise the KS_SIGSTORE-class skip sets the
-    # spec added customer_dsse to:
+    # on CI OIDC). The customer-signed DSSE Statement carried in
+    # content_integrity.dsse_bundle is the trust anchor, signed here by
+    # key A; the Pins domain pins that key, another or none. These
+    # rows exercise the skip sets customer_dsse is in:
     #   - claimed_fp != signing_key_fp (claimed_fp=FP_B vs
     #     signing_key_fp=FP_A): would FAIL the metadata-fp branch if
     #     customer_dsse were NOT in the claimed-fp skip set. Because
@@ -1102,6 +1115,31 @@ def _all_packages(include_bundle_rows: bool):
                 "bundle_bind_hash": None,
                 "bundle_bind_signature": None,
             })
+
+    # A run signed over its results alone (key_source = "workspace"): never
+    # taken, whatever is pinned.
+    def signed_by_a(key_source: str, **more) -> dict:
+        return {
+            "bundle": ABSENT,
+            "ws_sig": {"signing_key_fp": FP_A, "claimed_fp": NONE, "message_hash": "h1",
+                       "valid": True, "key_source": key_source},
+            "results_hash": "h1", "results_canonical_hash": "h1",
+            "bundle_bind_hash": None, "bundle_bind_signature": None, **more}
+
+    pkgs.append(signed_by_a("workspace"))
+    # What the package shows (audit.tla's ``shown``): the latest run as it
+    # was signed or as another model's, with no contributing run or one of
+    # each kind that can be made with no CI identity at hand.
+    others = [None, {"kind": "keyed", "signer": FP_A}, {"kind": "keyed", "signer": FP_B},
+              {"kind": "keyed", "signer": FP_A, "as_signed": False},
+              {"kind": "platform"}, {"kind": "rows_only"}]
+    for as_signed in (True, False):
+        for other in others:
+            if not as_signed or other is not None:
+                pkgs.append(signed_by_a(
+                    "customer_dsse", shown={"as_signed": as_signed, "other": other}))
+    for other in others[1:]:
+        pkgs.append(signed_by_a("legacy", shown={"other": other}))
 
     # Real-Fulcio-bundle packages (only enumerated when CI provides
     # OIDC; otherwise these rows aren't generated). The bundle's SAN
@@ -1410,47 +1448,26 @@ def _resolve_bundle_san(pkg: dict) -> dict:
     return pkg
 
 
-def _pin_args(pins: dict) -> list[str]:
+def _pin_args(tmp_path, pins: dict) -> list[str]:
     args = []
     if pins["san"]:
         args += ["--expected-ci-identity", pins["san"]]
     if pins["issuer_explicit"]:
         args += ["--expected-issuer", pins["issuer_explicit"]]
-    if pins["workspace_fp"]:
+    if pins["workspace_fp"] and pins.get("model_id"):
+        # The key's two options are one pin: half the cells name its file.
+        key = KEY_A if pins["workspace_fp"] == FP_A else KEY_B
+        path = tmp_path / f"{pins['workspace_fp'][:8]}.pem"
+        path.write_bytes(key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+        args += ["--expected-customer-key", str(path)]
+    elif pins["workspace_fp"]:
         args += ["--expected-workspace-key", pins["workspace_fp"]]
     if pins.get("model_id"):
         args += ["--expected-model-id", pins["model_id"]]
     if pins.get("commit_sha"):
         args += ["--expected-commit-sha", pins["commit_sha"]]
     return args
-
-
-def _customer_key_args(tmp_path, pkg: dict) -> list[str]:
-    """Audit-side `--expected-customer-key` arg for customer_dsse rows.
-
-    The customer-DSSE path's entire trust basis is the auditor pinning
-    the customer's public-key fingerprint out-of-band; the CLI fails
-    closed without `--expected-customer-key`, so every materialised
-    customer_dsse row must supply it. Unlike SAN/issuer/workspace pins,
-    this is a property of the package's signing path (not the abstract
-    Pins cross-product), so it's derived from `pkg` here rather than
-    from the Pins enumeration. Writes the pinned customer PUBLIC key
-    PEM to a temp file and returns the CLI flag pointing at it.
-
-    Returns an empty list for non-customer_dsse rows.
-    """
-    ws = pkg.get("ws_sig")
-    if ws is ABSENT or ws is None:
-        return []
-    if ws.get("key_source") != "customer_dsse":
-        return []
-    pem = KEY_CUSTOMER.public_key().public_bytes(
-        serialization.Encoding.PEM,
-        serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
-    key_path = tmp_path / "expected_customer_key.pem"
-    key_path.write_bytes(pem)
-    return ["--expected-customer-key", str(key_path)]
 
 
 def _pkg_id(pkg: dict) -> str:
@@ -1515,41 +1532,6 @@ def _pins_id(pins: dict) -> str:
     return f"san={san},iss={iss},ws={ws},mid={mid},csha={csha}"
 
 
-def _skip_outside_modeled_domain(pkg: dict, pins: dict) -> None:
-    """No-op: customer_dsse is now fully modeled under every pin.
-
-    Previously this skipped pinned customer_dsse rows: the earlier
-    `audit.tla` modeled KS_CUSTOMER_DSSE only via the three
-    workspace-signature skip sets (claimed-fp, ws_sig.valid, I9) and
-    left its pin clauses (I1 / I7 / the SAN identity pin / the
-    --expected-workspace-key pin) key_source-UNCONDITIONAL, so the
-    spec over-broadly disagreed with the real CLI on the pinned
-    customer_dsse path (the CLI gates customer-DSSE identity solely on
-    --expected-customer-key). That public proof-vs-code gap is now
-    CLOSED: `audit.tla` was refined so the identity-pin invariants are
-    key_source-aware —
-
-      - I1 / I7's predicate co-pin / the SAN-match branch / the
-        --expected-workspace-key branch are scoped OUT of
-        customer_dsse (additively: every other key_source's behaviour
-        is unchanged);
-      - the new V5a/V5b/V5c invariants positively state the
-        customer_dsse pinned property — an --expected-customer-key
-        fingerprint mismatch FAILS; a match + producer-valid
-        customer-signed DSSE row + intact canonical hash + matching
-        predicate pins VERIFIES; the Sigstore-SAN pins do not gate
-        customer_dsse.
-
-    `audit_spec()` mirrors the refined operator (the customer_dsse
-    terminal dispatch + the carve-outs), so the pinned customer_dsse
-    cells now EXECUTE against the spec rather than skip — exercising
-    the pin-driven customer_dsse path non-vacuously. The function is
-    retained (still called by both test bodies) so the call sites
-    stay stable; it now intentionally does nothing.
-    """
-    return
-
-
 # --- Driver: one sweep of the (Package, Pins) space --------------------
 #
 # The space is enumerated ONCE per session, in-process, and every
@@ -1577,19 +1559,7 @@ class _Row:
 
     @property
     def is_cd(self) -> bool:
-        # Customer-keyed offline DSSE discriminator (mirrors audit.tla's
-        # IsCustomerDsse). The identity-pin invariants are key_source-AWARE:
-        # the SAN / predicate-co-pin / workspace-fp pin clauses are scoped
-        # OUT of customer_dsse (the CLI's customer-DSSE path gates identity
-        # solely on --expected-customer-key); the corresponding positive
-        # properties are asserted as V5a/V5b. The issuer-explicit-alone
-        # clause stays key_source-unconditional.
-        ws_cd = self.pkg.get("ws_sig")
-        return (
-            ws_cd is not ABSENT
-            and ws_cd is not None
-            and ws_cd.get("key_source") == "customer_dsse"
-        )
+        return _is_customer_dsse(self.pkg)
 
 
 class _Sweep:
@@ -1623,7 +1593,6 @@ def _run_cells(indices: list, tmp_dir: str, trust_args: list) -> tuple:
         try:
             pkg_resolved = _resolve_bundle_san(pkg)
             pins_resolved = _resolve_pins_san(pins)
-            _skip_outside_modeled_domain(pkg_resolved, pins_resolved)
             path = _materialise(tmp_path, pkg_resolved)
         except pytest.skip.Exception as e:
             reason = str(e).split(" not in ")[0] if "not in minted set" in str(e) else str(e)
@@ -1632,8 +1601,7 @@ def _run_cells(indices: list, tmp_dir: str, trust_args: list) -> tuple:
         result = runner.invoke(
             main,
             ["audit", path]
-            + _pin_args(pins_resolved)
-            + _customer_key_args(tmp_path, pkg_resolved)
+            + _pin_args(tmp_path, pins_resolved)
             + trust_args
             # The spec models the ECDSA half alone: its packages carry no
             # ML-DSA-87 signature, so they are read as classically signed.
@@ -1731,19 +1699,17 @@ def test_implementation_matches_spec(sweep):
 
 
 def _i7_applies(row: _Row) -> bool:
-    # I7 — issuer-explicit-alone (no SAN) is a usage error for EVERY
-    # key_source (cli.py line ~1840). The model_id / commit_sha
-    # co-pin clause is a usage error too, EXCEPT for customer_dsse,
-    # whose --expected-customer-key is the SAN-substitute (cli.py
-    # line ~1866). When it applies, I7 fires first — the other
-    # invariants don't apply to that row.
+    # I7: an issuer with no SAN is a usage error whatever else is pinned;
+    # a model_id / commit_sha pin with neither a SAN nor a key is one too.
+    # When it applies, I7 fires first: the other invariants don't apply
+    # to that row.
     pins = row.pins
     return pins["san"] is None and (
         pins["issuer_explicit"] is not None
         or (
             (pins.get("model_id") is not None
              or pins.get("commit_sha") is not None)
-            and not row.is_cd
+            and pins["workspace_fp"] is None
         )
     )
 
@@ -1780,34 +1746,73 @@ def test_i1_san_pin_without_bundle_fails(sweep):
     )
 
 
-def test_i2_workspace_pin_without_ws_sig_fails(sweep):
-    # I2 — workspace pin + no ws_sig ⇒ FAILED. (customer_dsse always
-    # carries a ws_sig, so this is vacuous there — left unscoped.)
+def test_i2_key_pinned_alone_and_another_signer_fails(sweep):
+    # I2: a key pinned, no CI identity beside it, and a run the
+    # customer's key did not sign ⇒ FAILED.
     _check(
         sweep, "I2",
-        lambda r: r.pins["workspace_fp"] is not None and r.pkg["ws_sig"] is ABSENT,
+        lambda r: (r.pins["workspace_fp"] is not None and r.pins["san"] is None
+                   and not r.is_cd),
         lambda r: ("FAILED", r.verdict),
     )
 
 
 def test_v5_customer_dsse_pinned_verdict(sweep):
-    # V5a/V5b — the customer_dsse pinned property, asserted positively
-    # against the real CLI. The materialiser always supplies the
-    # matching --expected-customer-key (via _customer_key_args) and
-    # signs the customer DSSE Statement with model_id=M1 / commit_sha
-    # =C1, so a materialised customer_dsse row has a matched key and a
-    # predicate that matches the {NONE, M1} × {NONE, C1} pin domain.
-    # The verdict is therefore VERIFIED when the canonical hash is
-    # intact (results_hash == canonical) and FAILED when it is not —
-    # INDEPENDENT of any SAN / issuer / workspace-fp pin set, proving
-    # those pins do not gate customer_dsse (V5c). --expected-issuer
-    # alone is excluded (key_source-independent USAGE_ERROR handled
-    # by the I7 exclusion).
+    # V5a/V5b/V5c: a run signed with the customer's key is taken where
+    # that key is pinned, its hash is intact and it is shown as signed
+    # (its predicate matches the {NONE, M1} × {NONE, C1} pin domain),
+    # whatever SAN or issuer is pinned too; with no key pinned, or
+    # another, it fails.
     def expected(r):
         hash_intact = r.pkg["results_hash"] == r.pkg["results_canonical_hash"]
-        return ("VERIFIED" if hash_intact else "FAILED", r.verdict)
+        pinned = r.pkg["ws_sig"]["signing_key_fp"] == r.pins["workspace_fp"]
+        return ("VERIFIED" if hash_intact and pinned else "FAILED", r.verdict)
 
-    _check(sweep, "V5", lambda r: r.is_cd, expected)
+    _check(sweep, "V5", lambda r: r.is_cd and "shown" not in r.pkg, expected)
+
+
+def _taken(row: _Row) -> bool:
+    return row.verdict in {"VERIFIED", "PARTIALLY_VERIFIED"}
+
+
+def test_v13_every_run_is_signed_by_a_pinned_identity(sweep):
+    # V13: with an identity pinned, an accepted package holds no run,
+    # latest or contributing, that no pinned identity signed.
+    def expected(r):
+        other = _shown(r.pkg)["other"]
+        keyed = [r.pkg["ws_sig"]["signing_key_fp"]] if r.is_cd else []
+        latest = (r.pkg["bundle"] is not ABSENT and r.pins["san"] is not None
+                  or r.pins["workspace_fp"] in keyed)
+        beside = other is None or other.get("signer") == r.pins["workspace_fp"]
+        return ("every run by a pinned identity",
+                "every run by a pinned identity" if latest and beside else "another run taken")
+
+    _check(sweep, "V13",
+           lambda r: _taken(r) and (r.pins["san"] or r.pins["workspace_fp"]), expected)
+
+
+def test_v14_what_is_shown_is_what_was_signed(sweep):
+    def altered(r):
+        shown = _shown(r.pkg)
+        return not shown["as_signed"] or not (shown["other"] or {}).get("as_signed", True)
+
+    assert any(altered(r) for r in sweep.rows)
+    _check(sweep, "V14", altered, lambda r: ("FAILED", r.verdict))
+
+
+def test_v15_a_certificate_names_the_statement_s_commit(sweep):
+    _check(sweep, "V15", lambda r: not _shown(r.pkg)["named"],
+           lambda r: ("FAILED", r.verdict))
+
+
+def test_v16_a_signature_over_results_alone_passes_no_run(sweep):
+    def rows_only(r):
+        ws = r.pkg["ws_sig"]
+        return ((ws is not ABSENT and ws.get("key_source") == "workspace")
+                or (_shown(r.pkg)["other"] or {}).get("kind") == "rows_only")
+
+    assert any(rows_only(r) for r in sweep.rows)
+    _check(sweep, "V16", rows_only, lambda r: ("FAILED", r.verdict))
 
 
 def test_i3_bundle_issuer_differs_from_resolved_expected_fails(sweep):
@@ -1829,17 +1834,14 @@ def test_i3_bundle_issuer_differs_from_resolved_expected_fails(sweep):
     )
 
 
-def test_i4_workspace_pin_mismatch_fails(sweep):
-    # I4 — workspace pin + signing_key_fp ≠ pinned ⇒ FAILED. Scoped
-    # out of customer_dsse: the customer-DSSE CLI path never consults
-    # --expected-workspace-key; its identity binding is the
-    # --expected-customer-key fingerprint pin (asserted via V5).
+def test_i4_key_pin_mismatch_fails(sweep):
+    # I4: a run signed with a customer key other than the pinned one ⇒
+    # FAILED.
     _check(
         sweep, "I4",
         lambda r: (
             r.pins["workspace_fp"] is not None
-            and r.pkg["ws_sig"] is not ABSENT
-            and not r.is_cd
+            and r.is_cd
             and r.pkg["ws_sig"]["signing_key_fp"] != r.pins["workspace_fp"]
         ),
         lambda r: ("FAILED", r.verdict),
@@ -2084,11 +2086,12 @@ def test_v6_pending_sufficiency_demotes_verified():
         "bundle_bind_hash": None,
         "bundle_bind_signature": None,
     }
+    pins = dict(_DEFAULT_PINS_NONE, workspace_fp="fp_a")
     # Without sufficiency knob → VERIFIED.
-    assert audit_spec(pkg, _DEFAULT_PINS_NONE) == "VERIFIED"
+    assert audit_spec(pkg, pins) == "VERIFIED"
     # With SUFF_PENDING → PARTIALLY_VERIFIED.
     pkg_pending = dict(pkg, sufficiency_state="SUFF_PENDING")
-    assert audit_spec(pkg_pending, _DEFAULT_PINS_NONE) == "PARTIALLY_VERIFIED"
+    assert audit_spec(pkg_pending, pins) == "PARTIALLY_VERIFIED"
 
 
 def test_v7_insufficient_sufficiency_demotes_verified():
@@ -2107,7 +2110,8 @@ def test_v7_insufficient_sufficiency_demotes_verified():
         "bundle_bind_signature": None,
         "sufficiency_state": "SUFF_INSUFFICIENT",
     }
-    assert audit_spec(pkg, _DEFAULT_PINS_NONE) == "PARTIALLY_VERIFIED"
+    pins = dict(_DEFAULT_PINS_NONE, workspace_fp="fp_a")
+    assert audit_spec(pkg, pins) == "PARTIALLY_VERIFIED"
 
 
 def test_orphan_demotion_never_overrides_failed():
@@ -2167,14 +2171,16 @@ def test_post_quantum_regression_is_caught(mutant):
 #
 # The function-level conformance above leaves the audit command's wiring
 # to this sweep: a package with a latest run and a contributing run, each
-# of every kind (keyless, workspace-signed, customer DSSE), every
-# companion-signature state and, for a DSSE row, its ECDSA signature
-# valid or not, audited by the real `audit` command under every auditor
-# setting the module ranges over (the platform key set's pairing, the
-# workspace pin, the requirement on or off, the customer's DSSE key
-# pinned or not). The command's verdict must be the module's: VERIFIED
-# where `PackageAccept` holds (`formal/check_post_quantum.py`,
-# `package_accept`, transcribes it), FAILED otherwise.
+# of every kind (keyless, or a DSSE bundle signed with the customer's own
+# key), every companion-signature state and, for a DSSE row, its ECDSA
+# signature valid or not, audited by the real `audit` command under every
+# auditor setting the module ranges over (the platform key set's pairing,
+# the companion's pin, the requirement on or off, the customer's key
+# pinned or not). The command's verdict must be the module's: FAILED
+# unless `PackageAccept` holds (`formal/check_post_quantum.py`,
+# `package_accept`, transcribes it), and then VERIFIED, or PARTIALLY
+# VERIFIED where a row carries no statement of the customer's
+# (`formal/FiledStatuses.tla`).
 #
 # Apart from a DSSE row's signature, the classical side is held at one
 # point every row passes (a valid ECDSA signature by an embedded key,
@@ -2187,7 +2193,7 @@ def test_post_quantum_regression_is_caught(mutant):
 # here; the function-level conformance covers it.
 
 PQ_STATES = ("genuine", "none", "other_key", "other_msg", "invalid")
-PQ_KINDS = ("keyless", "workspace", "cdsse")
+PQ_KINDS = ("keyless", "cdsse")
 #: Every row the sweep builds: (kind, companion-signature state, the DSSE
 #: signature), the last valid or not for a DSSE row alone.
 PQ_ROWS = tuple((k, s, "valid") for k in PQ_KINDS if k != "cdsse" for s in PQ_STATES) + tuple(
@@ -2268,13 +2274,14 @@ def _pq_row(checker, keys: _PqKeys, kind: str, state: str, dsse: str, aid: str) 
     ECDSA signature made not to verify where ``dsse`` is ``invalid``."""
     from mipiti_verify.customer_dsse_signer import compute_pae, sign_verification_statement
 
-    canonical = json.dumps([{"assertion_id": aid, "tier": 1, "result": "pass"}],
-                           separators=(",", ":"))
+    canonical = json.dumps([{"assertion_id": aid, "tier": 1, "result": "pass",
+                             "signed_at": "2026-05-01T00:00:00+00:00"}],
+                           sort_keys=True, separators=(",", ":"))
     h = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
     if kind == "cdsse":
         bundle = json.loads(sign_verification_statement(
             model_id="m1", tier=1, content_hash=h, pipeline={"provider": "jenkins"},
-            assertions=[{"id": aid}], results=[{"assertion_id": aid, "result": "pass"}],
+            assertions=[{"id": aid}], results=json.loads(canonical),
             key_path=keys.dir / "customer.pem"))
         pae = compute_pae(base64.b64decode(bundle["payload"]))
         bundle.update({f"pq_{k}": v
@@ -2288,21 +2295,18 @@ def _pq_row(checker, keys: _PqKeys, kind: str, state: str, dsse: str, aid: str) 
     der = keys.run.public_key().public_bytes(serialization.Encoding.DER,
                                              serialization.PublicFormat.SubjectPublicKeyInfo)
     # A keyless row's classical evidence is a Fulcio bundle, which cannot be
-    # minted offline; the post-quantum checks treat every row the workspace
+    # minted offline; the post-quantum checks treat every row the customer's
     # key did not sign alike (keyless, or notarized by the platform alone),
     # so a platform-notarized row stands for the kind.
-    ci = {"key_source": "workspace" if kind == "workspace" else "platform",
+    ci = {"key_source": "platform",
           "results_hash": h,
           "signature": base64.b64encode(keys.run.sign(h.encode(), ec.ECDSA(hashes.SHA256()))).decode(),
           "key_fingerprint": hashlib.sha256(der).hexdigest(),
           "public_key_pem": keys.run_pem}
     fields = _pq_signature_fields(checker, state, h.encode())
     if fields:
-        ci["post_quantum"] = fields
-        if kind != "workspace":
-            # A keyless row carries the workspace companion's signature
-            # apart from the platform's own.
-            ci["workspace_post_quantum"] = fields
+        # The workspace companion's signature is apart from the platform's.
+        ci["post_quantum"] = ci["workspace_post_quantum"] = fields
     return ci, canonical
 
 
@@ -2312,13 +2316,20 @@ def _pq_package(checker, keys, latest: tuple, contributing: tuple) -> dict:
     return {
         "model": {"id": "m1", "title": "t", "feature_description": "fd", "version": 1,
                   "assets": [], "attackers": [], "trust_boundaries": []},
-        "control_objectives": [], "controls": [],
-        "verification_run": {"id": "r1", "pipeline": {}, "results": [], "submitted_at": "",
+        "control_objectives": [],
+        "controls": [{"id": "C1", "description": "d",
+                      "assertions": [
+                          {"id": aid, "tier1_status": "pass", "tier1_run_id": run,
+                           "tier2_status": "pending", "tier2_run_id": ""}
+                          for aid, run in (("a1", "r1"), ("a2", "r2"))]}],
+        "verification_run": {"id": "r1", "pipeline": {"provider": "jenkins"},
+                             "results": json.loads(canonical), "submitted_at": "",
                              "results_canonical": canonical},
         "provenance": None,
         "content_integrity": ci,
         "contributing_runs": [{"run_id": "r2", "content_integrity": rci,
                                "results_canonical": rcanonical, "assertion_ids": ["a2"]}],
+        "assertions_by_control": {}, "sufficiency": {"C1": {"status": "sufficient"}},
     }
 
 
@@ -2352,8 +2363,12 @@ def _pq_sweep(tmp: str) -> tuple:
             aud = {"pairing": pairing, "pin": pin, "require": require, "custKey": cust_key}
             accepted = checker.package_accept(module_rows, aud)
             got = _classify(CliRunner().invoke(main, args))
+            # The row that stands for a keyless one carries no statement of
+            # the customer's, so no signed run shows what it passed.
+            shown = "keyless" not in (latest[0], contributing[0])
             rows.append(({"latest": latest, "contributing": contributing}, aud,
-                         "VERIFIED" if accepted else "FAILED", got))
+                         "FAILED" if not accepted else "VERIFIED" if shown
+                         else "PARTIALLY_VERIFIED", got))
     return rows, time.monotonic() - start
 
 
@@ -2372,10 +2387,13 @@ def test_post_quantum_bfs_through_the_audit_command(pq_sweep):
 
 
 def test_post_quantum_bfs_reaches_both_verdicts(pq_sweep):
-    """The sweep is not vacuous: both verdicts occur, in every kind pair."""
+    """The sweep is not vacuous: both verdicts occur in a package of either
+    kind. A mixed one never passes here: its bundle needs the key pinned,
+    and with that alone the other run is by no pinned identity."""
     rows, _ = pq_sweep
     for lk in PQ_KINDS:
         for ck in PQ_KINDS:
             seen = {got for pkg, _p, _e, got in rows
                     if pkg["latest"][0] == lk and pkg["contributing"][0] == ck}
-            assert {"VERIFIED", "FAILED"} <= seen, (lk, ck, seen)
+            accepted = "VERIFIED" if lk == "cdsse" else "PARTIALLY_VERIFIED"
+            assert seen == ({accepted, "FAILED"} if lk == ck else {"FAILED"}), (lk, ck, seen)

@@ -157,7 +157,7 @@ class ConfigValueMatchesVerifier:
             return VerifierResult(passed=False, details=str(e))
         if match:
             return VerifierResult(passed=True, details=f"Config '{key}' matches pattern '{pattern}'")
-        return VerifierResult(passed=False, details=f"Config '{key}' = '{value}' does not match pattern '{pattern}'")
+        return VerifierResult(passed=False, details=f"Config '{key}' has a value that does not match pattern '{pattern}'")
 
 
 @register("env_var_referenced", soundness=SOUNDNESS_PRESENCE)

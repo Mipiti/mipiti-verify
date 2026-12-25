@@ -18,6 +18,8 @@ from click.testing import CliRunner
 from mipiti_verify.cli import _github_output, _text_output, _tier2_skip_causes, main
 from mipiti_verify.runner import SKIP_NO_PROVIDER, SKIP_UNDECIDED, Runner
 
+from ._stored_verdict import keyed, stored
+
 
 class _Seq:
     def __init__(self, seq):
@@ -38,8 +40,8 @@ _A = {"id": "asrt_x", "type": "function_exists",
 def _runner(tmp_path, provider="anthropic"):
     (tmp_path / "svc.py").write_text(
         "import os\n\n\ndef _guard():\n    return check()\n", encoding="utf-8")
-    return Runner(client=MagicMock(), project_root=str(tmp_path),
-                  tier2_provider=provider, repo="acme/widgets", tier2_consistency_n=3)
+    return keyed(Runner(client=MagicMock(), project_root=str(tmp_path),
+                        tier2_provider=provider, repo="acme/widgets", tier2_consistency_n=3))
 
 
 def _verify(runner, provider, assertion=None):
@@ -68,8 +70,7 @@ class TestRunnerCauses:
     def test_a_reused_undecided_verdict_says_so(self, tmp_path):
         r = _runner(tmp_path)
         h = _verify(r, _Seq([(True, "YES")] * 3))["tier2_evidence_hash"]
-        a = dict(_A, tier2_cached={"evidence_hash": h, "status": "skipped",
-                                   "reasoning": "BORDERLINE", "consistency_n": 3})
+        a = dict(_A, tier2_cached=stored(h, status="skipped", reasoning="BORDERLINE"))
         p = _Seq([(True, "YES")])
         res = _verify(r, p, a)
         assert p.calls == 0
@@ -81,8 +82,7 @@ class TestRunnerCauses:
     def test_a_reused_decisive_verdict_carries_no_cause(self, tmp_path):
         r = _runner(tmp_path)
         h = _verify(r, _Seq([(True, "YES")] * 3))["tier2_evidence_hash"]
-        a = dict(_A, tier2_cached={"evidence_hash": h, "status": "pass",
-                                   "reasoning": "prior", "consistency_n": 3})
+        a = dict(_A, tier2_cached=stored(h))
         res = _verify(r, _Seq([(False, "NO")]), a)
         assert res["status"] == "pass"
         assert "skip_reason" not in res

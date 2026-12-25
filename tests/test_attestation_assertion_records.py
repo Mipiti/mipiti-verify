@@ -23,6 +23,7 @@ PULLED = {
     "params": {"file": "svc.py", "name": "f"},
     "description": "f exists",
     "repo": "acme/widgets",
+    "approval": "v1.0123456789abcdef.Q1RSTC0wMQ..c2ln",
     "created_by": "u1",
     "created_at": "2026-01-01T00:00:00Z",
     "superseded_by": None,

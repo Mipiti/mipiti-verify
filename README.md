@@ -32,7 +32,7 @@ mipiti-verify run <model_id> \
 
 API keys are workspace-scoped — `--all` verifies every model accessible by the key that is bound to the repository the verifier runs in: a model whose provenance names another repository is skipped with a notice, one that names this repository has every coverage gap reported, and one that names none is reported only if it has at least one assertion bound here (otherwise a single line says so).
 
-**Code an answer cites.** An answer to a model's behavioural question may cite the lines of code it was read from, by digest: the code never leaves your machine, not even to be hashed. `mipiti-verify cite src/auth.py:40-44` prints `[{"path", "lines", "digest"}]`, the form an answer's `cites` takes; the digest is SHA-256 of the lines, each with its trailing whitespace stripped, joined by line breaks. On every run, `run` reads each cited span on the checkout (paths are relative to the repository root) and reports it:
+**Code an answer cites.** An answer to a model's behavioural question may cite the lines of code it was read from: the code never leaves your machine, not even to be hashed. `mipiti-verify cite src/auth.py:40-44` prints a JSON array holding one encrypted citation, the path, the lines and their digest together, the form an answer's `cites` takes; the digest is SHA-256 of the lines, each with its trailing whitespace stripped, joined by line breaks. On every run, `run` reads each cited span on the checkout (for `cite` and `run` alike, paths are from the root of the repository, whatever `--project-root` is) and reports it:
 
 | Status | Meaning |
 |---|---|
@@ -46,13 +46,81 @@ API keys are workspace-scoped — `--all` verifies every model accessible by the
 
 An answer with a `changed`, `missing` or `refused` span is shown on the model as unconfirmed, and what it established credits nothing until the answer is re-confirmed against the code as it is now, or corrected. The run's summary counts each status (`cited_spans`) and prints a line when spans changed. Reading or reporting the spans never changes the run's verdicts, and a dry run or a developer key reports none.
 
-What leaves the checkout: CI's status says only whether code the citing agent cited by digest still stands there (an equality answer per span per run to a digest the platform holds); nothing else of the repository leaves the checkout. The verifier never sends a digest or any text of the code, and never hashes a span that carries no digest.
+**Code a decision cites.** A decision on a model that lowers what is owed (a finding dismissed, a risk accepted, an attestation) may cite the code it rests on, and is followed the same way. While a cited span reads `changed`, `missing` or `refused` the decision is not in force: the model shows it as waiting to be reconfirmed. Code put back restores it. Only a run on the default branch that signs its report with Sigstore moves a decision (in GitHub Actions, `permissions: id-token: write`), so work on a branch never does; such a run prints what merging it would change (`decisions_would_change`). The default branch is read from the CI (`SOURCE_DEFAULT_BRANCH` where the runner is neither GitHub nor GitLab).
+
+What leaves the checkout: a status per span, saying whether the cited code still stands there, and for a moved one its new citation, encrypted. The platform holds a citation it cannot read, and a span this repository's key does not open belongs to another repository and is not reported.
+
+### Setting a repository up
+
+Mipiti is sent no path, line number, value or code of your repository, and CI runs only what someone on your side approved. That takes three small files, committed by pull request. They hold public keys and encrypted copies, never a secret:
+
+| File | Holds |
+|---|---|
+| `.mipiti/path-key` | who can open the key paths are encrypted with: one line a machine, and one for CI, each with a public key and a copy of the path key that only its private key opens |
+| `.mipiti/approvers` | who may approve what CI runs: one line a machine, a name and an Ed25519 public key |
+| `.mipiti/readers` | who can open the explanations as the judge wrote them: one line a machine, a name and an ML-KEM-1024 public key. `results-only` after it lists someone who opens only what is shared with them. Optional |
+
+```bash
+mipiti-verify init --name alice-laptop --reader   # once a machine: makes what is missing, names what to commit
+mipiti-verify path-key new-ci-key --store 'gh secret set MIPITI_CI_KEY'   # once a repository: CI's own key
+mipiti-verify protect <model_id>                  # encrypts the paths a model holds, and approves its assertions
+mipiti-verify approve <model_id>                  # approves assertions written since, listed in full first
+```
+
+**Two secrets, neither in the repository.** Each machine has one, from which its approval key and the key that opens what is encrypted for it are derived. It stays in the operating system's keychain, or in an owner-only file outside the repository where there is none; a container is given it in `MIPITI_MACHINE_KEY`. A keychain that is locked may hold the key already, so no second one is made: unlock it and run the command again. A machine whose keychain can never be unlocked, such as a server, sets `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring` for `init`, which then keeps the key in the file. CI has one of its own, `MIPITI_CI_KEY`, held in your CI's secret store. It opens the path key and nothing else: it cannot approve what CI runs.
+
+**Who can open the path key.** On a machine new to the repository, `init` adds a line that waits. Once that line is committed, someone who has the key gives it a copy:
+
+```bash
+mipiti-verify path-key list              # everyone listed, with the fingerprint of each key
+mipiti-verify path-key add bob-desktop   # gives a waiting machine its copy; compare the fingerprint with Bob's
+mipiti-verify path-key remove bob-desktop   # and makes a new key it is not given
+mipiti-verify path-key rotate            # a new key, for everyone who has the one in use
+mipiti-verify path-key retire <key id>   # drops an earlier key, and what it encrypted no longer opens
+```
+
+After a new key, run `protect` for each model, which encrypts again what the earlier key encrypted. Citations are the exception: the next CI run on the default branch writes them again, since only a run shows that the lines are the same. A run signed with Sigstore also says that each baseline of the `seen` check in its branch's history still stands where it did. So before `path-key retire`, let CI run on the default branch and on every other branch you keep; a baseline no such run looked at is declared again. The file is sealed with the key in use, so a merge of two changes to it, or an edit by hand, opens nothing until someone settles it. Take the file whole from one side and make the other change again, or run `path-key rotate`, which lists everyone and asks before it gives them a new key. Two things nothing can undo: a machine removed still opens what it could open before, and a pull request that puts back an earlier version of the file puts back who it listed, so review such a change as you would a new line. `path-key remove` names the other files that still list the machine: take its line out of those too, in the same pull request.
+
+**Protect `.mipiti/` as you protect your workflow files.** These files are read at these paths, from the root of the repository at the commit CI runs on; no option or variable moves them. Whoever can change them decides who approves what CI runs and who is given the explanations and the path key, so have a change to them reviewed by the people you trust with that. On GitHub, name owners for the directory and for `CODEOWNERS` itself, and turn on "Require review from Code Owners" for the default branch, without which the file only suggests reviewers:
+
+```
+# .github/CODEOWNERS
+/.mipiti/             @your-org/security
+/.github/workflows/   @your-org/security
+/.github/CODEOWNERS   @your-org/security
+```
+
+GitLab has the same in its own `CODEOWNERS`, with "Require approval from code owners" on the protected branch. Review protects the branch a change is merged into: before that, a run on another branch uses the files that branch holds, so keep your keys and the runs you rely on to the protected branch. One list serves the whole repository; a monorepo's teams share it.
+
+- **References.** A path, a glob, a module file's name, a cited range or an expected hash is sent as `mp1.<key id>.<ciphertext>`. The same path always gives the same reference, so Mipiti can tell that two are equal, and nothing more. A public repository's paths can be read in the repository itself.
+- **Approvals.** `run` and the `attest-*` commands read and run nothing for an assertion no listed key approved exactly as it stands: it is reported `skipped`, with the reason, and proves nothing until it is approved. No option turns this off. An approval also names what the assertion is evidence for: the control, assumption or functional test, and its text at the time. An assertion filed elsewhere since, or whose control was reworded, still runs. `audit` names it, and `approve` lists it to be approved again. Whether evidence is enough for a control is Mipiti's judgement, which you can check by reading the two together. Removing a line from `.mipiti/approvers` stops what that key approved. With `--yes`, `protect` and `approve` need `--expect` and the digest printed beside the list that was read.
+- **What a result says.** Copied code, values, paths and line numbers are removed from a result's text before it is signed and sent, by comparing it with the source the check read. Names of functions and classes stay. Copies are what it removes: a judge's own description of what the code does is sent. Fingerprints of files are keyed.
+- **A request of your own.** `mipiti-verify protect-json request.json` prints a JSON request with its paths encrypted and its assertions approved. Say what the assertions are evidence for beside them: `{"evidence_for": {"id": "CTRL-01", "text": "the control's text"}, "assertions": [...]}`. It is signed, and left out of what is printed. Descriptions, notes and patterns are printed as they are written: nothing looks for a path or for code in them, so say there what the code does and name no file. A field meant for a path, a citation or line numbers is encrypted, or the request is refused with the field named and nothing is printed. The command contacts nothing.
+- **What changed.** `mipiti-verify changed <model_id> --since <commit>` prints how many files changed in each component, naming none.
+
+### Opening the original explanations
+
+Where `.mipiti/readers` lists anyone, each run also sends the judge's text unfiltered, encrypted for them alone. Mipiti stores it and holds no key to it. The run signs the texts, encrypts them together with that signature, then signs the results that name the encrypted copies, with its CI identity or your own key. A run with nothing to sign with sends the filtered text only, and says so.
+
+```bash
+mipiti-verify open <model_id>                          # a page served by your own machine
+mipiti-verify readers new-key bob-desktop              # on Bob's machine: prints the line to add by pull request
+mipiti-verify readers add bob-desktop <model_id>       # by someone who can open them: the earlier runs too
+mipiti-verify share <model_id> <assertion_id> --with acme-auditor   # chosen results only
+mipiti-verify readers remove bob-desktop <model_id>    # later runs are not encrypted for it
+```
+
+`readers add` and `share` give access only to a name `.mipiti/readers` lists on your repository's default branch, which they ask your `origin` for: a line in your working tree or on another branch is not enough, and no key is taken on the command line. Someone listed `results-only` is given no run, only what is shared with them.
+
+`open` shows a text only where it matches what your repository's CI signed. The repository is taken from your checkout (or `--repo HOST/OWNER/NAME`), never from the server. Runs signed with a key of your own need `--trusted-key`, your copy of its public half. Removing a reader cannot take back what it opened before.
+
+So that no person has to be the only reader, a key can be held wrapped by your cloud's key service. `readers new-service-account NAME --wrap COMMAND --output FILE` hands a new private key to your command on standard input, writes only what the command returns, and prints the public line. `open`, `share` and `readers add` take the key back with `--service-account FILE --unwrap COMMAND`.
 
 ### Which files the verifier reads
 
 One rule covers every file the verifier reads because the platform named it: an assertion's file, a scope's files, a glob's matches, a mechanism's file, the files the source digest hashes, and the code an answer cites (`run`, and `cite` on your machine). A file the rule refuses is never opened, hashed or sent.
 
-1. **Inside the project root.** The path, and what it resolves to through any link, lies under the project root. A file over the reader's size cap is not read.
+1. **Inside its root.** The path, and what it resolves to through any link, lies under the root it is taken from. Cited code is taken from the root of the repository, an assertion's files from the project root your workflow sets. Nothing the platform serves moves either. A file over the reader's size cap is not read.
 2. **Not a secret-bearing file.** Matched case-insensitively against the path named and the path it resolves to, so a link cannot reach one under another name:
    - `.env*`: every one, `.env.example` and `.envrc` included, since which is a template is a judgement no rule makes, and verifying behaviour never needs one read
    - `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`
@@ -90,6 +158,8 @@ Offline batch verification from a JSON file. No API key needed.
 ```bash
 mipiti-verify list <model_id> --api-key $MIPITI_API_KEY
 ```
+
+Counts what waits in each tier for this repository (`--repo` names another), by the control, assumption or functional test it is evidence for.
 
 ### `report` — Show verification results
 
@@ -156,7 +226,7 @@ mipiti-verify attest-allowlist-review --allowlist allowlist.json
 
 Two facts a sound witness cannot establish by reading the repository, signed with the same identity ladder as every other statement.
 
-`attest-construction` compiles each probe and records the ones the toolchain REFUSED. A probe builds the boundary type from something that is not a literal; a compiler that rejects it is evidence the type cannot be produced another way, which name-based construction tracking can only assume. A probe that compiles means the type does not constrain what reaches it: the command exits non-zero and writes nothing. A probe the toolchain never answered on — no tool installed, no project file above the source, a command that would not start or ran out of time — is an absent answer, not a refusal: it is reported as such and nothing is signed. Nothing is executed — a probe is compiled, never run. Use `--build-cmd '<command> {file}'` for a toolchain the built-in checks cannot drive.
+`attest-construction` compiles each probe and records the ones the toolchain REFUSED. A probe builds the boundary type from something that is not a literal; a compiler that rejects it is evidence the type cannot be produced another way, which name-based construction tracking can only assume. A probe that compiles means the type does not constrain what reaches it: the command exits non-zero and writes nothing. A probe the toolchain never answered on (no tool installed, no project file above the source, a command that would not start or ran out of time) is an absent answer, not a refusal: it is reported as such and nothing is signed. A probe is compiled, never run; compiling can run the project's own build scripts, so the command refuses to start beside a Mipiti key and belongs in the job that runs your tests. Use `--build-cmd '<command> {file}'` for a toolchain the built-in checks cannot drive.
 
 `attest-allowlist-review` records the reviewed exceptions and who stands behind them at this commit. The reasons already travel inside the evidence hash; what the repository cannot carry is a signed reviewer. Every entry must name a file, a site, a callee, a reason and a reviewer.
 
@@ -179,11 +249,11 @@ Lists, per component of the model, the code that changed since a baseline the mo
 
 Files are cut into line chunks by their content (any language, any text), and each unit is sent as an HMAC token under CI's token key. The key is `MIPITI_SEEN_KEY` (or `--key`): a secret held in your CI's secret store alone, or a MAC key in a key service (`awskms:<key ARN>`, `gcpkms:<key version name>`, `vault-transit:<mount>/<key>`). It is never committed, never shared with a developer's machine and never passes through the platform. Without a key only the commit and per-component counts are sent, and the run cannot say which changed code is unseen.
 
-Where each unit stands (its file and line range, never its code) is sent only encrypted to the developer machines `.mipiti/seen-agents` lists at the run's commit: one line per machine, a name and an ML-KEM-1024 public key. The list is read from the checkout, never from the platform, so the platform cannot add a key of its own. The ciphertext (AES-256-GCM, its key wrapped to each machine through ML-KEM-1024 and HKDF-SHA256) is bound to its report's model, repository, ref, commit and units, padded to a size the report's counts give, and signed with the report. `--new-agent-key` keeps the machine's private key in the operating system's keychain, or, where there is none, in an owner-only file under the user's configuration directory (`~/.config/mipiti/seen-agent.key`); `--open` refuses a key file inside a git working tree or readable by another user. A container is given it in `MIPITI_SEEN_AGENT_KEY`. Removing a machine's line stops the reports after it from being readable by that key; a key that leaked exposes paths and line ranges of the reports it could open, never code. With no machine listed a report carries its tokens and no locations.
+Where each unit stands (its file and line range, never its code) is sent only encrypted to the developer machines `.mipiti/seen-agents` lists at the run's commit: one line per machine, a name and an ML-KEM-1024 public key. The list is read from the checkout, never from the platform, so the platform cannot add a key of its own. The ciphertext (AES-256-GCM, its key wrapped to each machine through ML-KEM-1024 and HKDF-SHA256) is bound to its report's model, repository, ref, commit and units, padded to a size the report's counts give, and signed with the report. `--new-agent-key` lists the machine's own key, the one `init` uses, and makes it where there is none: it is kept in the operating system's keychain, or, where there is none, in an owner-only file under the user's configuration directory (`~/.config/mipiti/seen-agent.key`). `--open` refuses a key file inside a git working tree or readable by another user. A container is given it in `MIPITI_MACHINE_KEY`. Removing a machine's line stops the reports after it from being readable by that key; a key that leaked exposes paths and line ranges of the reports it could open, never code. With no machine listed a report carries its tokens and no locations.
 
-`--open` verifies that the report was signed by your CI, for this repository at its commit, before it reads it; it refuses one that was not unless given `--allow-unsigned`, in which case you answer for what it lists. It sends nothing.
+`--open` verifies that the report was signed by your CI, for this repository at its commit and on its branch, and is of the model, repository and branch you asked for, before it reads it; it refuses one that was not unless given `--allow-unsigned`, in which case you answer for what it lists. It sends nothing.
 
-The check needs the commit history: a shallow checkout is deepened (commits and trees only), and one that cannot be is refused. In GitHub Actions, check out with `fetch-depth: 0`. It compares the commit, never uncommitted changes. A file listed in `.mipiti/seen-exclude`, or marked `linguist-generated` or `linguist-vendored` in `.gitattributes`, is left out once the change to those files is itself seen; an excluded file the model points at (a cited span, an assertion's path, a one-file component) is reported. With `--report` a run in CI with an identity signs its report with Sigstore; a signed run whose scope and baselines match and that finds nothing unseen advances the model's baseline to its commit.
+The check needs the commit history: a shallow checkout is deepened (commits and trees only), and one that cannot be is refused. In GitHub Actions, check out with `fetch-depth: 0`. It compares the commit, never uncommitted changes. A file listed in `.mipiti/seen-exclude`, or marked `linguist-generated` or `linguist-vendored` in `.gitattributes`, is left out once the change to those files is itself seen; an excluded file the model points at (a cited span, an assertion's path, a one-file component) is reported. With `--report` a run in CI with an identity signs its report with Sigstore; a signed run whose scope and baselines match and that finds nothing unseen advances the model's baseline to its commit. A component moved while the run was under way is not taken as read: the next run reads it.
 
 Exits 0, or with `--fail` 1 where anything is left for a review: unseen code, no baseline, an excluded file the answers cite, or (without a key) any change. `--fail-tier high` fails only where unseen code is in a component whose objectives reach that tier; what no component holds (no baseline, a conflict, changes a run without a key cannot place) is at the model's highest tier.
 
@@ -201,18 +271,29 @@ A signed audit package (PDF or JSON) carries the following per-row evidence:
 | `content_integrity.results_hash` | SHA-256 over the canonical `verification_run.results` payload | Bound to the bundle's in-toto Subject digest via `bundle_bind_hash` |
 | `content_integrity.bundle_bind_hash` | Explicit hash the verifier compares to the bundle's Subject digest (no rehashing on either side) | Pinned by `bundle_bind_signature` (platform key) |
 | `content_integrity.bundle_bind_signature` | Platform ECDSA signature over `bundle_bind_hash` | Platform JWKS key (verifies independently of bundle) |
-| `content_integrity.signature` + `public_key_pem` | Workspace-ECDSA signature over the row's content (when key_source is `workspace`) | Customer's workspace ECDSA key |
-| `content_integrity.dsse_bundle` | Self-contained customer-keyed DSSE / in-toto attestation, signed offline with the customer's own ECDSA P-256 key (when key_source is `customer_dsse`) | Customer's own key, pinned out-of-band by fingerprint |
-| `content_integrity.key_source` | One of `sigstore` / `platform` / `workspace` / `customer_dsse` / `unverifiable_orphan` / `legacy` | Tells the verifier which trust anchor to use for this row |
+| `content_integrity.signature` + `public_key_pem` | Mipiti's own signature over `results_hash` (when key_source is `platform`) | Platform key: it says the row is as Mipiti stored it, not whose run it is |
+| `content_integrity.dsse_bundle` | Self-contained customer-keyed DSSE / in-toto attestation, signed offline with the customer's own ECDSA P-256 key (`--customer-key` or `--workspace-signing-key`; when key_source is `customer_dsse`) | Customer's own key, pinned out-of-band |
+| `content_integrity.key_source` | One of `sigstore` / `platform` / `customer_dsse` / `workspace` / `unverifiable_orphan` / `legacy` | Tells the verifier which trust anchor to use for this row. `workspace` is a signature over the results alone, which names neither the model nor the pipeline: the audit refuses it, and the run is made again |
 
 ### Run-level provenance (`contributing_runs` + `provenance_health`)
 
 Verification state in a report accumulates across (often partial) CI runs — each assertion's current status was earned by its most recent run. Newer envelopes disclose that history through two additive top-level keys:
 
 - `contributing_runs` — one entry per status-determining run. Each entry carries the run's exact canonical results text (`results_canonical` — the exact bytes whose hash was signed), its own `content_integrity` block (`results_hash`, `signature`, key material), the assertion ids that run determines, and optionally a per-run Sigstore bundle (the canonical trust anchor for that run when present).
-- `provenance_health` — the producer's own coverage disclosure (assertions run-covered vs. manifest-only, per-run key/serialization limitations, warnings). Rendered as a panel in `--full` output; the default summary surfaces its warnings in the Caveats section and reports the agreement/disagreement outcome of the auditor-side cross-check. The per-run verification is the independent auditor-side check in both modes.
+- `provenance_health`: the producer's own coverage disclosure (assertions with a run the customer's side signed vs. without one, per-run key/serialization limitations, warnings). Rendered as a panel in `--full` output; the default summary surfaces its warnings in the Caveats section and reports the agreement/disagreement outcome of the auditor-side cross-check. The per-run verification is the independent auditor-side check in both modes.
 
-The verifier checks each run independently: SHA-256 recomputed over the exact `results_canonical` bytes against `results_hash`, the signature over the hash with the run's key (embedded PEM or JWKS lookup by fingerprint), and the per-run Sigstore bundle when present. Each run is reported as `VERIFIED`, `UNRESOLVED KEY`, `UNVERIFIABLE SERIALIZATION`, `TAMPER-MISMATCH`, or `UNSIGNED`. A run whose `content_integrity` declares `unverifiable_serialization` (signed material exists but the signed bytes can no longer be re-derived; the serialization predates canonical freezing) is a coverage limitation — reported distinctly from a hash mismatch and never treated as tampering. A genuine mismatch over present `results_canonical` fails the audit.
+The verifier checks each run independently: SHA-256 recomputed over the exact `results_canonical` bytes against `results_hash`, the signature over the hash with the run's key (embedded PEM or JWKS lookup by fingerprint), and the per-run Sigstore bundle when present. Each run is reported as `VERIFIED`, `UNRESOLVED KEY`, `UNVERIFIABLE SERIALIZATION`, `TAMPER-MISMATCH`, `KEY NOT PINNED`, or `UNSIGNED`. `KEY NOT PINNED` is a run signed with the customer's own key and audited without `--expected-workspace-key` or `--expected-customer-key`: nothing is known to be altered, but the audit fails, since the key a package names proves nothing by itself. A run whose `content_integrity` declares `unverifiable_serialization` (signed material exists but the signed bytes can no longer be re-derived; the serialization predates canonical freezing) is a coverage limitation, reported distinctly from a hash mismatch and never treated as tampering. A genuine mismatch over present `results_canonical` fails the audit.
+
+Where the customer's side signed a run (a Sigstore bundle, or a customer-signed statement), the model, the pipeline and the results the package shows for it are held to what that statement says, for the latest run and for each contributing one: a result changed, added, left out or moved fails the audit, whatever hashes and signatures of its own the platform made over the change. A run its statement verifies needs no signature of the platform's beside it. A `verified` package therefore shows what the customer's CI signed.
+
+### Filed statuses
+
+A package files each assertion under its control, assumption, functional test or model, with the status of each tier and the run each is of. Those are Mipiti's words, so the verifier holds every one to the signed runs in the package, and counts only what they show. It counts an assertion as passing when each tier filed as passing names a run whose customer-signed statement says that tier passed, for the assertion exactly as it is filed. Otherwise the assertion is:
+
+- **Contradicted**, which fails the audit: the run it names signed another result, or a run signed no earlier says the tier failed or that the assertion was not run.
+- **Not shown**: no run in the package signs the result it is filed with, or the result does not say when it was signed, was signed for another check, or judges other evidence than the first tier found. So is an assertion the latest run reports on that the package files nowhere. This fails an audit with an identity pinned and leaves any other `PARTIALLY VERIFIED`. The remedy is a CI run that signs its results.
+
+An assertion filed as failed fails the audit, whichever run failed it. What the verifier can tell from a package is limited to the runs in it: a run left out is not named, so an assertion filed as pending because Mipiti left out its failure is reported as pending. Modelled in `formal/FiledStatuses.tla`, proved in `formal/FiledStatusesProofs.tla`.
 
 ### Group decisions and what each rests on (`objective_judgements`)
 
@@ -227,7 +308,7 @@ An analysis decision that credits with no judge rests on certificates, and the p
 
 Re-checking needs the pinned tools: Apalache 0.62.4 (`APALACHE_JAR`, or `apalache-mc` on PATH, with a Java 21 runtime) and `tlapm` 3edc73c with Z3 5.3.0 (`TLAPM`, or `tlapm` on PATH, and `z3` on PATH), or the pinned tools image through Docker (`--tools image`, or `--tools auto` to use it where the tools are not installed). A certificate or proof that does not hold up (a text that does not hash to what it names, an invariant or proof not about its module and claim, a proof of another invariant, a check Apalache refutes or that holds vacuously, a proof step that does not close) fails the audit. One that could not be re-checked here (no tool, another release, a checker error or time-out) is a caveat; `--require-recheck` makes it a failure for any decision that credits with no judge, and so does a certificate the package names but does not carry. `--no-recheck` skips the tools and keeps the binding checks. A model check's explored result is listed with what it rests on (the runner pool and the agreement of two runs): it is not a proof an auditor can check independently, and the verifier does not re-run it.
 
-Assertions carried by the report's records but determined by no embedded run are reported as **manifest-only provenance**, cross-checked against `provenance_health.assertions_manifest_only`. When contributing runs are embedded, the deprecated top-level `results_hash` + `signature` pair is superseded: a divergence there is rendered informationally (`NOT SCORED`) and tamper conclusions come solely from the per-run checks. Older envelopes without these keys verify exactly as before — the legacy pair stays strict, and the trust contract reports run-level provenance as `UNKNOWN` (latest-run evidence only), never as a failure.
+The number of assertions filed as passing that no signed run shows is compared with `provenance_health.assertions_manifest_only`. When contributing runs are embedded, the deprecated top-level `results_hash` + `signature` pair is superseded: a divergence there is rendered informationally (`NOT SCORED`) and tamper conclusions come solely from the per-run checks. For older envelopes without these keys the legacy pair stays strict, and the trust contract reports run-level provenance as `UNKNOWN`, which is no failure by itself; the assertions they file with no run are not shown.
 
 ### Evidence strength (`clause_strength`)
 
@@ -253,18 +334,21 @@ A record that disagrees with itself, or with the status its control was served, 
 | **Rekor inclusion proof** | Rekor public log Merkle root | Inclusion proof can't be reconstructed | Off-log signing (impersonation outside the public transparency log) |
 | **Bundle bind** | `bundle_bind_hash` ↔ bundle in-toto Subject digest (compared directly, no rehashing) | Subject digest doesn't equal `bundle_bind_hash` | Bundle/envelope swap (a real bundle paired with a different envelope's content) |
 | **Bundle-bind signature** | Platform JWKS key (resolved via PDF outer-sig pubkey, `--platform-pubkey`, or envelope `public_key_pem`) | Signature invalid or no key resolvable | Tampering with `bundle_bind_hash` after the platform signed it |
-| **Content-integrity signature** | Workspace ECDSA key embedded in envelope `public_key_pem` | Signature doesn't verify against embedded key | Tampering with `verification_run.results` for workspace-keyed rows |
-| **Customer-keyed DSSE** (when key_source is `customer_dsse`) | The DSSE PAE over the customer-signed in-toto Statement, verified against the auditor-pinned customer public key (`--expected-customer-key`) | DSSE signature invalid, subject digest doesn't bind to the report content hash, or the signing key's fingerprint doesn't match the pinned key | Forgery of the customer-CI-side evidence in air-gapped / non-Sigstore CI; vendor substitution of the signing key |
+| **Content-integrity signature** | Platform key (envelope `public_key_pem`, or JWKS) | Signature doesn't verify | Tampering with `verification_run.results` after Mipiti stored them |
+| **Shown as signed** | The customer-signed statement of each run (Sigstore bundle or customer DSSE) | The model, pipeline or a result shown for a run is not the one its statement signs | A compromised Mipiti showing a pass where the customer's CI signed a fail, or one model's run as another's |
+| **Filed statuses** | The customer-signed statements of the runs in the package | A status is filed that the run it names did not sign, or that a run signed no earlier denies; or, with an identity pinned, no signed run shows a status filed as passing | A compromised Mipiti filing as passing what the customer's CI failed or never ran, or answering a failure with an earlier pass |
+| **Certificate's host** (Sigstore) | The issuer and the source repository and commit in the Fulcio certificate | The CI service that issued the token does not host the repository the certificate names, or the certificate names no commit or another one than the run | Another CI service's certificate naming a repository it does not host |
+| **Customer-keyed DSSE** (when key_source is `customer_dsse`) | The DSSE PAE over the customer-signed in-toto Statement, verified against the auditor-pinned customer public key (`--expected-customer-key` or `--expected-workspace-key`) | DSSE signature invalid, subject digest doesn't bind to the report content hash, or the signing key's fingerprint doesn't match the pinned key | Forgery of the customer-CI-side evidence in air-gapped / non-Sigstore CI; vendor substitution of the signing key |
 | **Identity policy** (when pinned via `--expected-ci-identity`) | Auditor's out-of-band knowledge of the customer's CI workflow | Bundle's Fulcio SAN doesn't equal the pin (or issuer doesn't equal `--expected-issuer`) | Compromised-Mipiti forgery: a real bundle minted under an attacker's CI identity passes Sigstore but fails the pin |
-| **Workspace key pin** (when `--expected-workspace-key`) | Auditor's out-of-band knowledge of the customer's workspace key | Recomputed fingerprint of the public key actually used for verification doesn't match the pin | Forged-key attack: an attacker-held key with `claimed_fp` set to the customer's known fp |
-| **Workspace post-quantum pin** (when `--expected-workspace-pq-key`) | Auditor's out-of-band knowledge of the workspace's ML-DSA-87 companion | A run in the package (workspace-signed, keyless or notarized) carries no ML-DSA-87 signature by the pinned companion over its results hash (over its PAE for a DSSE bundle), or one that does not verify | A forgery needing only a break of ECDSA, keyless runs included; a removed ML-DSA-87 signature |
+| **Customer key pin** (when `--expected-customer-key` or `--expected-workspace-key`) | Auditor's out-of-band knowledge of the key the customer registered | A run in the package is signed by another key, or by none the auditor pinned | Forged-key attack: a run signed with an attacker-held key, or one only Mipiti vouches for |
+| **Workspace post-quantum pin** (when `--expected-workspace-pq-key`) | Auditor's out-of-band knowledge of the workspace's ML-DSA-87 companion | A run in the package (keyless, customer-signed or notarized) carries no ML-DSA-87 signature by the pinned companion over its results hash (over its PAE for a DSSE bundle), or one that does not verify | A forgery needing only a break of ECDSA, keyless runs included; a removed ML-DSA-87 signature |
 | **Predicate pins** (when `--expected-model-id` / `--expected-commit-sha`) | Bundle's signed in-toto predicate | Predicate fields don't equal the pins | Replay of an older verification run; cross-model substitution |
 
 ### What's signed vs. what's only present
 
 - **Signed by Fulcio** (provable identity): bundle DSSE payload (per-tier verification statement, including assertion specs and verdicts).
 - **Signed by platform JWKS key**: `bundle_bind_signature` (platform's attestation that this `bundle_bind_hash` came out of an authorized Mipiti instance).
-- **Signed by workspace key**: `content_integrity.signature` over `results_hash` for workspace-keyed rows (ECDSA P-256 with SHA-256 over the `sha256:<hex>` string itself), and, where the workspace has a post-quantum companion, `content_integrity.post_quantum.signature`: ML-DSA-87 over the same string.
+- **Signed by the customer's own key** (`customer_dsse` rows): the same per-tier verification statement, in `content_integrity.dsse_bundle` (ECDSA P-256 over its DSSE PAE), and, where the workspace has a post-quantum companion, ML-DSA-87 by the companion over the same PAE.
 - **Recorded in Rekor**: every Sigstore bundle (publicly auditable, immutable transparency log): its signature, hashes and certificate, not its payload. The certificate names the repository, workflow, ref, commit and run; see [What the public log shows](#attestation-sigstore).
 - **Not signed**: the package's outer JSON metadata (`generated_at`, `model.title`, etc.) — those are unsigned and forgeable. The verifier never reads pin-relevant values from outer metadata.
 
@@ -275,10 +359,12 @@ Pins are **out-of-band knowledge** the auditor brings to the verification: they'
 - `--expected-ci-identity '<SAN>'` — pin the workflow identity. SAN format: `https://github.com/Org/Repo/.github/workflows/<file>.yml@<git-ref>`. Source the value from the customer's release docs / security policy, never from the bundle itself.
 - `--ci-identity-from-env` — auto-derive from `GITHUB_WORKFLOW_REF` when running `audit` inside CI for the same workflow that generated the report.
 - `--expected-issuer` — pin the OIDC issuer. Required for self-hosted GitHub Enterprise / GitLab; auto-derived from SAN prefix for github.com / gitlab.com.
-- `--expected-workspace-key '<fp>'` — pin the workspace ECDSA key fingerprint (SHA-256 hex of DER SubjectPublicKeyInfo).
+- `--expected-workspace-key '<fp>'`: pin the customer's registered ECDSA key by its fingerprint (SHA-256 hex of DER SubjectPublicKeyInfo), what `--expected-customer-key` pins by its file. Either is enough; two that name different keys are a usage error.
 - `--expected-workspace-pq-key '<fp>'`: pin the fingerprint of the workspace's ML-DSA-87 companion (SHA-256 hex of the raw public key). With it, every run in the package must carry a verifying ML-DSA-87 signature by that companion over its results hash (over the PAE for a customer DSSE bundle), keyless runs included; a stripped one fails. The signature, not the package's unsigned workspace fields, is what ties a run to the pinned workspace.
-- `--expected-customer-key '<path-to-pubkey.pem>'` — pin the customer's public key (PEM) for the customer-keyed offline DSSE path. The verifier requires the SHA-256 fingerprint of this key's DER SubjectPublicKeyInfo to equal the key that actually signed the bundle. Source the public key from the customer out-of-band, never from the envelope. Required whenever the package carries a `customer_dsse` envelope — without it, the audit fails closed.
-- `--expected-model-id`, `--expected-commit-sha` — pin predicate fields signed inside the bundle. For `customer_dsse`, `--expected-customer-key` is the analogue of a SAN pin: it makes the predicate pins meaningful (the predicate is signed by the customer's own key), so predicate pins may be used together with it without `--expected-ci-identity`.
+- `--expected-customer-key '<path-to-pubkey.pem>'`: pin the customer's public key (PEM) for the customer-keyed offline DSSE path. The verifier requires the SHA-256 fingerprint of this key's DER SubjectPublicKeyInfo to equal the key that actually signed the bundle. Source the public key from the customer out-of-band, never from the envelope. This or `--expected-workspace-key` is required whenever the package carries a `customer_dsse` run: without the key pinned, the audit fails closed.
+- `--expected-model-id`, `--expected-commit-sha`: pin predicate fields signed inside the bundle. They need `--expected-ci-identity` or the key pinned beside them, which says whose statement counts.
+
+Once an identity is pinned, **every** run the package shows, the latest and each contributing one, must be signed by a pinned identity: a keyless run by the pinned CI identity, a run signed with the customer's key by the pinned key. A run only Mipiti vouches for fails. A package holding both kinds of run is audited with both pins.
 
 The verifier emits a "Trust contract" summary block in every audit — immediately after the verdict in the default summary, at the end of the `--full` listing — naming which pins were enforced and which were skipped, so an auditor can see at a glance what their command actually checked.
 
@@ -288,7 +374,12 @@ The verifier exits non-zero on any of:
 
 - Cryptographic check fails (bundle signature, Rekor proof, bundle-bind, content-integrity sig).
 - Identity pin set but bundle's SAN/issuer doesn't match.
-- Workspace key pin set but the recomputed fingerprint doesn't match.
+- An identity pinned and a run in the package, latest or contributing, signed by no pinned one.
+- A run's model, pipeline or results shown otherwise than its statement signs them.
+- An assertion filed as failed, or with a status a signed run in the package contradicts.
+- An identity pinned and an assertion filed as passing that no signed run in the package shows.
+- A certificate whose issuer does not host the repository it names, or that names no commit.
+- A run signed over its results alone (`key_source` `workspace`).
 - Predicate pin set but the bundle's predicate field doesn't match.
 - Bundle-bind signature present but no platform key resolvable (would be silent skip otherwise).
 - Document signature on the PDF/HTML body is missing or invalid.
@@ -305,9 +396,8 @@ Every published audit can be re-checked offline using only:
 
 - The Sigstore TUF root (cacheable; pinnable via `--sigstore-trust-config <path>`).
 - The Mipiti instance's JWKS (`/.well-known/jwks`; pinnable via `--platform-pubkey <pem>` for fully offline runs, with `--platform-pq-pubkey <key>` for its ML-DSA-87 companion).
-- The customer's workspace key fingerprint (auditor's out-of-band knowledge).
 - The customer's CI workflow identity (auditor's out-of-band knowledge).
-- For the customer-keyed offline DSSE path: the customer's public key, pinned out-of-band by the auditor via `--expected-customer-key`.
+- For runs signed with the customer's own key: that key, pinned out-of-band by the auditor as a file (`--expected-customer-key`) or a fingerprint (`--expected-workspace-key`).
 - For the certificates and proofs of analysis decisions: Apalache 0.62.4 (on Java 21) and `tlapm` 3edc73c with Z3 5.3.0, installed or in the pinned tools image, run on the texts the package carries.
 
 No live Mipiti API access is required at audit time. The verifier produces the same verdict on the same input regardless of network reachability to api.mipiti.io.
@@ -325,7 +415,7 @@ mipiti-verify run tm-abc123 \
   --customer-key-passphrase "$KEY_PASSPHRASE"   # omit for an unencrypted key
 ```
 
-`--customer-key` (env: `MIPITI_CUSTOMER_SIGNING_KEY`; passphrase env: `MIPITI_CUSTOMER_SIGNING_KEY_PASSPHRASE`) builds a standard in-toto Statement (same shape as the Sigstore path — assertion specs + verdicts in the predicate), computes the DSSE Pre-Authentication Encoding, and signs it with the customer's key. No Fulcio, no Rekor, no network at sign time. When supplied, this path is preferred over Sigstore. Combine with `--require-attestation` to fail the run if signing did not occur.
+`--customer-key` (env: `MIPITI_CUSTOMER_SIGNING_KEY`; passphrase env: `MIPITI_CUSTOMER_SIGNING_KEY_PASSPHRASE`) builds a standard in-toto Statement (same shape as the Sigstore path: assertion specs + verdicts in the predicate), computes the DSSE Pre-Authentication Encoding, and signs it with the customer's key. No Fulcio, no Rekor, no network at sign time. When supplied, this path is preferred over Sigstore. `--workspace-signing-key` (env: `MIPITI_WORKSPACE_SIGNING_KEY`) signs the same statement in the same form with the same registered key, and is used only where there is no OIDC token, or with `--signing-prefer workspace`. Combine with `--require-attestation` to fail the run if signing did not occur.
 
 **Auditor side (`mipiti-verify audit`).** Obtain the customer's public key out-of-band (release docs / security policy) and pin it:
 
@@ -335,7 +425,7 @@ mipiti-verify audit report.json \
   --expected-model-id tm-abc123        # optional predicate pins, now meaningful
 ```
 
-The verifier reconstructs the DSSE PAE from the embedded payload, checks the signature, requires the SHA-256 fingerprint of the pinned key's DER SubjectPublicKeyInfo to equal the key that actually signed the bundle (the vendor-independence gate — a swapped key fails here), and binds the Statement subject digest to the report's content hash. Entirely offline. If the package carries a `customer_dsse` envelope but `--expected-customer-key` is not supplied, the audit fails closed and says so — the embedded PEM is never silently trusted.
+The verifier reconstructs the DSSE PAE from the embedded payload, checks the signature, requires the SHA-256 fingerprint of the pinned key's DER SubjectPublicKeyInfo to equal the key that actually signed the bundle (the vendor-independence gate: a swapped key fails here), and binds the Statement subject digest to the report's content hash. Entirely offline. If the package carries a `customer_dsse` envelope and neither `--expected-customer-key` nor `--expected-workspace-key` is supplied, the audit fails closed and says so: the embedded PEM is never silently trusted.
 
 For this path the vendor-independence property holds without caveat: the auditor verifies the chain from the envelope bytes plus a fingerprint pinned **from the customer**. Mipiti is pure transport — it holds no customer private key and cannot substitute the key without failing the fingerprint gate. Revocation is out-of-band (the customer tells auditors to stop trusting a fingerprint), the same as any pinned key.
 
@@ -348,7 +438,7 @@ openssl genpkey -algorithm ML-DSA-87 -out workspace-pq.pem
 openssl pkey -in workspace-pq.pem -pubout -out workspace-pq.pub.pem
 ```
 
-Pass the private half with `--workspace-pq-signing-key` (env: `MIPITI_WORKSPACE_PQ_SIGNING_KEY`; action input `workspace-pq-signing-key`): the PEM file's path, or the PEM text itself (see "A private key held as a CI secret"). Every submission then also carries an ML-DSA-87 signature by the companion: over the results-hash string for a workspace signature, over the DSSE PAE for a customer bundle, and over the run's results-hash string (`sha256:<hex>` of the rows as submitted) for a keyless (Sigstore) run. Once a workspace registers a companion, it accepts **every** run only with that signature, keyless runs included, so a break of ECDSA alone forges no run's contents. The companion accompanies an attestation and is never one by itself: with no workspace key, customer key or OIDC token, `mipiti-verify run` refuses it.
+Pass the private half with `--workspace-pq-signing-key` (env: `MIPITI_WORKSPACE_PQ_SIGNING_KEY`; action input `workspace-pq-signing-key`): the PEM file's path, or the PEM text itself (see "A private key held as a CI secret"). Every submission then also carries an ML-DSA-87 signature by the companion: over the DSSE PAE for a run signed with the workspace's or the customer's key, and over the run's results-hash string (`sha256:<hex>` of the rows as submitted) for a keyless (Sigstore) run. Once a workspace registers a companion, it accepts **every** run only with that signature, keyless runs included, so a break of ECDSA alone forges no run's contents. The companion accompanies an attestation and is never one by itself: with no workspace key, customer key or OIDC token, `mipiti-verify run` refuses it.
 
 Sigstore still proves the CI identity of a keyless run, and that proof is classical: the public Sigstore instance certifies ECDSA P-256 keys only (its ML-DSA support is still experimental). The companion is what makes the run's contents survive a break of ECDSA.
 
@@ -458,6 +548,7 @@ jobs:
       - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
         with:
           api-key: ${{ secrets.MIPITI_API_KEY }}
+          ci-key: ${{ secrets.MIPITI_CI_KEY }}
           workspace-pq-signing-key: awskms:arn:aws:kms:<region>:<account>:key/<key-id>
 ```
 
@@ -477,6 +568,7 @@ jobs:
           GOOGLE_OAUTH_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
         with:
           api-key: ${{ secrets.MIPITI_API_KEY }}
+          ci-key: ${{ secrets.MIPITI_CI_KEY }}
           workspace-pq-signing-key: gcpkms:projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>/cryptoKeyVersions/1
 ```
 
@@ -490,6 +582,7 @@ jobs:
           VAULT_JWT_AUDIENCE: https://vault.example.com
         with:
           api-key: ${{ secrets.MIPITI_API_KEY }}
+          ci-key: ${{ secrets.MIPITI_CI_KEY }}
           workspace-pq-signing-key: vault-transit:transit/mipiti-companion
 ```
 
@@ -501,6 +594,7 @@ Every private-key option takes the PEM text itself as well as a file's path: `--
       - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
         with:
           api-key: ${{ secrets.MIPITI_API_KEY }}
+          ci-key: ${{ secrets.MIPITI_CI_KEY }}
           workspace-pq-signing-key: ${{ secrets.MIPITI_PQ_KEY }}   # the PEM text of pq-private.pem
 ```
 
@@ -524,12 +618,12 @@ Developer keys skip result submission automatically — no `--dry-run` needed.
 | `--reverify / --no-reverify` | `--reverify` | Re-verify all assertions, not just pending. Catches regressions. |
 | `--changed-files FILE` | none | Only verify assertions referencing listed files. Use `git diff --name-only HEAD~1 > changed.txt`. Test-backed assertions are always verified regardless. |
 | `--test-file-pattern REGEX` | none | Additional repository-relative paths to treat as test files (on top of the layout heuristic), for repositories whose tests live outside the conventional layouts. |
-| `--component ID` | none | Only verify assertions for controls scoped to this component. Use when a model spans multiple repos. |
+| `--component ID` | none | Only verify assertions for controls scoped to this component. Use when a model spans multiple repos. Their paths are taken from `--project-root` all the same. |
 | `--concurrency N` | 1 | Max concurrent Tier 2 LLM calls. |
 | `--dry-run` | off | Run verifiers but don't submit results. |
 | `--output` | `text` | Output format: `text`, `json`, or `github` (GitHub Actions annotations). |
 | `--tier2-provider` | none | AI provider: `openai`, `anthropic`, or `ollama`. Omit for Tier 1 only. |
-| `--tier2-model` | per provider | Model name. Defaults: `gpt-6-luna` (openai), `claude-sonnet-5-5` (anthropic), `llama3.1` (ollama). A stored verdict is re-judged when the model changes, the default included. |
+| `--tier2-model` | per provider | Model name. Defaults: `gpt-6-luna` (openai), `claude-sonnet-5-5` (anthropic), `llama3.1` (ollama). A stored verdict is re-judged when the model changes, the default included, and when it is not one your own CI reached. |
 | `--verbose` | off | Show per-assertion detail. |
 | `--repo` | auto-detected | Repository name for multi-repo setups. Auto-detected from `GITHUB_REPOSITORY` or git remote. |
 
@@ -556,6 +650,7 @@ jobs:
         with:
           # Required
           api-key: ${{ secrets.MIPITI_API_KEY }}
+          ci-key: ${{ secrets.MIPITI_CI_KEY }}
 
           # The key the code a model has not seen is reported under, so the
           # run can say which changed code no review covers. Held as a CI
@@ -617,6 +712,7 @@ steps:
   - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
     with:
       api-key: ${{ secrets.MIPITI_API_KEY }}
+      ci-key: ${{ secrets.MIPITI_CI_KEY }}
       all: true
       require-attestation: true
 ```
@@ -658,7 +754,7 @@ A `test_attested` assertion is checked against a statement your CI signed about 
 
 - *Definition.* `attest-tests` locates each test in the checkout (pytest `classname` → module → file, or the JUnit `file` attribute for other runners) and records `file` and `definition_sha256`, a hash over the definition block from its decorators to the end of its body, whitespace-normalised. A parametrized id (`test_x[case-1]`) resolves to the function; a method's hash covers the method. Each entry says what the hash covers (`definition_scope`: `symbol`, `block` or `file`) and what isolated it (`parser`); see [Languages](#languages) for how each language is cut and what the fallback can and cannot tell apart. A test that cannot be located carries neither field. The `test_attested` result reports the hash as `evidence_hash`, so a tier-2 acceptance is bound to the definition it was given, and a changed definition is re-judged rather than carried forward.
 - *Reach.* `attest-tests --coverage <report>` reads a coverage report (coverage.py JSON, LCOV, Cobertura XML, JaCoCo XML, or a directory of one report per test; see [Languages](#languages)) and records, per test, `reached: [{file, lines}]` when the report attributes lines to that test, or `suite_reached` when it only says what the whole run executed. When the assertion names a `mechanism`, the result reports `reached: true|false`: whether the test executed a line of that mechanism's definition. An empty `reached` is a fact (the run had coverage and the test touched nothing); `suite_reached` and a run without `--coverage` leave it unknown.
-- *Dependence.* `mipiti-verify attest-dependence` runs each `(test, mechanism)` pair once with the mechanism disabled and signs the outcome into a second attestation with `predicate.kind = "dependence"`. The result reports `depends: true|false`: a test that fails without the mechanism depends on it; one that still passes does not. **This command runs tests.** It is opt-in and lives with your tests, next to `attest-tests`, in a step holding no Mipiti or provider key (see [Dependence and reach in a job of their own](#dependence-and-reach-in-a-job-of-their-own)); `run` still executes nothing. Pairs come from `--pair <test>=<file>::<symbol>` (repeatable) or `--from-model <id>` (every `test_attested` assertion of the model that names a `mechanism`, fetched with the same credentials `run` uses). How the mechanism is disabled depends on the runner (see [Runners](#runners)): a pytest plugin stubs a Python symbol at import time (the module is imported at pytest configuration time, so nominate mechanisms in modules that are safe to import); jest, vitest and mocha load a setup file that mocks the module and replaces the export with a function that throws; every other language has the definition's body replaced in the source by one that aborts, compile-checked first and restored byte-for-byte afterwards. The fact is defined identically everywhere: the test's outcome is anything but `passed` with the mechanism disabled *and* the mutated tree compiled. A mutated tree that does not compile, a file with uncommitted changes, a runner that selected no test, or a mechanism that cannot be disabled records `status: error` with a `reason`, which the verifier reads as unknown, never as an outcome. Two clocks bound the command: `--timeout` per pair (default 300s) and `--total-timeout` for the whole run (default 1800s, also `MIPITI_DEPENDENCE_TOTAL_TIMEOUT`). A pair that would start after the total budget is spent is recorded as not run (`status: error` with a `reason`), so the attestation still names every requested pair.
+- *Dependence.* `mipiti-verify attest-dependence` runs each `(test, mechanism)` pair once with the mechanism disabled and signs the outcome into a second attestation with `predicate.kind = "dependence"`. The result reports `depends: true|false`: a test that fails without the mechanism depends on it; one that still passes does not. **This command runs tests.** It is opt-in and lives with your tests, next to `attest-tests`, in a step holding no Mipiti or provider key (see [Dependence and reach in a job of their own](#dependence-and-reach-in-a-job-of-their-own)); `run` still executes nothing. Pairs come from `--pair <test>=<file>::<symbol>` (repeatable) or `--pairs-from <file>` (every approved `test_attested` assertion of a model that names a `mechanism`, as `mipiti-verify fetch-pairs <id>` wrote them in a job of its own). How the mechanism is disabled depends on the runner (see [Runners](#runners)): a pytest plugin stubs a Python symbol at import time (the module is imported at pytest configuration time, so nominate mechanisms in modules that are safe to import); jest, vitest and mocha load a setup file that mocks the module and replaces the export with a function that throws; every other language has the definition's body replaced in the source by one that aborts, compile-checked first and restored byte-for-byte afterwards. The fact is defined identically everywhere: the test's outcome is anything but `passed` with the mechanism disabled *and* the mutated tree compiled. A mutated tree that does not compile, a file with uncommitted changes, a runner that selected no test, or a mechanism that cannot be disabled records `status: error` with a `reason`, which the verifier reads as unknown, never as an outcome. Two clocks bound the command: `--timeout` per pair (default 300s) and `--total-timeout` for the whole run (default 1800s, also `MIPITI_DEPENDENCE_TOTAL_TIMEOUT`). A pair that would start after the total budget is spent is recorded as not run (`status: error` with a `reason`), so the attestation still names every requested pair.
 - *Reach, per test, for any runner.* `mipiti-verify attest-reach` runs each nominated test **alone** under the language's coverage tool through the same runner adapter and signs the lines it executed in the mechanism's file into a third attestation with `predicate.kind = "reach"`, in the same per-test `reached: [{file, lines}]` shape `attest-tests --coverage` records. Running one test at a time is what makes it a claim about that test rather than the suite, which is why an aggregate report never yields `reached` on its own. Only the mechanism's file is recorded. Same pair sources, same two clocks, same signing as `attest-dependence`; a runner whose coverage tool is missing or produced no report records `status: error` with the `reason`. **Per-test reach requires running a test alone.** For a harness that cannot, `attest-reach --suite-cmd "<command>" --coverage-file <report>` runs the suite once under coverage and records, per nominated test, what the *suite* reached in its mechanism's file as `suite_reached`, with `predicate.reach_scope = "suite"`. That is information, not the fact: per-test reach is undefined for such a harness, so a suite-scope record never yields `reached`; the verifier reports `reached mechanism: unknown (suite-level coverage only)`. `attest-reach` without `--suite-cmd` (per test, through the adapter or `--run-cmd` with `{test}`) is what establishes the fact.
 
 **The `mechanism` param.** A `test_attested` assertion may name the mechanism the test is meant to exercise as `mechanism: "<file>::<symbol>"` (`Class.method` for a method; `<kind>:<name>` to name the kind outright, e.g. `rtl/alu.sv::module:alu` or `rtl/fsm.sv::always:seq_logic`). It is what reach and dependence are computed against, and what the tier-2 reviewer is shown next to the test.
@@ -689,6 +785,7 @@ Coverage formats accepted by `--coverage`: coverage.py JSON (`coverage json`; wi
       - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
         with:
           api-key: ${{ secrets.MIPITI_API_KEY }}
+          ci-key: ${{ secrets.MIPITI_CI_KEY }}
           junit-report: report.xml
           coverage-report: coverage.json
 ```
@@ -697,24 +794,51 @@ Coverage formats accepted by `--coverage`: coverage.py JSON (`coverage json`; wi
 
 `attest-dependence` and `attest-reach` run your tests, so the action does not run them: its step holds the Mipiti API key, the tier-2 provider key and any signing key it is given, and a test, or anything the test imports, can read its own process's environment or print it into the log. Setting `dependence-pairs` or `reach-pairs` fails the step and says so. Run the two commands with the CLI where none of those keys is, and the action reads what they signed:
 
-- **In a job of their own** (recommended). Within one job, a process a test starts can outlive its step and share the runner with the later step that holds the keys; another job runs on a fresh runner. The test job needs `id-token: write` to sign keylessly, and no secret. It uploads `.mipiti/attestations/` and the verify job downloads it into its checkout: an attestation names the workflow and commit it was signed under, so the verify job, in the same workflow run at the same commit, accepts it (see "Tests and verification in separate jobs" above).
+- **In a job of their own** (recommended). Within one job, a process a test starts can outlive its step and share the runner with the later step that holds the keys; another job runs on a fresh runner. The test job needs `id-token: write` to sign keylessly, and one secret, `MIPITI_CI_KEY`, to read the paths of fetched pairs. It uploads `.mipiti/attestations/` and the verify job downloads it into its checkout: an attestation names the workflow and commit it was signed under, so the verify job, in the same workflow run at the same commit, accepts it (see "Tests and verification in separate jobs" above).
 - **In an earlier step of the same job.** The keys are then in no test's process, which stops a test reading or printing them; it does not stop a process the test step leaves running.
+
+Both commands, and `attest-construction`, refuse to start in a step whose environment holds a Mipiti key (`MIPITI_API_KEY`, a machine's key, the seen key, a key a run is signed with), and what they start is not handed the two they may hold: the attestations' own signing key and `MIPITI_CI_KEY`. The pairs a model names are therefore fetched first, by `mipiti-verify fetch-pairs MODEL_ID` in a job that holds the API key and runs nothing, and passed on as a file. The file holds each assertion as Mipiti holds it: paths encrypted, test and symbol names and the description in the clear, so anyone who can download the workflow's artifacts can read those. The job that runs the tests checks each approval against `.mipiti/approvers` itself, so an altered file can name no test your side did not approve. A repository that names its pairs with `--pair` needs no `pairs` job.
+
+What stays open: a job that signs keylessly lets its tests sign as that workflow too, so a malicious test could sign a false result. It could also read `MIPITI_CI_KEY` from the command that started it, which opens paths it can list for itself and approves nothing. No other Mipiti key is where it could be read.
 
 ```yaml
 jobs:
-  test:
+  pairs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write          # signs the attestations keylessly; this job holds no secret
     steps:
       - uses: actions/checkout@<pinned-sha> # vX.Y.Z
+      - run: pip install mipiti-verify
+      - run: mipiti-verify fetch-pairs MODEL_ID   # runs nothing of the project's
+        env:
+          MIPITI_API_KEY: ${{ secrets.MIPITI_API_KEY }}
+      - uses: actions/upload-artifact@<pinned-sha> # vX.Y.Z
+        with:
+          name: mipiti-pairs
+          path: .mipiti/test-pairs.json
+          include-hidden-files: true   # the directory's name begins with a dot
+
+  test:
+    needs: pairs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write          # signs the attestations keylessly
+    steps:
+      - uses: actions/checkout@<pinned-sha> # vX.Y.Z
+      - uses: actions/download-artifact@<pinned-sha> # vX.Y.Z
+        with:
+          name: mipiti-pairs
+          path: .mipiti/
       - run: pip install mipiti-verify   # and your project's test dependencies
       - run: pytest --junitxml=report.xml
       - run: |
           mipiti-verify attest-tests --junit report.xml
-          mipiti-verify attest-dependence --pair tests/test_auth.py::test_token_required=app/auth.py::require_token
-          mipiti-verify attest-reach --pair tests/test_auth.py::test_token_required=app/auth.py::require_token
+          mipiti-verify attest-dependence --pairs-from .mipiti/test-pairs.json
+          mipiti-verify attest-reach --pairs-from .mipiti/test-pairs.json
+        env:
+          MIPITI_CI_KEY: ${{ secrets.MIPITI_CI_KEY }}   # reads the paths; handed to no test
       - uses: actions/upload-artifact@<pinned-sha> # vX.Y.Z
         with:
           name: mipiti-attestations
@@ -736,6 +860,7 @@ jobs:
       - uses: Mipiti/mipiti-verify@<pinned-sha> # vX.Y.Z
         with:
           api-key: ${{ secrets.MIPITI_API_KEY }}
+          ci-key: ${{ secrets.MIPITI_CI_KEY }}
           all: true
           tier2-provider: openai
           tier2-api-key: ${{ secrets.OPENAI_API_KEY }}
@@ -927,6 +1052,7 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 | `tier2-provider` | No | `""` | AI provider: `openai`, `anthropic`, or `ollama` |
 | `tier2-model` | No | `""` | Model name; empty for the provider's default (`gpt-6-luna`, `claude-sonnet-5-5`, `llama3.1`) |
 | `tier2-api-key` | No | `""` | Provider API key (OpenAI or Anthropic) |
+| `ci-key` | No | `""` | CI's key to the repository's encrypted paths, held as a CI secret (see [Setting a repository up](#setting-a-repository-up)). Without it no check that names a file can run |
 | `project-root` | No | `"."` | Project root directory |
 | `reverify` | No | `true` | Re-verify all assertions, not just pending. Catches regressions. |
 | `dry-run` | No | `false` | Run verifiers but don't submit results |
@@ -934,7 +1060,7 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 | `base-url` | No | `https://api.mipiti.io` | API base URL |
 | `sigstore-tuf-url` | No | `""` | Custom Sigstore TUF root URL for private deployments (default public `sigstore.dev`) |
 | `sigstore-trust-config` | No | `""` | Path to a pre-downloaded Sigstore ClientTrustConfig JSON for fully air-gapped CI (skips all TUF fetches) |
-| `workspace-signing-key` | No | `""` | PEM ECDSA P-256 private key for workspace-attested submission, its text (a secret as held) or a file's path. Used when no OIDC token is available (Jenkins, Buildkite, self-managed GitLab without ID tokens) or when `signing-prefer=workspace` |
+| `workspace-signing-key` | No | `""` | The workspace's PEM ECDSA P-256 private key, its text (a secret as held) or a file's path: it signs the run's statement offline. Used when no OIDC token is available (Jenkins, Buildkite, self-managed GitLab without ID tokens) or when `signing-prefer=workspace` |
 | `workspace-pq-signing-key` | No | `""` | The workspace's post-quantum companion, a PEM ML-DSA-87 private key (its text or a file's path), or a key held in a key service (`awskms:`, `gcpkms:`, `vault-transit:`; see "Holding the companion in a key service"): every attested submission (workspace key, customer key or keyless) also carries an ML-DSA-87 signature by it |
 | `signing-prefer` | No | `sigstore` | When both an OIDC token and a workspace key are available, prefer this signer (`sigstore` or `workspace`) |
 | `require-attestation` | No | `false` | Fail the run when no attestation is produced. Default behaviour is to log a warning and submit unsigned when both Sigstore and workspace-ECDSA signing are unavailable; set to `true` for security-sensitive CI gates that should fail-close on missing attestation |

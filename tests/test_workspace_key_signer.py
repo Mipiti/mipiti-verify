@@ -1,10 +1,11 @@
-"""Tests for the workspace-ECDSA signer: what it signs is the results hash
-string of the rows submitted, under ECDSA P-256 with SHA-256, the one form
-the platform, an auditor and a client signing by hand all read."""
+"""Tests for the workspace-ECDSA signer: what it signs is the run's whole
+statement, the one every signing method signs, under ECDSA P-256 with
+SHA-256."""
 
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -12,8 +13,9 @@ from pathlib import Path
 import pytest
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa, utils
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
+from mipiti_verify.customer_dsse_signer import compute_pae, sign_verification_statement
 from mipiti_verify.workspace_key_signer import (
     WorkspaceKeySigner,
     canonical_results_text,
@@ -46,38 +48,43 @@ def test_results_hash_is_sha256_of_the_canonical_rows() -> None:
     assert "\\u00e9" in canonical_results_text(ROWS)
 
 
-def test_the_signature_is_ecdsa_sha256_over_the_hash_string(tmp_path: Path) -> None:
+RUN = {"model_id": "m1", "tier": 1, "content_hash": "sha256:" + "ab" * 32,
+       "pipeline": {"provider": "jenkins", "commit_sha": "c" * 40},
+       "assertions": [{"id": "a1"}, {"id": "a2"}], "results": ROWS}
+
+
+def test_what_is_signed_is_the_statement_the_customer_key_signs(tmp_path: Path) -> None:
+    """One statement whichever option names the key: its bytes, the message
+    the signature covers, and the bundle's fields."""
     key, path = _key_and_path(tmp_path)
-    h = results_hash(ROWS)
-    signature_b64, signed_hash = WorkspaceKeySigner(path).sign(h)
-    assert signed_hash == h
-    key.public_key().verify(base64.b64decode(signature_b64), h.encode("utf-8"),
+    ours = json.loads(WorkspaceKeySigner(path).sign_run(**RUN))
+    theirs = json.loads(sign_verification_statement(**RUN, key_path=path))
+    assert set(ours) == set(theirs)
+    payload = base64.b64decode(ours["payload"])
+    assert _statement(payload) == _statement(base64.b64decode(theirs["payload"]))
+    key.public_key().verify(base64.b64decode(ours["signature"]), compute_pae(payload),
                             ec.ECDSA(hashes.SHA256()))
 
 
-def test_the_signature_is_not_over_the_digest_bytes(tmp_path: Path) -> None:
-    """The earlier forms (a signature over the digest's bytes, hashed or
-    prehashed) are what neither the platform nor an auditor reads."""
+def _statement(payload: bytes) -> dict:
+    """A statement with its packed rows opened: the packing is dated."""
+    said = json.loads(payload)
+    said["predicate"]["compressed_payload"] = json.loads(gzip.decompress(
+        base64.b64decode(said["predicate"]["compressed_payload"])))
+    return said
+
+
+@pytest.mark.parametrize("change", [
+    {"model_id": "m2"}, {"tier": 2}, {"content_hash": "sha256:" + "cd" * 32},
+    {"pipeline": {"provider": "jenkins", "commit_sha": "d" * 40}},
+    {"assertions": [{"id": "a1"}]}, {"results": ROWS[:1]}])
+def test_the_signature_holds_for_that_run_alone(tmp_path: Path, change: dict) -> None:
     key, path = _key_and_path(tmp_path)
-    h = results_hash(ROWS)
-    signature = base64.b64decode(WorkspaceKeySigner(path).sign(h)[0])
-    digest = bytes.fromhex(h[len("sha256:"):])
+    signer = WorkspaceKeySigner(path)
+    signature = base64.b64decode(json.loads(signer.sign_run(**RUN))["signature"])
+    other = base64.b64decode(json.loads(signer.sign_run(**{**RUN, **change}))["payload"])
     with pytest.raises(InvalidSignature):
-        key.public_key().verify(signature, digest, ec.ECDSA(hashes.SHA256()))
-    with pytest.raises(InvalidSignature):
-        key.public_key().verify(signature, digest, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
-
-
-@pytest.mark.parametrize("bad", [
-    "ab" * 32,                       # bare hex, the earlier wire form
-    "sha256:deadbeef",               # wrong length
-    "sha256:" + "AB" * 32,           # uppercase
-    "sha512:" + "ab" * 32,
-])
-def test_anything_but_a_results_hash_is_refused(tmp_path: Path, bad: str) -> None:
-    _key, path = _key_and_path(tmp_path)
-    with pytest.raises(ValueError, match="results hash"):
-        WorkspaceKeySigner(path).sign(bad)
+        key.public_key().verify(signature, compute_pae(other), ec.ECDSA(hashes.SHA256()))
 
 
 def test_missing_file_raises_value_error(tmp_path: Path) -> None:

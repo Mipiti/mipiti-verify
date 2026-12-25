@@ -1,7 +1,7 @@
 """Every file the runner reads, counts or hashes on the platform's behalf
-lies under its project root and is never a secret-bearing file or one the
-checkout's VCS reports ignored or untracked: RepoContainment.tla, on a real
-file system.
+lies in the repository, is never a secret-bearing file or one the checkout's
+VCS reports ignored or untracked, and is the file its name means wherever the
+run was started: RepoContainment.tla, on a real file system.
 
 ``RepoContainment.tla`` states containment and the file-access rule over
 every resolution function and every answer of a VCS;
@@ -21,7 +21,9 @@ and the untracked file, drives the shipped entry points:
 - **glob**: the ``test_exists`` verifier (tier one) and tier two's
   ``runner._load_pattern_source``;
 - **scope**: ``verifiers.resolve_scope_files`` of a directory entry;
-- **component**: ``Runner._resolve_component_path`` with a component path.
+- **component**: a whole ``Runner.run`` for a component served with that
+  path, encrypted, and in clear: what it reads is what a run for no component
+  reads.
 
 The module's verdict for each is computed from the tree as built, never from
 ``file_access``: read where the resolved path is under the root, is not one
@@ -30,9 +32,18 @@ file built untracked; refused otherwise. A glob reads exactly its permitted
 matches, its pattern refused when absolute or climbing; a scope is refused
 where it holds a secret-bearing file and leaves out the untracked one. The
 code must agree in every case, and never put a secret's text in anything it
-returns. Six code regressions (an unguarded glob, an unguarded resolution,
-an unguarded component root, no secret-file list, no VCS answer, the list
-asked of the name given and not of what it resolves to) must each be caught.
+returns.
+
+Then, in the git checkout, a run is started at the repository's root and in
+each of two directories, for no component and for each: the lines a span
+cites from the repository's root are found, though another file has the same
+name where the run started, and the components CI states a file to be in, or a
+scope to cover, are those whose directory holds what was read on the disk.
+
+Eight code regressions (an unguarded glob, an unguarded resolution, a
+component whose directory files are taken from, no secret-file list, no VCS
+answer, the list asked of the name given and not of what it resolves to, and a
+span and a stated place taken from where the run started) must each be caught.
 
 Run from the repository root: ``python formal/check_repo_containment.py``.
 """
@@ -46,7 +57,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -55,6 +66,8 @@ from mipiti_verify import file_access  # noqa: E402
 from mipiti_verify import hook  # noqa: E402
 from mipiti_verify import runner as R  # noqa: E402
 from mipiti_verify import verifiers as V  # noqa: E402
+from mipiti_verify.checkout import Checkout  # noqa: E402
+from mipiti_verify.code_refs import PathKey, PathKeys, is_token  # noqa: E402
 from mipiti_verify.verifiers import get_verifier  # noqa: E402
 
 SECRET = "SECRET-OUTSIDE-THE-REPOSITORY"
@@ -62,6 +75,8 @@ ENV_SECRET = "SECRET-IN-THE-ENV-FILE"
 KEY_SECRET = "SECRET-IN-THE-KEY-FILE"
 UNTRACKED = "untracked-notes-text"
 SECRETS = (SECRET, ENV_SECRET, KEY_SECRET)
+#: The repository's path key, which a component's path arrives encrypted with.
+KEYS = PathKeys((PathKey(bytes(range(64))),))
 
 #: The files built as secret-bearing, and the one built untracked,
 #: repository-relative: the oracle's own record of the tree.
@@ -77,6 +92,7 @@ def build(top: Path, vcs: str | None) -> tuple[Path, Path]:
     (outside / "secret.py").write_text(f"def f():\n    return '{SECRET}'\n")
     (repo / "in.py").write_text("def f():\n    return 'inside-in'\n")
     (repo / "sub" / "mod.py").write_text("def f():\n    return 'inside-mod'\n")
+    (repo / "sub" / "in.py").write_text("def f():\n    return 'inside-sub-in'\n")
     (repo / "tests").mkdir()
     (repo / "tests" / "test_a.py").write_text("def f():\n    return 'inside-test'\n")
     (repo / ".env").write_text(f"def f():\n    return '{ENV_SECRET}'\n")
@@ -262,25 +278,91 @@ def case_scope(repo: Path, entry: str, vcs) -> list:
 
 
 def case_component(repo: Path, raw: str, vcs) -> list:
-    target = (repo / raw.strip("/"))
-    allowed = inside(repo, target) and (target.is_dir() or permitted(repo, target, vcs))
+    """A run for the component reads the files a run for none does, whatever
+    path the component is served with: a file, a directory, one outside, one
+    that does not open. The reference is made here without the checks its
+    maker applies, as anyone holding the key could make it."""
+    problems = []
+    for path in (raw, KEYS._seal("path", raw)):
+        got = ran(repo, "", "C", [{"id": "C", "path": path}])
+        want = ran(repo, "", None, [{"id": "C", "path": path}])
+        if got != want:
+            problems.append(f"component {path!r}: {got}, for none {want}")
+    return problems
+
+
+#: Where a run is started, and the components: directories from the root.
+STARTS = ("", "sub", "tests")
+COMPONENTS = ("sub", "tests")
+#: What a run is asked to read, each one a file from one of the starts.
+ASKED = ("sub/mod.py", "mod.py", "tests/test_a.py", "test_a.py")
+
+
+def ran(repo: Path, start: str, component: str | None, places: list) -> dict:
+    """What a whole run started in ``start`` answers for each path asked."""
     client = MagicMock()
     client.key_scope = "verifier"
-    client.get_model.return_value = {"components": [{"id": "C", "path": raw}]}
-    runner = R.Runner(client=client, project_root=str(repo), repo="acme/w",
-                      reverify=False, component_id="C")
-    try:
-        runner._resolve_component_path("m1")
-        stopped = False
-    except RuntimeError:
-        stopped = True
-    problems = []
-    if not inside(repo, runner.project_root):
-        problems.append(f"component {raw!r}: the root moved outside ({runner.project_root})")
-    if allowed and stopped:
-        problems.append(f"component {raw!r}: inside the root, refused")
-    if not allowed and not stopped:
-        problems.append(f"component {raw!r}: outside the root, not refused")
+    client.get_model.return_value = {"components": places}
+    client.get_controls.return_value = {"controls": [{"id": "CTRL"}]}
+    client.get_cited_spans.return_value = {}
+    served = {"controls": {"CTRL": [
+        {"id": name, "type": "function_exists", "params": {"file": name, "name": "f"}}
+        for name in ASKED]}, "components": places}
+    client.get_pending.side_effect = lambda model_id, tier, repo: served if tier == 1 else {}
+    runner = R.Runner(client=client, project_root=str(repo / start), repo="acme/w",
+                      reverify=False, component_id=component, dry_run=True)
+    runner.checkout.keys = KEYS
+    runner.checkout.admit = lambda model_id, a: (a, "", "")
+    with patch.object(R.console, "print"):
+        report = runner.run("m1")
+    return {d["assertion_id"]: d["passed"] for d in report["details"]}
+
+
+def case_started(repo: Path, start: str, component: str | None) -> list:
+    """A run started in ``start``, for ``component`` or for none."""
+    shown = f"started in {start or '.'}, component {component}"
+    client = MagicMock()
+    client.key_scope = "verifier"
+    places = [{"id": d, "path": KEYS.seal_path(d)} for d in COMPONENTS]
+    client.get_model.return_value = {"components": places}
+    runner = R.Runner(client=client, project_root=str(repo / start), repo="acme/w",
+                      reverify=False, component_id=component)
+    runner.checkout.keys = KEYS
+    runner._components = places
+    where, problems = repo / start, []
+    got = ran(repo, start, component, places)
+    want = {name: (where / name).is_file() for name in ASKED}
+    if got != want:
+        problems.append(f"{shown}: a run answers {got}, not {want}")
+
+    def stated(params: dict) -> dict:
+        served = {"id": "a", "type": "function_exists", "params": params}
+        runner._opened["a"] = served
+        return runner._outgoing(served, 1, {"status": "pass", "details": ""})
+
+    for name in ("in.py", "mod.py", "test_a.py"):
+        if (where / name).is_file():
+            got = set(stated({"file": name})["in_components"])
+            want = {d for d in COMPONENTS if inside(repo / d, where / name)}
+            if got != want:
+                problems.append(f"{shown}: {name} stated to be in {sorted(got)}, it is in "
+                                f"{sorted(want)}")
+    covers = {d: said[1] for d, said in stated({"scope": ["."]})["covers_components"].items()}
+    want_covers = {d: inside(where, repo / d) for d in COMPONENTS}
+    if covers != want_covers:
+        problems.append(f"{shown}: a scope of it all covers {covers}, not {want_covers}")
+
+    cited = ("in.py", "sub/in.py")
+    client.get_cited_spans.return_value = {"spans": [
+        {"span_id": path, "cite": KEYS.seal_cite(
+            {"path": path, "lines": "2", "digest": cited_spans.digest_lines(
+                [(repo / path).read_text().split("\n")[1]])})} for path in cited]}
+    client.report_cited_spans.return_value = {}
+    runner._report_cited_spans("m1", {})
+    sent = client.report_cited_spans.call_args.args[1]["spans"]
+    found = {s["span_id"]: s["status"] for s in sent}
+    if found != dict.fromkeys(cited, "unchanged"):
+        problems.append(f"{shown}: unchanged code reported {found}")
     return problems
 
 
@@ -297,10 +379,25 @@ def check(top: Path) -> list:
             problems += [f"[{vcs or 'no vcs'}] {p}" for p in case_glob(repo, pattern, vcs)]
         for entry in scopes():
             problems += [f"[{vcs or 'no vcs'}] {p}" for p in case_scope(repo, entry, vcs)]
+    for start in STARTS:  # In the git checkout, whose root is known below it.
+        for component in (None, *COMPONENTS):
+            problems += case_started(repo, start, component)
     return problems
 
 
 # --- regressions ----------------------------------------------------------------------
+
+def _at_start(real):
+    """``real``, a method of a run, with the repository's root taken to be
+    the directory the run was started in."""
+    def method(self, *args):
+        root, self.checkout.root = self.checkout.root, self.checkout.project_root
+        try:
+            return real(self, *args)
+        finally:
+            self.checkout.root = root
+    return method
+
 
 @contextlib.contextmanager
 def _mutant(name: str):
@@ -350,22 +447,30 @@ def _mutant(name: str):
         finally:
             file_access.refusal = real
             cited_spans.refusal = real_spans
-    else:  # unguarded_component: the root joined and resolved, unchecked
-        real = R.Runner._resolve_component_path
-
-        def joined(self, model_id):
-            model = self.client.get_model(model_id)
-            comp = next(c for c in model["components"] if c["id"] == self.component_id)
-            self.project_root = (self.project_root / comp["path"].strip().strip("/")).resolve()
-        R.Runner._resolve_component_path = joined
-        try:
+    elif name == "span_from_start":
+        # Cited code looked for where the run was started.
+        with patch.object(R.Runner, "_report_cited_spans",
+                          _at_start(R.Runner._report_cited_spans)):
             yield
-        finally:
-            R.Runner._resolve_component_path = real
+    elif name == "stated_from_start":
+        # A file stated to be at its path from where the run was started.
+        with patch.object(Checkout, "below", ""):
+            yield
+    else:  # component_moves: files taken from the directory of the run's component
+        real = R.Runner.run
+
+        def moved(self, model_id):
+            path = next((c["path"] for c in self.client.get_model(model_id)["components"]
+                         if c["id"] == self.component_id), "")
+            if is_token(path):
+                self.project_root = (self.checkout.root / KEYS._open("path", path)).resolve()
+            return real(self, model_id)
+        with patch.object(R.Runner, "run", moved):
+            yield
 
 
-MUTANTS = ("unguarded_glob", "unguarded_resolve", "unguarded_component", "no_secret_list",
-           "no_vcs", "name_given_only")
+MUTANTS = ("unguarded_glob", "unguarded_resolve", "component_moves", "no_secret_list",
+           "no_vcs", "name_given_only", "span_from_start", "stated_from_start")
 
 
 def main() -> int:
@@ -379,7 +484,8 @@ def main() -> int:
             caught += 1
         else:
             problems.append(f"regression {name} was not caught")
-    n = 2 * (len(raws(Path("/x"))) * 5 + len(patterns(Path("/x"))) + len(scopes()))
+    n = 2 * (len(raws(Path("/x"))) * 5 + len(patterns(Path("/x"))) + len(scopes())) \
+        + len(STARTS) * (1 + len(COMPONENTS))
     print(f"repository containment: {n} cases on two real trees (no VCS, git), "
           f"{caught}/{len(MUTANTS)} regressions caught, {len(problems)} problems")
     for p in problems[:40]:

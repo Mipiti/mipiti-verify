@@ -128,6 +128,8 @@ def package_json(project_root: Path) -> Path:
 # one that wants a variable sets it explicitly and still wins, because
 # monkeypatch.setenv in the test body runs after this fixture.
 _AMBIENT_CI_ENV = (
+    # which CI this is, which decides the variables the commit is read from
+    "GITHUB_ACTIONS", "GITLAB_CI",
     # commit under verification
     "GITHUB_SHA", "CI_COMMIT_SHA", "CIRCLE_SHA1", "BUILDKITE_COMMIT",
     # workload identity for keyless signing
@@ -142,6 +144,14 @@ def _no_ambient_ci_env(monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
 
+# A served value is folded at the terminal's width, so a phrase a test looks for
+# could be split wherever a temporary path happens to end. Every test has a wide
+# terminal; one about folding sets the width it is about.
+@pytest.fixture(autouse=True)
+def _wide_terminal(monkeypatch):
+    monkeypatch.setenv("COLUMNS", "1000")
+
+
 # The command line refuses a classically signed artifact unless told
 # otherwise, and most fixtures here are signed with ECDSA alone because they
 # test something else. Every test runs as with --allow-classical; a test of
@@ -153,6 +163,26 @@ def _classical_fixtures_allowed(monkeypatch):
     from mipiti_verify.cli import REQUIRE_PQ_ENVVAR
     monkeypatch.setenv(REQUIRE_PQ_ENVVAR, "0")
     monkeypatch.setitem(post_quantum.REQUIRE, "on", False)
+
+
+# A run verifies only what a listed key approved, with its references
+# encrypted. Most fixtures here serve plain assertions because they test
+# something else: for them a repository's key is fixed and every assertion
+# reads as approved, opened as it is served. A test of the real rule asks for
+# `real_checkout`, which the fixture below leaves alone.
+@pytest.fixture(autouse=True)
+def _plain_fixtures_admitted(request, monkeypatch):
+    if "real_checkout" in request.fixturenames:
+        return
+    from mipiti_verify.checkout import Checkout
+    from mipiti_verify.code_refs import PathKey, PathKeys
+    monkeypatch.setattr(Checkout, "keys", PathKeys((PathKey(bytes(range(64))),)))
+    monkeypatch.setattr(Checkout, "admit", lambda self, model_id, served: (served, "", ""))
+
+
+@pytest.fixture
+def real_checkout():
+    """The rule as a user's run applies it."""
 
 
 @pytest.fixture

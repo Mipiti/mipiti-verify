@@ -23,9 +23,15 @@ present.
   abstracted as oracles. Invariants `I1`–`I14` encode the security
   properties of the **legacy** `results_hash`-scoped inline signature
   path.
-- `audit_main_*.cfg` / `audit_bundle_bind.cfg` — TLC configs for the
-  6-way compositional split of the legacy path (see
+- `audit_main_<key source>.cfg` / `audit_bind_<key source>.cfg`: TLC
+  configs for the compositional split of the legacy path (see
   `COMPOSITION.md`).
+- `audit_main_shown.cfg`: TLC config for what the package shows of its
+  runs (`shown`): a contributing run beside the latest, each signed one of
+  the ways a run can be, shown as it was signed or not, under a
+  certificate that names its repository's own host and commit or not.
+  Checks `ConfigShownInvariants` (V13..V17); CI also drops each guard in
+  turn and requires its property to be violated.
 - `audit_main_orphan_results_blocked.cfg` /
   `audit_main_orphan_results_allowed.cfg` /
   `audit_main_model_only.cfg` /
@@ -72,33 +78,35 @@ present.
     auditor allowed it and nothing pairs or names a companion
     (`ClassicalOnlyWhenAllowed`).
   - a package (`Spec_package`): a latest run and a contributing run, each
-    keyless, workspace-signed or a customer DSSE bundle, as the audit
-    command accepts it (`PackageAccept`), under every auditor setting:
-    the platform key set's pairing, the workspace pin
-    (`--expected-workspace-pq-key`), the requirement, the customer's DSSE
-    key (`--expected-customer-key`). Each row's own check (a DSSE row's
-    bundle against the pinned customer key, then the row's post-quantum
-    check, paired by the platform's key set or, for a workspace-signed
-    row, by the pin) composes with the pin on every row. Properties:
+    keyless or a DSSE bundle signed with the customer's own key, as the
+    audit command accepts it (`PackageAccept`), under every auditor
+    setting: the platform key set's pairing, the companion's pin
+    (`--expected-workspace-pq-key`), the requirement, the customer's key
+    (`--expected-customer-key` or `--expected-workspace-key`). Each row's
+    own check (a DSSE row's bundle against the pinned customer key, then
+    the row's post-quantum check, paired by the platform's key set or,
+    for a DSSE row, by the pin) composes with the pin on every row.
+    Properties: with the customer's key pinned every row of an accepted
+    package is signed with it (`PinnedKeyOnEveryRow`);
     under the pin every row of an accepted package carries the pinned
     companion's signature over its own results hash or bundle PAE
     (`PinEveryRow`); with the requirement on every row carries the
     genuine companion's (`PackageRequireMeansCompanion`); a DSSE row,
     latest or contributing, is accepted only with its ECDSA signature
     verified against the pinned customer key (`DsseRowVerified`); a
-    package of genuine workspace-signed and DSSE runs is accepted under
-    the pin whatever the requirement, with no platform key set
-    (`GenuinePinnedAccepted`, the completeness that catches the pin not
-    pairing a workspace-signed row, an over-refusal no safety property
-    sees); the verdict reads nothing the package says of its workspace
+    package of genuine DSSE runs is accepted under both pins whatever the
+    requirement, with no platform key set (`GenuinePinnedAccepted`, the
+    completeness that catches the pin not pairing a DSSE row, an
+    over-refusal no safety property sees); the verdict reads nothing the package says of its workspace
     (`PinReadsNoMetadata`).
 - `AuditPostQuantumProofs.tla` — the TLAPS proof of every property above
-  for the shipped verifier (106 obligations).
+  for the shipped verifier (107 obligations).
 - `audit_pq_artifact.cfg` / `audit_pq_package.cfg` — TLC configs (4,320
-  and 331,776 states, seconds each). CI runs each, then each mutant
+  and 186,624 states, seconds each). CI runs each, then each mutant
   against the property its guard keeps (`pairing_ignored`,
   `require_ignored`, `require_unanchored`; `pin_latest_only`,
-  `pin_reads_metadata`, `pin_not_paired`, `contrib_dsse_unchecked`),
+  `pin_reads_metadata`, `pin_not_paired`, `contrib_dsse_unchecked`,
+  `key_pin_not_everywhere`),
   each of which must be violated, and each witness, which must be
   reached.
 - `check_post_quantum.py` — conformance: with real ML-DSA-87 keys it
@@ -161,8 +169,8 @@ file. The TLA+ spec exists as documentation of the
 invariants and as a separate, mechanically-checkable artefact.
 
 The BFS has a post-quantum dimension (`test_post_quantum_bfs_*`): a
-package with a latest run and a contributing run, each of every kind
-(workspace-signed, a customer DSSE bundle, and a row the workspace key
+package with a latest run and a contributing run, each of either kind
+(a DSSE bundle signed with the customer's own key, and a row that key
 did not sign, which stands for keyless rows: their classical Fulcio
 bundle cannot be minted offline, and the post-quantum checks treat them
 alike), each in every companion-signature state (genuine over its own
@@ -170,11 +178,11 @@ message, none, by another key, over another message, invalid) and, for a
 DSSE row, with its ECDSA signature valid or not, with real ML-DSA-87
 keys, audited by the real command under every auditor setting the
 module ranges over: the platform key set's pairing (`--platform-pubkey`
-with `--platform-pq-pubkey`) or none, the workspace pin
+with `--platform-pq-pubkey`) or none, the companion's pin
 (`--expected-workspace-pq-key`) or none, `--require-post-quantum` or
 `--allow-classical` (set on each command, overriding the suite's
-default), and the customer's DSSE key (`--expected-customer-key`) or
-none. That is 20 × 20 rows × 16 settings = 6,400 audits. Its verdict
+default), and the customer's key (`--expected-customer-key`) or
+none. That is 15 × 15 rows × 16 settings = 3,600 audits. Its verdict
 must be VERIFIED where the module's `PackageAccept` holds
 (`check_post_quantum.package_accept` transcribes it), FAILED otherwise;
 a disagreement is reported as `(pkg, pins, expected, got)`. Apart from
@@ -189,13 +197,18 @@ names reaches no run row and is covered by `check_post_quantum.py`.
 report-signing key is in attacker hands) attempts to ship a fabricated
 audit package. The auditor uses pin flags (`--expected-ci-identity` /
 `--expected-model-id` / `--expected-commit-sha` /
-`--expected-workspace-key`) to bind the audit to upstream evidence the
-platform cannot forge.
+`--expected-customer-key` or `--expected-workspace-key`) to bind the
+audit to upstream evidence the platform cannot forge.
 
-**In scope** (covered by invariants `I1`–`I13`):
-- Pin-bypass by omitting upstream evidence.
-- Forged Sigstore bundle from an attacker-controlled CI identity.
-- Forged workspace-ECDSA submission from an attacker-held key.
+**In scope** (covered by invariants `I1`–`I14` and `V1`–`V17`):
+- Pin-bypass by omitting upstream evidence, in the latest run or in a
+  contributing one.
+- Forged Sigstore bundle from an attacker-controlled CI identity, or from
+  a CI service that does not host the repository its certificate names.
+- A run signed with an attacker-held key in the customer key's place.
+- A model, pipeline or result shown otherwise than the run signed it.
+- A status filed with an assertion that the runs in the package do not show
+  or deny (`FiledStatuses.tla`, not this module).
 - Cross-model substitution (real audit for a different model).
 - Replay (real audit from an older verification run / different commit).
 - Issuer self-attestation (bundle declaring its own issuer to bypass the pin).
@@ -234,22 +247,27 @@ platform cannot forge.
 
 **Pin layering — what each pin defends against**:
 
-| Pin | Standalone use | Requires `--expected-ci-identity`? |
+| Pin | Standalone use | Needs beside it |
 |---|---|---|
 | `--expected-ci-identity` (+ `--expected-issuer`) | ✓ | — |
-| `--expected-workspace-key` | ✓ | — |
-| `--expected-issuer` | usage error | yes (policy.Identity needs both SAN and issuer) |
-| `--expected-model-id` | usage error | yes (predicate pins need SAN to be effective against compromised platform) |
-| `--expected-commit-sha` | usage error | yes (same reason as model_id) |
+| `--expected-customer-key` / `--expected-workspace-key` (one key, as a file or a fingerprint) | ✓ | nothing |
+| `--expected-issuer` | usage error | `--expected-ci-identity` (policy.Identity needs both SAN and issuer) |
+| `--expected-model-id` | usage error | `--expected-ci-identity` or the key pin (a predicate means something only where its signer is pinned) |
+| `--expected-commit-sha` | usage error | the same |
 
-The reason model_id and commit_sha cannot stand alone: the bundle's
-predicate is signed by Fulcio, but Fulcio signs whatever predicate
-the OIDC-token-holder supplies. An attacker who can mint *any*
-Fulcio bundle (under their own CI's OIDC) can craft predicate
-values matching any auditor pin. The SAN pin is what constrains
-*whose* OIDC was used. Since the flag's advertised purpose is
-compromised-platform defense, the audit fails closed (exit 2) when
-a predicate pin is set without a SAN pin — same precedent as
+An identity pin holds for every run the package shows, latest and
+contributing: a keyless run meets it by the CI identity, a run signed with
+the customer's key by the key pin, and a run only the platform vouches for
+by neither, so it fails. A package holding both kinds of run needs both
+pins.
+
+The reason model_id and commit_sha cannot stand alone: whoever signs a
+statement writes its predicate. An attacker who can mint *any* Fulcio
+bundle (under their own CI's OIDC), or sign with any key, can craft
+predicate values matching any auditor pin. The SAN or key pin is what
+constrains *whose* statement it is. Since the flag's advertised purpose
+is compromised-platform defense, the audit fails closed (exit 2) when
+a predicate pin is set with neither: same precedent as
 `--expected-issuer` alone, which has zero effect (`policy.UnsafeNoOp`
 is chosen instead). Auditors with the narrower "I just want a
 cross-model sanity check" use case can perform that check by
@@ -262,8 +280,8 @@ or by reading the bundle's predicate out-of-band.
   to prevent a malicious gigabyte-sized package from OOMing the
   auditor's CI runner. Real audit packages are a few MB at most.
 - *HTML report + identity pin = usage error*. HTML reports don't
-  carry the upstream evidence (Sigstore bundles, workspace-ECDSA
-  signatures) that identity pins bind to. Passing a pin flag with an
+  carry the upstream evidence (Sigstore bundles, customer-signed
+  statements) that identity pins bind to. Passing a pin flag with an
   HTML report fails closed (exit 2) rather than silently exiting 0
   with the pin dropped — same fail-closed reasoning as
   `--expected-issuer` alone.
@@ -275,9 +293,9 @@ or by reading the bundle's predicate out-of-band.
   auditor's chosen security guarantee).
 - *Strict malformed-bundle rule*. A package containing a Sigstore
   bundle but no `content_integrity.results_hash` for it to bind to
-  fails the audit unconditionally — regardless of pins or
-  workspace-ECDSA fallback. Without this, the audit could otherwise
-  return "VERIFIED — content intact" via the workspace path while a
+  fails the audit unconditionally, regardless of pins or of a
+  signature beside it. Without this, the audit could otherwise
+  report the content verified via that signature while a
   Sigstore bundle visible in the package was effectively ignored,
   which would mislead the auditor about what was actually verified.
 
@@ -301,7 +319,18 @@ or by reading the bundle's predicate out-of-band.
 - Pin-bypass-by-omission for SAN, model_id, commit_sha, and workspace
   key (`I1`, `I2`).
 - Issuer never self-attested by the bundle (`I3`).
-- Workspace fingerprint bound to the actual signing key (`I4`).
+- The pinned key is the one that actually signed (`I4`), and a run signed
+  with a customer key passes only where that key is pinned (`V5a`–`V5c`).
+- With an identity pinned, every run the package shows is signed by a
+  pinned one (`V13`).
+- What the package shows of a signed run, its model, pipeline and results,
+  is what the run signed (`V14`).
+- A certificate comes from the service that hosts the repository it names,
+  and names the run's commit (`V15`).
+- A signature over the results alone, which names neither the model nor
+  the pipeline, passes no run (`V16`).
+- Genuine runs, each under a pin, are VERIFIED (`V17`), so none of these is
+  met by refusing everything.
 - VERIFIED verdict requires actual cryptographic verification (`I5`).
 - Content hash binds to actual results, regardless of signature
   presence (`I6`). The BFS surfaced an early version of `cli.py`
@@ -315,8 +344,8 @@ or by reading the bundle's predicate out-of-band.
   positive verdict (`I8`) — defense-in-depth on top of Sigstore's
   verify_artifact.
 - All present signatures must be valid, not just one (`I9`).
-  Strengthens `I5`: a VERIFIED package with a valid bundle and an
-  invalid co-located workspace signature is not VERIFIED.
+  Strengthens `I5`: a package with a valid bundle and an invalid
+  signature beside it is not VERIFIED.
 - Unbindable bundle (no results_hash) cannot yield VERIFIED (`I10`).
   A bundle present without the results_hash it was minted to bind
   to is structurally malformed; the audit emits UNVERIFIED rather

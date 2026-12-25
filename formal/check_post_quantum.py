@@ -15,9 +15,9 @@ and drives the shipped functions:
   ``Accept``, and the module's properties must hold of it.
 - **pin**: ``cli._workspace_pq_pin_failure`` for the latest row and
   ``cli._verify_contributing_runs`` for a contributing one, for every row of
-  ``Rows`` (keyless, workspace-signed, a customer DSSE bundle; who signed it
-  and over what; the key it claims and carries; the workspace its unsigned
-  fields name). Each verdict must be the module's ``PinOK``.
+  ``Rows`` (keyless, or a bundle signed with the customer's own key; who
+  signed it and over what; the key it claims and carries; the workspace its
+  unsigned fields name). Each verdict must be the module's ``PinOK``.
 - **contributing DSSE**: ``cli._contributing_dsse_failure`` on a contributing
   customer DSSE row whose ECDSA signature verifies or not, with the
   customer's key pinned or not. It passes only where the module's ``RowOwn``
@@ -151,7 +151,7 @@ def pin_ok(r) -> bool:
 
 
 def row_space():
-    fields = dict(kind=("keyless", "workspace", "cdsse"), sigBy=OPT, over=("own", "other"),
+    fields = dict(kind=("keyless", "cdsse"), sigBy=OPT, over=("own", "other"),
                   claim=OPT, ws=("pinned", "other"))
     for values in itertools.product(*fields.values()):
         yield dict(zip(fields, values))
@@ -159,12 +159,8 @@ def row_space():
 
 def row_artifact(r, aud) -> dict:
     """The module's ``RowArtifact``: what a row's own post-quantum check
-    reads, paired by the platform's key set or, for a workspace-signed row,
-    by the pin; a DSSE row's by the pin."""
-    if r["kind"] == "cdsse":
-        trusted = aud["pin"]
-    else:
-        trusted = aud["pairing"] or (aud["pin"] and r["kind"] == "workspace")
+    reads, paired by the platform's key set; a DSSE row's by the pin."""
+    trusted = aud["pin"] if r["kind"] == "cdsse" else aud["pairing"]
     return dict(require=aud["require"], trusted=trusted,
                 companion=KP if trusted else NOKEY,
                 holds=r["kind"] != "cdsse" and aud["pairing"], named=NOKEY,
@@ -174,8 +170,12 @@ def row_artifact(r, aud) -> dict:
 
 def row_own(r, aud) -> bool:
     """The module's ``RowOwn``: a DSSE row only with its bundle verified
-    against the pinned customer key; then the row's post-quantum check."""
-    if r["kind"] == "cdsse" and not (aud["custKey"] and r["dsse"] == "valid"):
+    against the pinned customer key, any other only where no key is pinned;
+    then the row's post-quantum check."""
+    if r["kind"] == "cdsse":
+        if not (aud["custKey"] and r["dsse"] == "valid"):
+            return False
+    elif aud["custKey"]:
         return False
     return accept(row_artifact(r, aud))
 
@@ -239,8 +239,8 @@ def _row_messages(kind: str):
     canonical = json.dumps([{"assertion_id": "a1", "result": "pass"}], separators=(",", ":"))
     own = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
     other = "sha256:" + hashlib.sha256(b"another run").hexdigest()
-    source = "sigstore" if kind == "keyless" else "workspace"
-    return ({"key_source": source, "results_hash": own}, own.encode(), other.encode(), canonical)
+    return ({"key_source": "sigstore", "results_hash": own}, own.encode(), other.encode(),
+            canonical)
 
 
 def build_row(r) -> tuple:
@@ -262,7 +262,7 @@ def build_row(r) -> tuple:
         ci["dsse_bundle"] = json.dumps(bundle)
         canonical = None
     else:
-        ci["post_quantum" if r["kind"] == "workspace" else "workspace_post_quantum"] = fields
+        ci["workspace_post_quantum"] = fields
         canonical = extra
     # The package's unsigned workspace field: the pin must not read it.
     ci["workspace_id"] = "the pinned workspace" if r["ws"] == "pinned" else "another workspace"
@@ -281,7 +281,7 @@ def shipped_contributing_ok(r) -> bool:
         entry["results_canonical"] = canonical
     with cli.console.capture() as captured:
         cli._verify_contributing_runs(
-            [entry], {"a1"}, None, key_url="", expected_ci_identity=None,
+            [entry], key_url="", expected_ci_identity=None,
             expected_issuer=None, sigstore_tuf_url=None, sigstore_trust_config_path=None,
             workspace_pq_pin=FP[KP])
     # The pin's own verdict on the run, as the run's notes report it.
@@ -359,7 +359,8 @@ def shipped_contributing_dsse_ok(dsse: str, cust_key: bool) -> bool:
            "dsse_bundle": raw_bundle}
     with _require(False):
         return cli._contributing_dsse_failure(
-            rci, raw_bundle, h, str(public) if cust_key else "", "") == ""
+            rci, raw_bundle, h,
+            cli._pinned_key_fingerprint(str(public) if cust_key else None, None), "") == ""
 
 
 # --- regressions ----------------------------------------------------------------------
@@ -369,9 +370,10 @@ def _mutant(name: str):
     if name == "require_unanchored":
         real = PQ.check
 
-        def unanchored(message, **kwargs):
+        def unanchored(message, *, require=None, **kwargs):
             result = PQ._check(message, **kwargs)
-            if PQ.REQUIRE["on"] and result.status in (PQ.CLASSICAL, PQ.UNCHECKED):
+            required = PQ.REQUIRE["on"] if require is None else require
+            if required and result.status in (PQ.CLASSICAL, PQ.UNCHECKED):
                 return PQ.Check(PQ.FAILED, "classical")
             return result
         PQ.check = unanchored
