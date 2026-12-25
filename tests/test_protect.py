@@ -11,6 +11,7 @@ from mipiti_verify.approvals import Approver, Tie, problem, text_hash, tie_of
 from mipiti_verify.code_refs import PathKey, PathKeys, RefError
 from mipiti_verify.file_access import digest_lines
 from mipiti_verify.protect import (
+    CHECK_TYPES,
     Repository,
     changes,
     digest,
@@ -18,6 +19,7 @@ from mipiti_verify.protect import (
     read_items,
     seal_request,
 )
+from mipiti_verify.verifiers import VERIFIER_REGISTRY, get_verifier
 
 KEYS = PathKeys((PathKey(bytes(range(64))),))
 OTHER = PathKeys((PathKey(b"x" * 64),))
@@ -97,16 +99,35 @@ def test_a_repositorys_address_is_sent_as_the_repository_alone(root, field):
 
 def _assertion(**more):
     return {"model_id": "m1", "evidence_for": FOR, "assertions": [
-        {"type": "file_contains", "params": {"file": "src/auth.py", "pattern": "check"},
+        {"type": "pattern_matches", "params": {"file": "src/auth.py", "pattern": "check"},
          "description": "it checks", **more}]}
 
 
-def test_an_assertions_other_fields_are_encrypted_as_any_requests_are(root):
-    path = KEYS.seal_path("src/auth.py")
-    got = _seal(_assertion(evidence={"paths": ["src/auth.py"]}, file_path="src/auth.py"), root)
-    a = got["assertions"][0]
-    assert a["evidence"] == {"paths": [path]} and a["file_path"] == path
-    # A pattern is sent as it is written.
+@pytest.mark.parametrize("beside", [
+    {"mechanism": "src/auth.py::login"}, {"scope": ["src/**"]}, {"expected_hash": "a" * 64},
+    {"allowlist": [{"site": "3"}]}, {"file": "src/auth.py"}, {"file_path": "src/auth.py"},
+    {"evidence": {"paths": ["src/auth.py"]}}, {"id": "AS1"}], ids=json.dumps)
+def test_an_assertion_with_a_field_of_its_check_beside_its_params_is_refused(root, beside):
+    """The server would drop it: the place would have left in clear, and the
+    check would run without it."""
+    with pytest.raises(RefError, match=r"assertions\[0\].*goes in params") as e:
+        _seal(_assertion(**beside), root)
+    assert "auth.py" not in str(e.value)
+
+
+@pytest.mark.parametrize("type_", ["test_exist", "Test_Exists", "test_attest", ""])
+def test_an_assertion_of_a_type_there_is_not_is_refused(root, type_):
+    """Nothing says which of its parameters are paths."""
+    with pytest.raises(RefError, match="its type is none this version knows"):
+        _seal(_assertion(type=type_, params={"pattern": "src/auth.py"}), root)
+
+
+def test_the_types_known_are_those_there_are_verifiers_for():
+    get_verifier("file_exists")
+    assert CHECK_TYPES == set(VERIFIER_REGISTRY)
+
+
+def test_an_assertions_pattern_is_sent_as_it_is_written(root):
     named = _assertion(params={"file": "src/auth.py", "pattern": r"python src/auth\.py"})
     assert _seal(named, root)["assertions"][0]["params"]["pattern"] == r"python src/auth\.py"
 
@@ -208,7 +229,7 @@ def test_an_assertions_parameters_leave_as_one_object_or_not_at_all(root, shape)
                   {"assertions": [{"type": "file_exists", "params": given}]},
                   {"assertions": [{"type": "file_exists", "scope": [CLEAR]}]},
                   {"assertions": [CLEAR]},
-                  {"type": "x", "params": {"allowlist": {"0": given}}}):
+                  {"type": "sink_default_deny", "params": {"allowlist": {"0": given}}}):
         _cannot_leave(value, root)
 
 
@@ -217,7 +238,23 @@ def test_an_assertions_parameters_leave_as_one_object_or_not_at_all(root, shape)
                          ids=json.dumps)
 def test_an_allowlist_names_its_places_encrypted_or_is_refused(root, entry):
     for held in (entry, [entry]):
-        _cannot_leave({"type": "x", "params": {"allowlist": held}}, root)
+        _cannot_leave({"type": "sink_default_deny", "params": {"allowlist": held}}, root)
+
+
+@pytest.mark.parametrize("location", [
+    {"file": CLEAR, "line": 3}, {"file": CLEAR, "end_line": 5}, {"file": CLEAR, "path": CLEAR},
+    {"file": CLEAR, "lines": "3", "start_line": 3}, {"file": CLEAR, CLEAR: 1}, {"file": [CLEAR]}],
+    ids=json.dumps)
+def test_a_location_is_refused_rather_than_sent_short(root, location):
+    with pytest.raises(RefError, match="a location is its file|not text") as e:
+        _seal({"checked_locations": [location]}, root)
+    assert CLEAR not in str(e.value)
+
+
+def test_a_location_on_its_own_is_told_where_it_goes(root):
+    for alone in ({"file": CLEAR, "start_line": 3}, [{"file": CLEAR}]):
+        with pytest.raises(RefError, match='listed in "checked_locations"'):
+            _seal(alone, root)
 
 
 @pytest.mark.parametrize("name", ["line", "lines", "start_line", "end_line"])
@@ -234,6 +271,12 @@ def test_a_models_own_element_and_an_empty_place_are_sent_as_they_are(root):
     sent = {"edits": [{"function": {"params": [{"kind": "ref"}], "file": "a record's own field"}}],
             "path": "", "cites": [], "file_path": None, "checked_locations": []}
     assert _seal(sent, root) == sent
+    # Whatever a field inside is called: an action's name, or a side chosen.
+    for whole in ({"structured": {"changes": {"path": ["rename_file"], "file": ["open"]}}},
+                  {"edits": [{"zones": {"path": "z1", "lines": "3"}}]},
+                  {"field_resolutions": {"path": "keep_b", "repo_url": "keep_a"},
+                   "attached_state_resolutions": {"path": "keep_both"}}):
+        assert _seal({"answers": [whole]}, root, keys=_never) == {"answers": [whole]}
 
 
 def _served():

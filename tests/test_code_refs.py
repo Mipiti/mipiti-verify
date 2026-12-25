@@ -118,6 +118,7 @@ PARAMS = [
     ("test_attested", {"test": "tests.test_auth.TestLogin::test_ok"}, ["test_auth"]),
     ("test_attested", {"pattern": "tests/test_auth.py"}, ["test_auth"]),
     ("import_present", {"file": "web/a.ts", "module": "../lib/session"}, ["web", "session"]),
+    ("import_present", {"file": "web/a.ts", "module": " ./lib/session"}, ["web", "session"]),
     ("sink_default_deny", {"scope": ["src/db/**/*.py", "src/q.py"], "sinks": [{"callee": "run"}],
                            "allowlist": [{"file": "src/db/admin.py", "site": "42",
                                           "callee": "run", "reason": "fixed",
@@ -143,6 +144,25 @@ def test_a_scope_over_the_whole_repository_is_one_reference(written):
 def test_a_place_that_names_no_file_is_refused_and_not_dropped(type_, params):
     with pytest.raises(RefError, match="names no file"):
         KEYS.seal_params(type_, params)
+
+
+@pytest.mark.parametrize("type_,params,why", [
+    *(("test_attested", {"test": "t", "mechanism": m}, "names its file|not text")
+      for m in ("auth.py", "auth.py:login", "::src/auth.py", "src/auth.py", ["src/auth.py::x"])),
+    ("import_present", {"module": ["./src/auth.py"]}, "a module is not text"),
+    ("file_exists", {"file": ["src/auth.py"]}, "not text")])
+def test_a_place_no_reader_would_find_is_refused(type_, params, why):
+    with pytest.raises(RefError, match=why) as e:
+        KEYS.seal_params(type_, params)
+    assert "auth.py" not in str(e.value)
+
+
+def test_a_path_that_is_no_text_is_not_encrypted_as_if_it_were():
+    for path in (["src/a.py"], {"0": "src/a.py"}, 3):
+        with pytest.raises(RefError, match="not text"):
+            KEYS.seal_path(path)
+        with pytest.raises(RefError, match="not text"):
+            KEYS.seal_cite({"path": path, "lines": "1", "digest": DIGEST})
 
 
 @pytest.mark.parametrize("type_,params,hidden", PARAMS)

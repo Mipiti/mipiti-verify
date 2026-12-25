@@ -79,7 +79,9 @@ def normalise(path: str) -> str:
 
 def _check(path: str, what: str) -> None:
     """Refuse a path that leaves the repository or names a secret file."""
-    raw = str(path).strip().replace("\\", "/")
+    if not isinstance(path, str):
+        raise RefError(f"{what} is not text")
+    raw = path.strip().replace("\\", "/")
     if raw.startswith("/") or re.match(r"[A-Za-z]:", raw):
         raise RefError(f"{what} is an absolute path; give it from the repository's root")
     if ".." in raw.split("/"):
@@ -151,8 +153,8 @@ class PathKeys:
     def seal_cite(self, cite: dict[str, Any]) -> str:
         """The token of ``{path, lines, digest}``, whole: the server sees
         neither the lines nor the digest, which could be guessed."""
-        path, lines, digest = (str(cite.get(k) or "") for k in ("path", "lines", "digest"))
-        path = _checked(path, "the cited path")
+        lines, digest = (str(cite.get(k) or "") for k in ("lines", "digest"))
+        path = _checked(cite.get("path") or "", "the cited path")
         if not path or not re.fullmatch(r"[1-9]\d*(-[1-9]\d*)?", lines) \
                 or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise RefError("a citation is {path, lines: N or N-M, digest: 64 hex digits}")
@@ -263,6 +265,8 @@ class PathKeys:
                 raise RefError(f"a {kind} is not text")
             text = value
             place, sep, name = text.rpartition("::") if kind == "name" else text.partition("::")
+            if kind == "path" and not (sep and place):
+                raise RefError("a mechanism names its file, as <file>::<name>")
             if not sep:
                 hides = is_token(text) or "/" in text or "\\" in text
                 return plain(text, kind) if hides else value
@@ -292,9 +296,11 @@ class PathKeys:
             for field in ("test", "pattern"):
                 if out.get(field):
                     out[field] = qualified(out[field], "name")
-        if type_ == "import_present" and out.get("module") and \
-                (str(out["module"]).startswith(".") or is_token(out["module"])):
-            out["module"] = plain(out["module"], "name")
+        if type_ == "import_present" and out.get("module"):
+            if not isinstance(out["module"], str):
+                raise RefError("a module is not text")
+            if out["module"].strip().startswith(".") or is_token(out["module"]):
+                out["module"] = plain(out["module"], "name")
         if out.get("allowlist"):
             entries = out["allowlist"]
             if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):

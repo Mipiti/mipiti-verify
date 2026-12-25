@@ -43,8 +43,24 @@ _WITHIN = {"evidence": ("paths",)}
 _REFERENCES = _PATH_FIELDS | {*PATH_PARAMS, "paths", "cite", "cites", "changed_paths"}
 #: Fields that say which lines. Beside a ``url`` they are a page's.
 _LINES = frozenset({"line", "lines", "start_line", "end_line"})
-#: Fields that never name a place: a behavioural element is the model's own.
-_NOT_PLACES = frozenset({"edits", "structured"})
+#: Fields sent as they are, whatever the names inside: a behavioural element is
+#: the model's own, and a choice between two values is not the value.
+_NOT_PLACES = frozenset({"edits", "structured", "field_resolutions",
+                         "attached_state_resolutions"})
+#: All an assertion is made of. Anything else beside these is refused: the
+#: server would drop it, and nothing would have encrypted it.
+_ASSERTION = frozenset({"type", "params", "description", "repo", "covers", "approval"})
+#: The checks there are. Which parameters name a place depends on the type.
+CHECK_TYPES = frozenset({
+    "class_exists", "config_key_exists", "config_value_matches", "decorator_present",
+    "dependency_exists", "dependency_version", "env_var_referenced", "error_handled",
+    "file_exists", "file_hash", "function_calls", "function_exists", "http_header_set",
+    "import_present", "middleware_registered", "module_exists", "module_instantiated",
+    "no_plaintext_secret", "parameter_defined", "parameter_validated", "pattern_absent",
+    "pattern_matches", "port_exists", "register_reset", "signal_exists", "sink_default_deny",
+    "sva_assertion_present", "test_attested", "test_exists", "typed_boundary"})
+#: All a location a scan looked at is made of.
+_LOCATION = frozenset({"file", "lines", "start_line", "end_line"})
 #: Fields that say which repository is meant.
 _ADDRESSES = frozenset({"repo", "repo_url"})
 #: Says what a request's assertions are evidence for, ``{id, text}``: signed
@@ -130,6 +146,12 @@ class _Sealer:
 
     def _assertion(self, value: dict[str, Any], where: str) -> dict[str, Any]:
         type_, description = str(value["type"]), str(value.get("description") or "")
+        if type_ not in CHECK_TYPES:
+            raise RefError(f"{where}: its type is none this version knows, so nothing says which "
+                           "of its parameters are paths")
+        if not set(value) <= _ASSERTION:
+            raise RefError(f"{where}: an assertion is its type, params, description, repo and "
+                           "covers, and nothing else: what its check reads goes in params")
         params = self.keys.seal_params(type_, value["params"])
         out = {**self._fields({k: v for k, v in value.items() if k != "params"}, where),
                "params": params}
@@ -151,10 +173,13 @@ class _Sealer:
             raise RefError(f"{where}: a location carries no code; remove the snippet")
         if "file" not in value:
             raise RefError(f"{where}: a location names its file, as file")
-        start = value.get("start_line")
-        lines = value.get("lines") or (
-            f"{start}-{value['end_line']}" if start and value.get("end_line") else start)
-        out = {"file": self.keys.seal_path(str(value.get("file") or ""))}
+        start, end, lines = (value.get(k) for k in ("start_line", "end_line", "lines"))
+        if any(v and k not in _LOCATION for k, v in value.items()) or (end and not start) \
+                or (lines and start):
+            raise RefError(f"{where}: a location is its file and, where it has them, start_line "
+                           "and end_line, or lines as N or N-M; nothing else would be kept")
+        lines = lines or (f"{start}-{end}" if end else start)
+        out = {"file": self.keys.seal_path(value["file"] or "")}
         return {**out, "lines": self.keys.seal_lines(str(lines))} if lines else out
 
     def walk(self, value: Any, where: str = "", name: str = "") -> Any:
@@ -187,7 +212,9 @@ class _Sealer:
         for key, held in value.items():
             at = f"{where}.{key}" if where else key
             is_path = key in _PATH_FIELDS or key in _WITHIN.get(name, ())
-            if is_path and isinstance(held, str):
+            if key in _NOT_PLACES:
+                out[key] = held
+            elif is_path and isinstance(held, str):
                 out[key] = self.keys.seal_path(held) if held else held
             elif is_path and isinstance(held, list):
                 out[key] = [self.keys.seal_path(p) if isinstance(p, str) else p for p in held]
@@ -221,8 +248,9 @@ def _refuse_clear(value: Any, where: str = "") -> None:
         if clear:
             raise RefError(
                 f"{where or 'the request'}: '{key}' names a place in the code, and is not in a "
-                "form that can be encrypted. A place is cited as {\"path\", \"lines\"}, one a scan "
-                "looked at as {\"file\", \"start_line\", \"end_line\"}, and a check's in its params")
+                "form that can be encrypted. A place is cited as {\"path\", \"lines\"}, those a scan "
+                "looked at are listed in \"checked_locations\", each {\"file\", \"start_line\", "
+                "\"end_line\"}, and a check's are in its params")
         if key not in _NOT_PLACES:
             _refuse_clear(held, f"{where}.{key}" if where else key)
 
