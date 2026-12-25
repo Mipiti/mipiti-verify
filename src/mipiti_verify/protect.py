@@ -90,6 +90,8 @@ _NAME_BEFORE = re.compile(r"(?:^|[^a-z0-9._\-])[._\-]*$")
 _NAME_AFTER = re.compile(r"[._\-]*(?:$|[^a-z0-9._\-])")
 #: What a path that is not from a root may begin with.
 _FROM = re.compile(r"(?:^|[^a-z0-9.])(?:\.\.?|~|@)$")
+#: What a file at the root may be written from: this directory or one below.
+_HERE = re.compile(r"(?:^|[^a-z0-9.])\.\.?$")
 
 
 def _as_compared(path: str) -> str:
@@ -147,7 +149,8 @@ class FileNames:
         for parts in self._by_name[step.group()[at:end]]:
             if len(parts) == 1:
                 # A file at the root: one word, told from others by its dot.
-                alone = link or at or (i == 0 and step.start() == 0)
+                alone = link or at or (_HERE.search(steps[i - 1].group()) if i
+                                       else not word.startswith(("/", "\\")))
                 if alone and "." in parts[0] and _NAME_BEFORE.search(step.group()[:at]) \
                         and _NAME_AFTER.match(step.group(), end):
                     return step.start() + at
@@ -175,19 +178,20 @@ class FileNames:
 def named_files(text: str, files: Iterable[str] | FileNames, repo: str = "") -> list[str]:
     """The repository's files ``text`` names, each as it is written. A link
     names one where it leads into the repository itself (``repo``,
-    ``owner/name``). A name with a space in it, a directory, or a file's own
-    name without its directory, is not told from other words."""
+    ``owner/name``), its scheme written or not. A name with a space in it, a
+    directory, or a file's own name without its directory, is not told from
+    other words."""
     held = files if isinstance(files, FileNames) else FileNames(files)
     text = _UNSEEN.sub("", text)
-    out = []
-    for m in _LINK.finditer(text):
-        link = m.group().rstrip(".:!?*_~")
+
+    def leads_in(link: str) -> bool:
         tail = link.lower().partition(f"/{repo.lower()}/")[2] if repo else ""
-        if held.named_in(unquote(tail), link=True):
-            out.append(link)
+        return bool(held.named_in(unquote(tail), link=True))
+
+    out = [link for m in _LINK.finditer(text) if leads_in(link := m.group().rstrip(".:!?*_~"))]
     for word in _LINK.sub(" ", text).split():
         for said in dict.fromkeys((word, unquote(word))):
-            out += held.named_in(said)
+            out += held.named_in(said) or ([word] if leads_in(said) else [])
     return list(dict.fromkeys(out))
 
 

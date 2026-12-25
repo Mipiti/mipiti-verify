@@ -12,7 +12,9 @@ key's fingerprint, per component each unseen unit as ``{path_token,
 unit_token, kind}``, and the units' locations sealed to the agents the
 repository lists at this commit (:mod:`mipiti_verify.seen_locations`).
 Without a key: the commit, the baselines and how many files changed per
-component, nothing else.
+component. After a new path key it also says, with either, which components
+are where they were when a baseline was taken, by the encrypted path the
+platform served.
 """
 
 from __future__ import annotations
@@ -134,7 +136,9 @@ def opened_state(seen_state: dict[str, Any], root: Path, repo: str) -> dict[str,
     A baseline answers for a component where the component is now. One whose
     path was encrypted again since is served beside the baseline as it was
     recorded (``restated``), and only this checkout can tell that both are
-    one place: the baseline covers it where they are."""
+    one place: the baseline covers it where they are. ``restated`` is left
+    naming those, each with the reference the component has now, which is what
+    the run says of them."""
     from .checkout import Checkout
     from .code_refs import is_token, normalise
 
@@ -172,12 +176,15 @@ def opened_state(seen_state: dict[str, Any], root: Path, repo: str) -> dict[str,
             return False
         return bool(path) and now.get(cid) == path
 
+    refs = {str(c.get("id")): c.get("path") for c in seen_state.get("components") or []}
     baselines = []
     for b in seen_state.get("baselines") or []:
         restated = b.get("restated") if isinstance(b, dict) else None
-        if isinstance(restated, dict):
-            b = {**b, "components": [*(b.get("components") or []),
-                                     *(c for c, was in restated.items() if same_place(c, was))]}
+        if restated is not None:
+            same = {c: refs[c] for c, was in restated.items() if same_place(c, was)} \
+                if isinstance(restated, dict) else {}
+            b = {**b, "components": [*(b.get("components") or []), *same],
+                 "restated": {c: ref for c, ref in same.items() if is_token(ref)}}
         baselines.append(b)
     return {**seen_state, "components": comps, "other_components": others,
             "baselines": baselines,
@@ -423,6 +430,9 @@ class Result:
     in_no_model: int = 0
     refused: list[tuple[str, str]] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)
+    # Of the baselines used, the components found where they were when it was
+    # taken, each by the reference it has now (``opened_state``).
+    restated: dict[str, dict[str, str]] = field(default_factory=dict)
     # The agents the repository lists at this commit: the report's locations
     # are sealed to them alone.
     agents: list[Agent] = field(default_factory=list)
@@ -462,14 +472,17 @@ def check(root: Path, seen_state: dict[str, Any], key: SeenKey | None, *,
         agents = parse_roster(blob_at(root, head, AGENTS_FILE))
     except LocationsError as e:
         raise SeenError(str(e)) from e
-    offered = {}
+    offered: dict[str, set[str]] = {}
+    restated: dict[str, dict[str, str]] = {}
     for b in seen_state.get("baselines") or []:
         if normalise_repo(str(b.get("repo") or repo)) == repo and b.get("commit"):
             offered.setdefault(str(b["commit"]), set()).update(
                 str(c) for c in b.get("components") or [])
+            restated.setdefault(str(b["commit"]), {}).update(b.get("restated") or {})
     commits = maximal_ancestors(root, list(offered), head)
     result = Result(commit=head, repo=repo, baselines=commits, whole_repo=whole,
-                    scope=[WHOLE] if whole else sorted(c.id for c in comps), agents=agents)
+                    scope=[WHOLE] if whole else sorted(c.id for c in comps), agents=agents,
+                    restated={c: restated[c] for c in commits if restated[c]})
     if not commits:
         result.no_baseline = True
         return result
@@ -622,11 +635,13 @@ def _compare(root: Path, key: SeenKey, bases: list[Base], rel: str, comp: str,
 def report_body(result: Result, key: SeenKey | None, *, ref: str,
                 model_id: str = "") -> dict[str, Any]:
     """The report sent to the platform. Without a key it carries no path and
-    no token; with one, no path or line range in the clear: the locations
+    no unit; with one, no path or line range in the clear: the locations
     are sealed to the agents the repository lists (none listed, none sent).
     The model id and the locations are part of what a run signs, so a report
     signed for one model is not taken for another, nor its locations
-    changed."""
+    changed. ``restated`` names a component's encrypted path as the platform
+    served it, so what a baseline covers no longer needs the key it was
+    recorded with."""
     body: dict[str, Any] = {
         "model_id": model_id, "commit": result.commit, "ref": ref, "repo": result.repo,
         "chunker_version": CHUNKER_VERSION, "baselines": result.baselines,
@@ -635,6 +650,8 @@ def report_body(result: Result, key: SeenKey | None, *, ref: str,
         "changed_files": result.changed_files, "outside_files": result.outside,
         "in_no_model": result.in_no_model,
     }
+    if result.restated:
+        body["restated"] = result.restated
     if key is None:
         body["keyed"] = False
         return body

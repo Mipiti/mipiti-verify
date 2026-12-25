@@ -266,7 +266,10 @@ TREE = ["src/billing/auth.py", "app/services/billing.py", "README.md", ".github/
     "vscode://file/home/me/src/billing/auth.py:3", "src/billing/\u200bauth.py",
     "https://github.com/acme/app/blob/main/README.md**",
     "https://github.com/acme/app/blob/main/src%2Fbilling/auth.py", "src/billing/auth.py.bak",
-    "x=src\\billing\\auth.py;", "`billing/auth.py`", ".github/workflows/ci.yml,"])
+    "x=src\\billing\\auth.py;", "`billing/auth.py`", ".github/workflows/ci.yml,",
+    "./README.md", ".\\README.md", "././README.md", "`./README.md`", "[it](./README.md)",
+    "main:./README.md", "../README.md", "github.com/acme/app/blob/main/README.md#L4",
+    "www.github.com/Acme/app/blob/main/src%2Fbilling/auth.py"])
 def test_what_stands_around_a_path_does_not_hide_it(said):
     assert named_files(f"see {said} there", TREE, "acme/app"), said
 
@@ -275,7 +278,8 @@ def test_what_stands_around_a_path_does_not_hide_it(said):
     "docs-README.md", "README.md.bak", "auth.py", "x/billing/auth.py", "/billing/auth.py",
     "https://github.com/o/x/blob/main/src/billing/auth.py", "src/billing", "and/or",
     "my_src/billings/auth.py", "read/write.", "@/components/Other.tsx", "billing/auth.pyc",
-    "https://github.com/acme/app/issues/3"])
+    "https://github.com/acme/app/issues/3", "github.com/acme/app/issues/3", "/README.md",
+    "docs/README.md", "docs/./README.md", "github.com/o/x/blob/main/README.md"])
 def test_what_is_no_file_of_the_repository_is_not_taken_for_one(said):
     assert named_files(f"see {said} there", TREE, "acme/app") == [], said
 
@@ -288,10 +292,22 @@ STEP = st.from_regex(r"[a-z0-9_@(\[][a-z0-9_.()\[\]$#@+-]{0,8}[a-z0-9\])]", full
 
 
 @settings(max_examples=400, deadline=None)
-@given(st.lists(STEP, min_size=2, max_size=4), BESIDE, BESIDE)
-def test_no_path_leaves_whatever_its_name_and_whatever_surrounds_it(parts, before, after):
+@given(st.lists(STEP, min_size=2, max_size=4), BESIDE, st.sampled_from(["", "./", "../"]), BESIDE)
+def test_no_path_leaves_whatever_its_name_and_whatever_surrounds_it(parts, before, lead, after):
     path = "/".join(parts)
-    assert named_files(f"it is {before}{path}{after} that decides", [path])
+    assert named_files(f"it is {before}{lead}{path}{after} that decides", [path])
+
+
+#: Beside a file at the root, a dash, a dot or an underscore may be another name's.
+APART = st.text(st.characters(exclude_categories=("L", "N", "M", "C", "Z"),
+                              exclude_characters="/\\%:.-_@~"), max_size=4)
+
+
+@settings(max_examples=400, deadline=None)
+@given(st.from_regex(r"[a-z0-9]{1,6}\.[a-z0-9]{1,4}", fullmatch=True), APART,
+       st.sampled_from(["", "./", ".\\", "../", "././"]), APART)
+def test_no_file_at_the_root_leaves_however_it_is_written(name, before, lead, after):
+    assert named_files(f"it is {before}{lead}{name}{after} that decides", [name])
 
 
 def test_a_long_text_is_read_in_a_moment():

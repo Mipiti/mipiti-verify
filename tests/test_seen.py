@@ -721,9 +721,31 @@ def test_a_baseline_covers_a_component_written_again_only_where_it_is_the_same_p
             s["baselines"][0]["restated"] = {"C1": was, "gone": was}
             got = C.opened_state(s, repo, repo_id)["baselines"][0]
             assert got["components"] == (["C1"] if covered else []), name
+            # What the run says of it: the reference it has now, as served.
+            assert got["restated"] == ({"C1": keys.seal_path("src")} if covered else {}), name
         s["baselines"][0]["restated"] = "C1"
-        assert C.opened_state(s, repo, repo_id)["baselines"][0]["components"] == []
+        got = C.opened_state(s, repo, repo_id)["baselines"][0]
+        assert got["components"] == [] and got["restated"] == {}
     assert normalise("src") == "src"
+
+
+def test_a_report_names_the_baselines_it_found_a_component_unmoved_since(repo):
+    """Signed with the rest, so the platform keeps what the run saw and the
+    earlier key can be dropped. Of the baselines used alone, with or without a
+    token key, and never a path."""
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, "src/a.py", ["changed"])
+    commit(repo)
+    ref = KEYS.seal_path("src")
+    s = state(base)
+    s["baselines"][0]["restated"] = {"C1": ref}
+    s["baselines"].append({"commit": "f" * 40, "components": ["C1"], "restated": {"C1": ref}})
+    for key in (S.load_key(SECRET), None):
+        body = C.report_body(C.check(repo, s, key, env={}), key, ref="main", model_id="m")
+        assert body["restated"] == {base: {"C1": ref}}
+        assert "src" not in json.dumps(body)
+    s["baselines"][0]["restated"] = {}
+    assert "restated" not in C.report_body(C.check(repo, s, None, env={}), None, ref="main")
 
 
 def test_only_a_whole_commit_id_of_the_servers_is_given_to_git(repo, tmp_path):
