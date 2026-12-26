@@ -529,7 +529,7 @@ class TestDependence:
             ("tests/test_guard.py::test_c", "app/guard.py::Limiter"),
         ]
 
-    def test_cli_from_model_pairs_and_writes_a_dependence_record(self, project, monkeypatch):
+    def test_cli_fetched_pairs_and_writes_a_dependence_record(self, project, monkeypatch):
         from click.testing import CliRunner
 
         from mipiti_verify.attestation import statement_of
@@ -548,11 +548,16 @@ class TestDependence:
             calls.append((argv[-1], kwargs["env"]["MIPITI_DISABLE_MECHANISM"]))
             return subprocess.CompletedProcess(argv, 1, "", "")
 
-        with patch("mipiti_verify.cli.MipitiClient", return_value=client), \
-                patch("mipiti_verify.dependence.subprocess.run", fake_run):
-            result = CliRunner().invoke(main, [
-                "attest-dependence", "--from-model", "m1", "--api-key", "mv_x",
+        with patch("mipiti_verify.cli.MipitiClient", return_value=client):
+            fetched = CliRunner().invoke(main, [
+                "fetch-pairs", "m1", "--api-key", "mv_x",
                 "--repo", "acme/widgets", "--project-root", str(project),
+            ])
+        assert fetched.exit_code == 0, fetched.output
+        with patch("mipiti_verify.dependence.subprocess.run", fake_run):
+            result = CliRunner().invoke(main, [
+                "attest-dependence", "--pairs-from", str(project / ".mipiti/test-pairs.json"),
+                "--project-root", str(project),
             ])
         assert result.exit_code == 0, result.output
         client.get_all_assertions.assert_called_once_with("m1", repo="acme/widgets")
@@ -973,19 +978,19 @@ class TestChangedFilesKeepsTestBacked:
         ("app/guard.py", False), ("src/attestation.py", False), ("testing/helpers.py", False),
     ])
     def test_test_file_heuristic(self, path, expected):
-        from mipiti_verify.runner import _is_test_file
+        from mipiti_verify.facts import is_test_file
 
-        assert _is_test_file(path) is expected
+        assert is_test_file(path) is expected
 
     def test_pattern_adds_to_the_heuristic_without_replacing_it(self):
         import re
 
-        from mipiti_verify.runner import _is_test_file
+        from mipiti_verify.facts import is_test_file
 
         pattern = re.compile(r"^specs/")
-        assert _is_test_file("specs/auth.py", pattern) is True
-        assert _is_test_file("tests/test_x.py", pattern) is True
-        assert _is_test_file("app/guard.py", pattern) is False
+        assert is_test_file("specs/auth.py", pattern) is True
+        assert is_test_file("tests/test_x.py", pattern) is True
+        assert is_test_file("app/guard.py", pattern) is False
 
 
 # ---------------------------------------------------------------------------

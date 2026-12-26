@@ -137,6 +137,26 @@ def test_a_vcs_only_ever_refuses_more(tmp_path):
         assert refusal(repo, tracked) is None
 
 
+def test_the_repositorys_files_hold_the_new_ones_and_its_submodules(tmp_path):
+    inner = _repo(tmp_path / "inner")
+    _git(inner, "commit", "-qm", "i")
+    outer = _repo(tmp_path / "outer")
+    _git(outer, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(inner),
+         "libs/inner")
+    (outer / "src" / "new é.py").write_text("n = 1\n")
+    (outer / "libs" / "inner" / "src" / "new.py").write_text("n = 1\n")
+    held = file_access.repository_files(outer)
+    assert len(held) == len(set(held))
+    own = {"src/app.py", "config.yml", ".github/workflows/ci.yml", ".gitignore"}
+    assert set(held) == own | {".gitmodules", "src/new é.py", "libs/inner/src/new.py"} | {
+        f"libs/inner/{p}" for p in own}
+    # One not checked out is its directory alone.
+    bare = tmp_path / "clone"
+    _git(outer, "commit", "-qm", "o")
+    subprocess.run(["git", "clone", "-q", str(outer), str(bare)], check=True)
+    assert "libs/inner" in file_access.repository_files(bare)
+
+
 def test_a_vcs_that_fails_leaves_the_list_alone(tmp_path, monkeypatch):
     repo = _repo(tmp_path)
     empty = tmp_path / "no-bin"

@@ -82,6 +82,7 @@ EXCLUDED_CFGS = {
     "audit_main_orphan_results_allowed.cfg",
     "audit_main_model_only.cfg",
     "audit_main_sufficiency.cfg",
+    "audit_main_shown.cfg",
 }
 
 
@@ -172,7 +173,7 @@ _SPECIALIZED_GENERATORS: dict[str, frozenset[str]] = {
 # Init operators that look like key_source-partition members
 # (Init_main_<name>) but actually partition a different dimension
 # (the scenario knobs — has_orphan_results / is_model_only /
-# sufficiency_state). Their cfgs are already in EXCLUDED_CFGS so
+# sufficiency_state / shown). Their cfgs are already in EXCLUDED_CFGS so
 # they never feed cfg_to_allowedKS, but the body-shape walk reaches
 # them too. Listed here so they're skipped at extraction time and
 # don't trip the `_SPECIALIZED_GENERATORS` membership check.
@@ -185,6 +186,7 @@ _SCENARIO_INIT_OPERATORS = frozenset({
     "Init_main_orphan_results",
     "Init_main_model_only",
     "Init_main_sufficiency",
+    "Init_main_shown",
 })
 
 

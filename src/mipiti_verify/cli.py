@@ -13,8 +13,10 @@ import click
 from rich.console import Console
 from rich.table import Table
 
-from .client import MipitiClient
+from .client import MipitiClient, by_subject
 from .ecdsa_curves import ecdsa_for
+from .privacy_cli import COMMANDS as PRIVACY_COMMANDS
+from .privacy_cli import plain, say, show
 from .runner import Runner, BINDING_OTHER_REPO, BINDING_UNBOUND, model_binding, repo_slug
 
 # Force unbuffered output so CI and MCP tool runners see progress in real-time.
@@ -120,6 +122,15 @@ _HINT_RUN_TAMPER = (
     "Treat this run as untrusted; ask the report issuer to re-run "
     "verification in CI and re-export."
 )
+_KEY_NOT_PINNED = (
+    "this run is signed with the customer's own key, and neither "
+    "--expected-workspace-key nor --expected-customer-key was supplied: the "
+    "key a package names proves nothing by itself."
+)
+_HINT_KEY_NOT_PINNED = (
+    "Get the key's fingerprint from its owner, not from this report, and "
+    "audit again with --expected-workspace-key."
+)
 _HINT_UNVERIFIABLE_SERIALIZATION = (
     "Ask the report issuer to re-run verification in CI; a fresh run "
     "is verifiable by construction. The document signature above "
@@ -133,9 +144,9 @@ _HINT_NO_SIGSTORE = (
     "Ask the issuer to enable OIDC attestation in the CI job, or use "
     "the offline DSSE attestation path."
 )
-_HINT_MANIFEST_ONLY = (
-    "Ask the issuer to re-run verification in CI to restore "
-    "end-to-end run provenance."
+_HINT_NOT_SHOWN = (
+    "Have the project's CI run verification again, signing its results, and "
+    "ask for a new report."
 )
 _HINT_BUNDLE_UNBOUND = (
     "Ask the report issuer to re-export the report from a current "
@@ -410,6 +421,10 @@ def main() -> None:
     """Turnkey CI verification for Mipiti threat model assertions."""
 
 
+for _command in PRIVACY_COMMANDS:
+    main.add_command(_command)
+
+
 @main.command(name="attest-tests")
 @click.option("--junit", "junit_path", required=True,
               type=click.Path(exists=True, dir_okay=False),
@@ -558,13 +573,11 @@ def _attest_run_options(command):
                            "symbol is a function, 'Class.method' or 'kind:name' "
                            "(module:, task:, always:, property:, assert:, "
                            "architecture:, process:, ...).")),
-        click.option("--from-model", "model_id", default=None,
-                     help=("Take the pairs from this model's test_attested assertions "
-                           "that name a mechanism, fetched with the same credentials "
-                           "'run' uses (MIPITI_API_KEY / MIPITI_BASE_URL).")),
-        click.option("--api-key", envvar="MIPITI_API_KEY", default=None, help="Mipiti API key (with --from-model)"),
-        click.option("--base-url", envvar="MIPITI_BASE_URL", default=None, help="API base URL (with --from-model)"),
-        click.option("--repo", default="", help="Repository scope for --from-model (default: auto-detected)"),
+        click.option("--pairs-from", "pairs_file", default=None,
+                     type=click.Path(exists=True, dir_okay=False),
+                     help=("Take the pairs a model names from the file 'fetch-pairs' wrote "
+                           "in a job of its own. Only those approved by a key in "
+                           ".mipiti/approvers are run.")),
         click.option("--project-root", type=click.Path(exists=True), default=".",
                      help="Checkout the tests run in (default: .)"),
         click.option("--commit", default="", help="Commit the run covers (default: CI env or .git/HEAD)"),
@@ -619,44 +632,119 @@ def _attest_run_options(command):
     return command
 
 
-def _collect_pairs(pair_specs: tuple, model_id, api_key, base_url, repo, root) -> list:
+def _refuse_beside_keys() -> None:
+    """Stop before any of the project's code runs where it could read a key."""
+    import os
+
+    from .keyless import held_keys
+
+    held = held_keys(os.environ)
+    if held:
+        click.echo(
+            f"Error: {', '.join(held)} set in this step. This command runs your project's "
+            "code, which could read it. Run it in a job that holds none: 'mipiti-verify "
+            "fetch-pairs' fetches the pairs a model names in a job of its own (README: "
+            "'Dependence and reach in a job of their own').", err=True)
+        raise SystemExit(1)
+
+
+def _approved(checks: list, model_id: str, root) -> list:
+    """The fetched checks a listed key approved, their references opened: a
+    test the file names is run only where the customer's side approved
+    exactly it. The others are told and named to no runner."""
+    from .approvals import ApprovalError
+    from .checkout import Checkout
+    from .code_refs import RefError
+
+    checkout = Checkout(root)
+    out: list = []
+    try:
+        for a in checks:
+            opened, _why, words = checkout.admit(model_id, a)
+            if opened is None:
+                click.echo(f"{a.get('id', '')}: {words}", err=True)
+            else:
+                out.append(opened)
+    except (ApprovalError, RefError) as e:
+        click.echo(f"Error: {e}", err=True)
+        raise SystemExit(1)
+    return out
+
+
+def _collect_pairs(pair_specs: tuple, pairs_file, root) -> tuple[list, str]:
+    """``(the pairs to run, the model a file of them names)``."""
+    from pathlib import Path as _Path
+
     from .attestation import AttestationError
     from .dependence import pairs_from_assertions, parse_pair
-    from .runner import _auto_detect_repo
+    from .keyless import PairsError, read_pairs
 
     pairs: list[tuple[str, str]] = []
+    model_id = ""
     try:
         for spec in pair_specs:
             pairs.append(parse_pair(spec))
-    except AttestationError as e:
+        if pairs_file:
+            model_id, checks = read_pairs(_Path(pairs_file))
+            approved = _approved(checks, model_id, root)
+            for pair in pairs_from_assertions({"controls": {"": approved}}):
+                if pair not in pairs:
+                    pairs.append(pair)
+    except (AttestationError, PairsError) as e:
         click.echo(f"Error: {e}", err=True)
         raise SystemExit(1)
-
-    if model_id:
-        try:
-            client = MipitiClient(api_key=api_key, base_url=base_url)
-        except ValueError as e:
-            click.echo(f"Error: {e}", err=True)
-            raise SystemExit(1)
-        try:
-            payload = client.get_all_assertions(
-                model_id, repo=repo or _auto_detect_repo(root))
-        except Exception as e:  # noqa: BLE001
-            click.echo(f"Error: could not fetch assertions for {model_id}: {e}", err=True)
-            raise SystemExit(1)
-        finally:
-            client.close()
-        for pair in pairs_from_assertions(payload):
-            if pair not in pairs:
-                pairs.append(pair)
 
     if not pairs:
         click.echo(
             "Error: nothing to run. Pass --pair <test>=<file>::<symbol> or "
-            "--from-model <id> (whose test_attested assertions name a "
-            "mechanism).", err=True)
+            "--pairs-from <file>, as 'mipiti-verify fetch-pairs' wrote it (approved "
+            "test_attested assertions that name a mechanism).", err=True)
         raise SystemExit(1)
-    return pairs
+    return pairs, model_id
+
+
+@main.command(name="fetch-pairs")
+@click.argument("model_id")
+@click.option("--output", "output", default="", type=click.Path(dir_okay=False),
+              help="File to write (default: .mipiti/test-pairs.json below --project-root)")
+@click.option("--api-key", envvar="MIPITI_API_KEY", default=None, help="Mipiti API key")
+@click.option("--base-url", envvar="MIPITI_BASE_URL", default=None, help="API base URL")
+@click.option("--repo", default="", help="Repository scope (default: auto-detected)")
+@click.option("--project-root", type=click.Path(exists=True), default=".",
+              help="Checkout (default: .)")
+def fetch_pairs(model_id: str, output: str, api_key: str | None, base_url: str | None,
+                repo: str, project_root: str) -> None:
+    """Fetch the tests a model names, for a job that holds no key to run.
+
+    Writes every test_attested assertion of MODEL_ID that names a mechanism
+    to a file, as the server holds it: its paths encrypted, its approval
+    beside it. Runs nothing. The job that runs your tests, which holds no
+    Mipiti key, reads the file and checks each approval itself:
+
+        mipiti-verify attest-dependence --pairs-from .mipiti/test-pairs.json
+    """
+    from pathlib import Path as _Path
+
+    from .keyless import PAIRS_FILE, checks_of, write_pairs
+    from .runner import _auto_detect_repo
+
+    root = _Path(project_root)
+    try:
+        client = MipitiClient(api_key=api_key, base_url=base_url)
+    except ValueError as e:
+        click.echo(f"Error: {e}", err=True)
+        raise SystemExit(1)
+    try:
+        payload = client.get_all_assertions(model_id, repo=repo or _auto_detect_repo(root))
+    except Exception as e:  # noqa: BLE001
+        click.echo(f"Error: could not fetch assertions for {model_id}: {e}", err=True)
+        raise SystemExit(1)
+    finally:
+        client.close()
+    path = _Path(output) if output else root / PAIRS_FILE
+    checks = checks_of(payload)
+    write_pairs(path, model_id, checks)
+    click.echo(f"Fetched {len(checks)} test(s) that name a mechanism -> {path}")
 
 
 def _resolve_adapter(root, pairs, runner_name, run_cmd, coverage_cmd, coverage_file, build_cmd=""):
@@ -727,8 +815,7 @@ def _echo_provenance(provenance: str) -> None:
                     "the disable strategy, the command runs the tests)."))
 @click.option("--suite-junit", default="", envvar="MIPITI_SUITE_JUNIT",
               help="Suite mode: the JUnit report --suite-cmd writes, relative to the project root")
-def attest_dependence(pair_specs: tuple, model_id: str | None, api_key: str | None,
-                      base_url: str | None, repo: str, project_root: str,
+def attest_dependence(pair_specs: tuple, pairs_file: str | None, project_root: str,
                       commit: str, runner_name: str, run_cmd: str, coverage_cmd: str,
                       coverage_file: str, strategy: str, build_cmd: str, timeout: int,
                       total_timeout: int, key_path: str, key_passphrase: str,
@@ -788,7 +875,8 @@ def attest_dependence(pair_specs: tuple, model_id: str | None, api_key: str | No
         raise SystemExit(1)
 
     root = _Path(project_root)
-    pairs = _collect_pairs(pair_specs, model_id, api_key, base_url, repo, root)
+    _refuse_beside_keys()
+    pairs, model_id = _collect_pairs(pair_specs, pairs_file, root)
     resolved_commit = _resolved_commit(commit, root)
     adapter = _resolve_adapter(root, pairs, runner_name, run_cmd, coverage_cmd, coverage_file,
                                build_cmd)
@@ -876,8 +964,7 @@ def attest_dependence(pair_specs: tuple, model_id: str | None, api_key: str | No
                     "reach_scope = \"suite\". Information only: per-test reach is "
                     "undefined for such a harness, so this never establishes the reach "
                     "fact. Needs --coverage-file."))
-def attest_reach(pair_specs: tuple, model_id: str | None, api_key: str | None,
-                 base_url: str | None, repo: str, project_root: str,
+def attest_reach(pair_specs: tuple, pairs_file: str | None, project_root: str,
                  commit: str, runner_name: str, run_cmd: str, coverage_cmd: str,
                  coverage_file: str, strategy: str, build_cmd: str, timeout: int, total_timeout: int,
                  key_path: str, key_passphrase: str, sigstore_tuf_url: str,
@@ -924,7 +1011,8 @@ def attest_reach(pair_specs: tuple, model_id: str | None, api_key: str | None,
         raise SystemExit(1)
 
     root = _Path(project_root)
-    pairs = _collect_pairs(pair_specs, model_id, api_key, base_url, repo, root)
+    _refuse_beside_keys()
+    pairs, model_id = _collect_pairs(pair_specs, pairs_file, root)
     resolved_commit = _resolved_commit(commit, root)
     adapter = _resolve_adapter(root, pairs, runner_name, run_cmd, coverage_cmd, coverage_file,
                                build_cmd)
@@ -1067,7 +1155,9 @@ def attest_construction(boundary_type: str, probe_paths: tuple, language: str,
     source mutation. A probe the toolchain REFUSES is the outcome this
     command records; a probe that compiles means the type does not constrain
     what reaches it, and the command exits non-zero without writing a
-    statement. Nothing is executed -- a probe is compiled, never run.
+    statement. The probe is compiled, never run; compiling can run the
+    project's own build scripts, so this belongs in a job that holds no
+    Mipiti key, and is refused beside one.
     """
     import shlex
     from pathlib import Path as _Path
@@ -1082,6 +1172,7 @@ def attest_construction(boundary_type: str, probe_paths: tuple, language: str,
     )
     from .languages.definitions import language_of
 
+    _refuse_beside_keys()
     root = _Path(project_root).resolve()
     resolved_commit = _resolved_commit(commit, root)
 
@@ -1277,7 +1368,8 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
     type=PRIVATE_KEY,
     envvar="MIPITI_WORKSPACE_SIGNING_KEY",
     help=(
-        "PEM ECDSA P-256 private key for workspace-attested submission: "
+        "The workspace's PEM ECDSA P-256 private key, which signs the run's "
+        "statement (its model, pipeline, assertions and results) offline: "
         "the file's path, or the PEM text itself (a CI secret as held). "
         "Used when no OIDC token is available (Jenkins, Buildkite, "
         "self-managed GitLab without ID tokens), or when "
@@ -1332,8 +1424,8 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
         "vault-transit:<mount>/<key> (Vault Enterprise or OpenBao transit, "
         "VAULT_ADDR with VAULT_TOKEN or VAULT_ROLE). "
         "Every attested submission then also carries an ML-DSA-87 signature "
-        "by it: over the same bytes as a workspace-key signature "
-        "(--workspace-signing-key) or customer DSSE bundle (--customer-key), "
+        "by it: over the same bytes as the signature of a workspace key "
+        "(--workspace-signing-key) or customer key (--customer-key), "
         "and over the run's results hash for a keyless (Sigstore) run. "
         "Required for every run by a workspace that registered the matching "
         "public key. Never used alone: with no workspace key, customer key "
@@ -1397,19 +1489,7 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
         "evidence. There is deliberately no form that names every assertion: "
         "one in a CI configuration would re-judge the whole suite on every "
         "run, and a verdict settled by repetition is not settled by evidence."))
-@click.option("--component", "component_id", default=None, help="Component ID to scope verification (only verify assertions for controls in this component). Auto-detect from git remote if not specified.")
-@click.option(
-    "--component-path/--no-component-path",
-    "auto_component_path",
-    default=True,
-    help=(
-        "When --component is set, automatically resolve the component's "
-        "declared 'path' under --project-root for monorepos (e.g., "
-        "services/auth). Pass --no-component-path when invoking the CLI "
-        "from inside the component sub-directory to avoid double-prefixing. "
-        "Default: on."
-    ),
-)
+@click.option("--component", "component_id", default=None, help="Verify only the assertions of this component's controls. It chooses which are verified; their paths are taken from --project-root all the same.")
 def run(
     model_id: str | None,
     run_all: bool,
@@ -1439,7 +1519,6 @@ def run(
     tier2_consistency_n: int | None,
     rejudge: tuple,
     component_id: str | None,
-    auto_component_path: bool,
     workspace_pq_signing_key_path: str | None = None,
 ) -> None:
     """Run verification against pending assertions for MODEL_ID.
@@ -1527,7 +1606,6 @@ def run(
             tier2_consistency_n=tier2_consistency_n,
             rejudge=frozenset(rejudge or ()),
             component_id=component_id,
-            auto_component_path=auto_component_path,
         )
     except ValueError as e:
         console.print(f"[red]Error:[/red] {e}")
@@ -1824,14 +1902,16 @@ def verify(
 def cite(spans: tuple[str, ...], project_root: str) -> None:
     """Cite code by its digest, computed here (no API key needed).
 
-    Each SPAN is <path>:<N> or <path>:<N-M>, relative to the project root.
-    Prints a JSON array of {path, lines, digest}, the form a behavioural
-    answer's ``cites`` takes. The code itself never leaves this machine: the
-    digest is SHA-256 of the lines, each with its trailing whitespace
-    stripped, joined by line breaks, the same digest ``run`` checks on every
-    CI run. A file the file-access rule refuses (a secret-bearing file, one
-    the VCS reports ignored or untracked, a link out of the tree) is never
-    hashed: the command fails naming the rule.
+    Each SPAN is <path>:<N> or <path>:<N-M>, the path from the root of the
+    repository, whichever of its directories this is run in. Prints a JSON
+    array of citations, each the path, the lines and their digest encrypted
+    with the repository's path key (.mipiti/path-key), the form an answer's
+    ``cites`` takes. The code itself never leaves this machine: the digest is
+    SHA-256 of the lines, each with its trailing whitespace stripped, joined
+    by line breaks, the same digest ``run`` checks on every CI run. A file
+    the file-access rule refuses (a secret-bearing file, one the VCS reports
+    ignored or untracked, a link out of the tree) is never hashed: the
+    command fails naming the rule.
 
     \b
     Example:
@@ -1839,14 +1919,16 @@ def cite(spans: tuple[str, ...], project_root: str) -> None:
     """
     from pathlib import Path
 
+    from .checkout import Checkout
     from .cited_spans import CiteRefused, cite as cite_span
+    from .code_refs import RefError
 
-    root = Path(project_root).resolve()
+    checkout = Checkout(Path(project_root))
     out = []
     for spec in spans:
         try:
-            out.append(cite_span(root, spec))
-        except CiteRefused as e:
+            out.append(checkout.keys.seal_cite(cite_span(checkout.root, spec)))
+        except (CiteRefused, RefError) as e:
             click.echo(f"Error: {e}", err=True)
             sys.exit(1)
     click.echo(json.dumps(out))
@@ -1874,8 +1956,8 @@ def _seen_label(component: str) -> str:
 @click.option("--allow-unsigned", is_flag=True,
               help="With --open: open a report CI did not sign (you answer for what it lists)")
 @click.option("--new-agent-key", "agent_name", default=None, metavar="NAME",
-              help="Make this machine's agent key, keep it in the keychain (or an owner-only "
-                   "file), and print the line for .mipiti/seen-agents")
+              help="Print this machine's line for .mipiti/seen-agents, its key made and kept in "
+                   "the keychain (or an owner-only file) where it has none")
 @click.option("--all", "every_model", is_flag=True,
               help="Every model of the workspace with a component in this repository")
 @click.option("--fail", is_flag=True, help="Exit 1 where anything is left for a review")
@@ -1918,20 +2000,21 @@ def seen(model_id: str | None, project_root: str, key_spec: str | None, send: bo
     from pathlib import Path
 
     from .seen import load_key, new_secret
-    from .seen_check import SeenError, components_of, repo_identity
-    from .seen_locations import LocationsError, new_agent_key
+    from .seen_check import SeenError, components_of, opened_state, repo_identity
+    from .seen_locations import LocationsError, agent_line
 
     if new_key:
         click.echo(new_secret())
         return
     if agent_name is not None:
         try:
-            line, where = new_agent_key(agent_name)
+            line, where = agent_line(agent_name)
         except LocationsError as e:
             click.echo(f"Error: {e}", err=True)
             sys.exit(1)
-        click.echo(f"Kept this machine's agent key in {where}. Add this line to "
-                   ".mipiti/seen-agents and commit it:", err=True)
+        if where:
+            click.echo(f"Kept this machine's key in {where}.", err=True)
+        click.echo("Add this line to .mipiti/seen-agents and commit it:", err=True)
         click.echo(line)
         return
     root = Path(project_root).resolve()
@@ -1962,7 +2045,7 @@ def seen(model_id: str | None, project_root: str, key_spec: str | None, send: bo
             for m in client.list_models():
                 state = client.get_seen(str(m["id"]), repo)
                 if state is not None and not components_of(state, repo)[1]:
-                    targets.append((str(m["id"]), state))
+                    targets.append((str(m["id"]), opened_state(state, root, repo)))
             if not targets:
                 console.print(f"No model of the workspace has a component in {repo}.")
         else:
@@ -1970,7 +2053,7 @@ def seen(model_id: str | None, project_root: str, key_spec: str | None, send: bo
             if state is None:
                 click.echo("This server does not track the code a model has seen.", err=True)
                 return
-            targets = [(model_id, state)]
+            targets = [(model_id, opened_state(state, root, repo))]
         for mid, state in targets:
             if every_model and output_format != "json":
                 console.print(f"[bold]{mid}[/bold]")
@@ -1992,7 +2075,7 @@ def _seen_open(root, model_id: str, ref: str | None, allow_unsigned: bool, outpu
     since, opened with this machine's agent key: the exit status."""
     from .seen_check import SeenError, _git, repo_identity
     from .seen_locations import LocationsError, associated_data, load_agent_key, open_sealed
-    from .seen_locations import signature_problem, unit_order
+    from .seen_locations import as_reported, signature_problem, unit_order
 
     try:
         repo = repo_identity(root)
@@ -2014,8 +2097,12 @@ def _seen_open(root, model_id: str, ref: str | None, allow_unsigned: bool, outpu
         click.echo(f"No report stands on {ref} for {repo}: CI has not reported on it, or "
                    "this server does not track the code a model has seen.", err=True)
         return 1
-    body = got.get("report") or {}
-    problem = signature_problem(got.get("sigstore_bundle") or "", body)
+    try:
+        body, signature, marked = as_reported(got, model_id=model_id, repo=repo, ref=ref)
+    except LocationsError as e:
+        click.echo(f"Error: {e}", err=True)
+        return 1
+    problem = signature_problem(signature, body)
     if problem and not allow_unsigned:
         click.echo(f"Error: {problem}. The platform could have written this report; open it "
                    "only with --allow-unsigned, answering yourself for what it lists.",
@@ -2038,7 +2125,6 @@ def _seen_open(root, model_id: str, ref: str | None, allow_unsigned: bool, outpu
     except LocationsError as e:
         click.echo(f"Error: {e}", err=True)
         return 1
-    marked = set(got.get("marked") or [])
     listed = [(comp, u) for comp in sorted(unseen) for u in unseen[comp]]
     units = []
     for (comp, u), (path, lines) in zip(listed, where):
@@ -2056,14 +2142,13 @@ def _seen_open(root, model_id: str, ref: str | None, allow_unsigned: bool, outpu
                                "units": units}))
         return 0
     if problem:
-        console.print(f"[red]Not CI's report ({problem}): opened as you asked.[/red]")
-    console.print(f"{ref} at {body.get('commit')}: read each range there "
-                  f"(git show {body.get('commit')}:<path>).")
+        say(f"Not CI's report ({plain(problem)}): opened as you asked.")
+    say(f"{plain(ref)}: read each range at the report's commit (git show <commit>:<path>).")
+    show("commit", body.get("commit"))
     if not units:
-        console.print("[green]Nothing left unmarked.[/green]")
+        say("Nothing left unmarked.")
     for u in units:
-        console.print(f"  {_seen_label(u['component_id'])}: {u['path']}:{u['lines']} "
-                      f"({u['kind']})")
+        show(_seen_label(u["component_id"]), f"{u['path']}:{u['lines']} ({u['kind']})", "  ")
     return 0
 
 
@@ -2163,8 +2248,15 @@ def _seen_fails(open_components: set[str], tiers: dict, fail_tier: str | None) -
 @click.argument("model_id")
 @click.option("--api-key", envvar="MIPITI_API_KEY", help="Mipiti API key")
 @click.option("--base-url", envvar="MIPITI_BASE_URL", default=None, help="API base URL")
-def list_pending(model_id: str, api_key: str | None, base_url: str | None) -> None:
-    """Show pending assertions summary for MODEL_ID."""
+@click.option("--repo", default="", help="Repository scope (default: auto-detected)")
+def list_pending(model_id: str, api_key: str | None, base_url: str | None, repo: str) -> None:
+    """Show what MODEL_ID has pending for this repository, by what it is
+    evidence for."""
+    from pathlib import Path
+
+    from .runner import _auto_detect_repo
+
+    repo = repo or _auto_detect_repo(Path("."))
     try:
         client = MipitiClient(api_key=api_key, base_url=base_url)
     except ValueError as e:
@@ -2172,8 +2264,8 @@ def list_pending(model_id: str, api_key: str | None, base_url: str | None) -> No
         sys.exit(1)
 
     try:
-        t1 = client.get_pending(model_id, tier=1)
-        t2 = client.get_pending(model_id, tier=2)
+        t1 = client.get_pending(model_id, tier=1, repo=repo)
+        t2 = client.get_pending(model_id, tier=2, repo=repo)
     except Exception as e:
         console.print(f"[red]Error:[/red] {e}")
         sys.exit(1)
@@ -2181,15 +2273,13 @@ def list_pending(model_id: str, api_key: str | None, base_url: str | None) -> No
         client.close()
 
     table = Table(title=f"Pending Assertions for {model_id}")
-    table.add_column("Control")
+    table.add_column("Evidence for")
     table.add_column("Tier 1", justify="right")
     table.add_column("Tier 2", justify="right")
 
-    all_ctrls = sorted(set(list(t1.get("controls", {}).keys()) + list(t2.get("controls", {}).keys())))
-    for ctrl_id in all_ctrls:
-        t1_count = len(t1.get("controls", {}).get(ctrl_id, []))
-        t2_count = len(t2.get("controls", {}).get(ctrl_id, []))
-        table.add_row(ctrl_id, str(t1_count), str(t2_count))
+    first, second = by_subject(t1), by_subject(t2)
+    for subject in sorted(set(first) | set(second)):
+        table.add_row(subject, str(len(first.get(subject, []))), str(len(second.get(subject, []))))
 
     console.print(table)
 
@@ -3702,6 +3792,66 @@ def _commitments_summary_lines(report) -> list[str]:
     return lines
 
 
+def _standing_lines(report, pinned: bool) -> list[str]:
+    """What the package files of each assertion, and what shows it."""
+    from rich.markup import escape
+
+    lines = [f"  {len(report.passing)}/{len(report.filed)} assertion(s) are filed as passing "
+             "and shown by the signed run each status names"]
+    if report.failing:
+        lines.append(f"  [red]{len(report.failing)} filed as failed, undecided or not run: "
+                     + escape(", ".join(sorted({f[0] for f in report.failing})[:10])) + "[/red]")
+    if report.pending:
+        lines.append(f"  [yellow]{len(report.pending)} filed with a tier still pending"
+                     "[/yellow]")
+    for colour, word, found in (("red", "Contradicted", report.contradicted),
+                                ("red" if pinned else "yellow", "Not shown", report.not_shown)):
+        for f in found[:_STANDING_SHOWN]:
+            lines.append(f"  [{colour}]{word}: "
+                         + escape(f.assertion_id + (f" under {f.subject}" if f.subject else "")
+                                  + f": {f.problem}")
+                         + f"[/{colour}]")
+        if len(found) > _STANDING_SHOWN:
+            lines.append(f"  [{colour}]{word}: {len(found) - _STANDING_SHOWN} more[/{colour}]")
+    return lines
+
+
+#: How many filings of each kind are named; the count says the rest.
+_STANDING_SHOWN = 20
+
+
+def _render_standing(report, *, pinned: bool) -> None:
+    """Render the filed statuses held to the signed results
+    (``evidence_ties.standing``)."""
+    if not (report.filed or report.not_shown):
+        return
+    console.print("\n[bold]Filed statuses (held to the signed runs they name)[/bold]")
+    for line in _standing_lines(report, pinned):
+        console.print(line)
+    if report.not_shown:
+        _remediation_hint(_HINT_NOT_SHOWN)
+
+
+def _ties_line(report) -> str:
+    """How many assertions are filed as the customer's side approved them."""
+    line = (f"  {len(report.confirmed)}/{report.total} assertion(s) are filed under what a "
+            "verified run shows they were approved for, its text unchanged")
+    if report.unseen:
+        line += f"; for {len(report.unseen)} no verified run here signs an approval"
+    return line
+
+
+def _render_ties(report) -> None:
+    """Render what each assertion was approved as evidence for
+    (``evidence_ties``), beside where the package files it."""
+    from rich.markup import escape
+
+    console.print("\n[bold]Evidence as approved (what each check was approved for)[/bold]")
+    console.print(_ties_line(report))
+    for f in report.differing:
+        console.print(f"  [yellow]{escape(f'{f.assertion_id}: {f.problem}')}[/yellow]")
+
+
 def _behavioural_summary_lines(report) -> list[str]:
     """The summary output's account of the group decisions: how many each
     source decided, and how their certificates and proofs fared."""
@@ -3749,6 +3899,7 @@ _MANIFEST_SECTIONS: tuple[str, ...] = (
     "verification_run",
     "composition",
     "functional_tests",
+    "node_assertions",
     "findings",
     "assertions_by_functional_test",
     "contributing_runs",
@@ -4103,6 +4254,7 @@ def _verify_audit_pack_manifest(
 
 _RUN_STATUS_VERIFIED = "VERIFIED"
 _RUN_STATUS_TAMPER = "TAMPER-MISMATCH"
+_RUN_STATUS_UNPINNED = "KEY NOT PINNED"
 _RUN_STATUS_UNRESOLVED = "UNRESOLVED KEY"
 _RUN_STATUS_UNVERIFIABLE = "UNVERIFIABLE SERIALIZATION"
 _RUN_STATUS_UNSIGNED = "UNSIGNED"
@@ -4110,6 +4262,7 @@ _RUN_STATUS_UNSIGNED = "UNSIGNED"
 _RUN_STATUS_MARKUP = {
     _RUN_STATUS_VERIFIED: "[green]VERIFIED[/green]",
     _RUN_STATUS_TAMPER: "[red]TAMPER-MISMATCH[/red]",
+    _RUN_STATUS_UNPINNED: "[red]KEY NOT PINNED[/red]",
     _RUN_STATUS_UNRESOLVED: "[yellow]UNRESOLVED KEY[/yellow]",
     _RUN_STATUS_UNVERIFIABLE: "[yellow]UNVERIFIABLE SERIALIZATION[/yellow]",
     _RUN_STATUS_UNSIGNED: "[yellow]UNSIGNED[/yellow]",
@@ -4169,12 +4322,6 @@ def _render_provenance_health(ph: dict) -> None:
             "Attestations expired:         ", "attestations_expired",
             warn_when_positive=True,
         )
-    if ph.get("resolution_window_truncated"):
-        console.print(
-            "  [yellow]Resolution window truncated — the embedded run "
-            "history does not reach back to every assertion's "
-            "status-determining run.[/yellow]"
-        )
     warnings = ph.get("warnings")
     if isinstance(warnings, list):
         for w in warnings:
@@ -4199,12 +4346,6 @@ def _provenance_health_caveats(ph: dict) -> list[tuple[str, str | None]]:
         for w in warnings:
             if isinstance(w, str) and w.strip():
                 out.append((f"Producer warning: {w}", None))
-    if ph.get("resolution_window_truncated"):
-        out.append((
-            "Resolution window truncated — the embedded run history does "
-            "not reach back to every assertion's status-determining run.",
-            None,
-        ))
     near_expiry = ph.get("attestations_near_expiry")
     if isinstance(near_expiry, int) and near_expiry > 0:
         out.append((f"{near_expiry} attestation(s) near expiry.", None))
@@ -4245,6 +4386,17 @@ def _print_assertion_summary_row(r: dict) -> None:
             console.print(f"      {first_line}")
 
 
+def _certificate_failure(cert, statement) -> str:
+    """Why a keyless run's certificate does not name the repository whose CI
+    signed it, at the commit its statement says it is of, or ``""``."""
+    from .seen_locations import certificate_problem
+
+    predicate = statement.get("predicate") if isinstance(statement, dict) else None
+    pipeline = predicate.get("pipeline") if isinstance(predicate, dict) else None
+    commit = pipeline.get("commit_sha") if isinstance(pipeline, dict) else None
+    return certificate_problem(cert, commit=str(commit or ""))
+
+
 def _verify_run_sigstore_bundle(
     bundle_json: str,
     bundle_bind_hash: str,
@@ -4252,8 +4404,10 @@ def _verify_run_sigstore_bundle(
     expected_issuer: str | None,
     sigstore_tuf_url: str | None,
     sigstore_trust_config_path: str | None,
+    signed: list | None = None,
 ) -> tuple[bool, str]:
-    """Verify one contributing run's Sigstore bundle.
+    """Verify one contributing run's Sigstore bundle. The predicate of one
+    that verifies is added to ``signed``.
 
     Same trust chain as the package-level bundle path: Fulcio cert
     chain, Rekor inclusion proof, DSSE signature, plus the auditor's
@@ -4312,6 +4466,9 @@ def _verify_run_sigstore_bundle(
                 f"unexpected DSSE payload type: {payload_type!r}",
             )
         statement = json.loads(payload_bytes)
+        problem = _certificate_failure(bundle.signing_certificate, statement)
+        if problem:
+            return (False, problem)
         expected_digest = (
             bundle_bind_hash[len("sha256:"):]
             if bundle_bind_hash.startswith("sha256:")
@@ -4329,6 +4486,8 @@ def _verify_run_sigstore_bundle(
                 "bundle_bind_hash — the bundle was signed over a different "
                 "value than the run entry claims",
             )
+        if signed is not None:
+            signed.append(statement.get("predicate"))
         return (True, "")
     except Exception as e:
         return (False, str(e))
@@ -4376,27 +4535,18 @@ def _fingerprint_of_key(public_key) -> str:
 
 
 def _run_pq_failure(ci: dict, signed_hash: str, ecdsa_kid: str, key_url: str,
-                    field: str = "signature", pq_trust=None, workspace_pin: str = "") -> str:
-    """Why a run's ML-DSA-87 signature over ``signed_hash`` (its
-    ``post_quantum`` block's ``field``) fails, or ``""`` where it verifies or
-    nothing requires one. Checked against ``pq_trust`` (a key set, or a
-    function of the ECDSA kid giving one), else the JWKS this run fetched,
-    where it fetched one, else the run's own copy of the key. A
-    workspace-signed run whose ECDSA key that set pairs with nothing is
-    paired with the auditor's pin of the workspace's companion
-    (``workspace_pin``, ``--expected-workspace-pq-key``): the pin is the key
-    set the auditor holds for that workspace."""
+                    field: str = "signature", pq_trust=None) -> str:
+    """Why the platform's ML-DSA-87 signature over a run's ``signed_hash``
+    (its ``post_quantum`` block's ``field``) fails, or ``""`` where it
+    verifies or nothing requires one. Checked against ``pq_trust`` (a key
+    set, or a function of the ECDSA kid giving one), else the JWKS this run
+    fetched, where it fetched one, else the run's own copy of the key."""
     from . import post_quantum as PQ
 
     if callable(pq_trust):
         pq_trust = pq_trust(ecdsa_kid)
     if pq_trust is None:
         pq_trust = _pq_trust_from_jwks(key_url)
-    if workspace_pin and (ci or {}).get("key_source") == "workspace" and not (
-            pq_trust is not None and pq_trust.companion_of(ecdsa_kid)):
-        pq_trust = PQ.TrustedKeys(
-            source="--expected-workspace-pq-key", companions={ecdsa_kid: workspace_pin},
-            keys=dict(pq_trust.keys) if pq_trust is not None else {})
 
     block = ci.get("post_quantum")
     block = block if isinstance(block, dict) else {}
@@ -4417,11 +4567,10 @@ def _workspace_pq_pin_failure(ci: dict, results_hash: str, pin: str) -> str:
     companion (``--expected-workspace-pq-key``), or ``""``.
 
     A workspace with a companion has every run signed by it, so every row
-    must carry the companion's signature over the row's results hash: a
-    workspace-signed row in its ``post_quantum`` block (no other signer's
-    record is kept there for it), any other row (keyless, notarized by the
-    platform alone) in its ``workspace_post_quantum`` block, and a customer
-    DSSE row in its bundle (``dsse_bundle``), over the bundle's PAE; the
+    must carry the companion's signature: one signed with the workspace's key
+    in its bundle (``dsse_bundle``), over the bundle's PAE, and any other
+    (keyless, notarized by the platform alone) in its
+    ``workspace_post_quantum`` block, over the row's results hash; the
     latest row and every contributing one alike. The key is the pinned one:
     its copy in the row must hash to the pin, and a row with no signature,
     one by another key or one that does not verify fails. Nothing here reads
@@ -4443,8 +4592,7 @@ def _workspace_pq_pin_failure(ci: dict, results_hash: str, pin: str) -> str:
                   "algorithm": bundle.get("pq_algorithm"),
                   "public_key": bundle.get("pq_public_key")}
     else:
-        name = "post_quantum" if ci.get("key_source") == "workspace" else "workspace_post_quantum"
-        fields = ci.get(name)
+        fields = ci.get("workspace_post_quantum")
         fields = fields if isinstance(fields, dict) else {}
         if not isinstance(results_hash, str) or not results_hash:
             return ("workspace post-quantum pin: the row has no results hash for the "
@@ -4464,42 +4612,69 @@ def _workspace_pq_pin_failure(ci: dict, results_hash: str, pin: str) -> str:
             if result.status != PQ.DUAL else "")
 
 
+#: Why a run whose signature is over its results' hash alone proves nothing.
+_ROWS_ONLY_SIGNATURE = (
+    "signed with a workspace key over its results alone, which names neither the model nor "
+    "the pipeline: run verification again with a current mipiti-verify."
+)
+
+
+def _pinned_key_fingerprint(customer_key_path: str | None, workspace_key: str | None) -> str:
+    """The one key the auditor pins for runs signed with the customer's own:
+    the fingerprint of ``--expected-customer-key``'s file, or
+    ``--expected-workspace-key`` as given. Both name the workspace's
+    registered key, so two that differ are a usage error."""
+    from pathlib import Path
+
+    from .customer_dsse_verifier import key_fingerprint
+
+    given = (workspace_key or "").strip().lower().removeprefix("sha256:")
+    if not customer_key_path:
+        return given
+    try:
+        held = key_fingerprint(Path(customer_key_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        console.print(f"[red]Error:[/red] --expected-customer-key could not be read ({e}).")
+        raise SystemExit(2) from e
+    if given and given != held:
+        console.print(
+            "[red]Error:[/red] --expected-customer-key and --expected-workspace-key name "
+            f"different keys ({held} and {given}). A workspace registers one key: pin it once.")
+        raise SystemExit(2)
+    return held
+
+
 def _contributing_dsse_failure(rci: dict, bundle_raw: str, results_hash: str,
-                               expected_customer_key_path: str, workspace_pq_pin: str) -> str:
-    """Why a contributing customer DSSE run fails, or ``""``: its bundle
+                               key_pin: str, workspace_pq_pin: str,
+                               signed: list | None = None) -> str:
+    """Why a contributing customer DSSE run fails, or ``""``, its predicate
+    then added to ``signed``: its bundle
     verified as the latest run's is (``verify_customer_dsse_bundle``)
     against the auditor-pinned customer key, the Statement bound to the
     run's ``bundle_bind_hash`` (else its results hash), its ML-DSA-87
     companion paired with the workspace pin where there is one. A run
-    with no bundle, or audited without ``--expected-customer-key``, fails
-    closed: the bundle's own key proves nothing."""
-    from pathlib import Path
-
+    with no bundle, or audited with no key pinned (``key_pin``), fails
+    closed: the bundle's own key proves nothing (``_KEY_NOT_PINNED``)."""
     from .customer_dsse_verifier import (
         CustomerDsseVerificationError,
-        key_fingerprint,
         verify_customer_dsse_bundle,
     )
 
     if not bundle_raw:
         return "customer DSSE run carries no dsse_bundle: nothing to verify."
-    if not expected_customer_key_path:
-        return ("customer DSSE run, and --expected-customer-key was not supplied: the "
-                "bundle's embedded key cannot be trusted without the pinned customer key.")
-    try:
-        expected_fp = key_fingerprint(
-            Path(expected_customer_key_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        return f"--expected-customer-key could not be read ({e})."
+    if not key_pin:
+        return _KEY_NOT_PINNED
     bind_hash = rci.get("bundle_bind_hash", "")
     if not isinstance(bind_hash, str) or not bind_hash:
         bind_hash = results_hash
     try:
-        verify_customer_dsse_bundle(bundle_raw, content_hash=bind_hash,
-                                    expected_fingerprint=expected_fp,
-                                    expected_pq_fingerprint=workspace_pq_pin or "")
+        verified = verify_customer_dsse_bundle(
+            bundle_raw, content_hash=bind_hash, expected_fingerprint=key_pin,
+            expected_pq_fingerprint=workspace_pq_pin or "")
     except CustomerDsseVerificationError as e:
         return f"customer DSSE bundle failed to verify ({e})."
+    if signed is not None:
+        signed.append(verified.predicate)
     return ""
 
 
@@ -4527,8 +4702,6 @@ def _dsse_pq_fields(bundle_raw) -> tuple:
 
 def _verify_contributing_runs(
     runs: list,
-    envelope_assertion_ids: set,
-    provenance_health: dict | None,
     *,
     key_url: str,
     expected_ci_identity: str | None,
@@ -4537,17 +4710,28 @@ def _verify_contributing_runs(
     sigstore_trust_config_path: str | None,
     pq_trust=None,
     workspace_pq_pin: str = "",
-    expected_customer_key_path: str = "",
+    key_pin: str = "",
+    model_id: str = "",
+    signed: list | None = None,
 ) -> dict:
-    """Verify each ``contributing_runs`` entry independently and
-    reconstruct the report's verification state from the verified runs.
+    """Verify each ``contributing_runs`` entry independently.
+    What the customer's side signed in each is added to ``signed``, as
+    ``(run id, predicate)``; what the package files is held to it by
+    ``evidence_ties.standing``. A run whose customer statement verifies is
+    verified by it, with no signature of the platform's needed beside it.
+
+    Where the customer's side signed the run, what the entry shows of it (its
+    results, its pipeline, the assertions it is said to determine) is held to
+    the signed statement for ``model_id``, and a difference fails the run.
+    Where the auditor pinned an identity (``expected_ci_identity``,
+    ``key_pin``), a run none of the pinned ones signed fails too.
 
     A customer DSSE run (``key_source`` ``customer_dsse``, or a
     ``dsse_bundle`` present) is verified as the latest run's is: its bundle
-    against the auditor-pinned customer key (``--expected-customer-key``),
-    its Statement bound to the run's hash, its ML-DSA-87 companion paired
-    with the workspace pin where there is one. Without the pinned key, or
-    without a bundle, the run fails closed.
+    against the auditor-pinned key (``--expected-customer-key`` or
+    ``--expected-workspace-key``), its Statement bound to the run's hash, its
+    ML-DSA-87 companion paired with the workspace pin where there is one.
+    Without the pinned key, or without a bundle, the run fails closed.
 
     Per-run verification, in order:
 
@@ -4573,35 +4757,35 @@ def _verify_contributing_runs(
     reported distinctly from a hash mismatch and never fails the
     verdict.
 
-    Returns a summary dict: per-status counts, the set of assertion
-    ids determined by verified runs, the manifest-only assertion set,
-    and ``failed`` (True only for tamper-shaped outcomes).
+    Returns a summary dict: per-status counts and ``failed`` (True for
+    tamper-shaped outcomes, and for a run of the customer's own key audited
+    with no key pinned).
     """
     import hashlib as _hashlib
 
     console.print(f"\n[bold]Contributing runs ({len(runs)})[/bold]")
     console.print(
-        "  [dim]Each assertion's current status was earned by its most "
-        "recent (status-determining) run; each entry below is verified "
-        "independently.[/dim]"
+        "  [dim]Each assertion's filed status names the run it is of; each "
+        "entry below is verified independently.[/dim]"
     )
 
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
     import base64 as _b64
 
+    from .evidence_ties import rows as _signed_rows
+    from .evidence_ties import shown_problem as _shown_problem
+
     counts = {
         _RUN_STATUS_VERIFIED: 0,
         _RUN_STATUS_TAMPER: 0,
+        _RUN_STATUS_UNPINNED: 0,
         _RUN_STATUS_UNRESOLVED: 0,
         _RUN_STATUS_UNVERIFIABLE: 0,
         _RUN_STATUS_UNSIGNED: 0,
     }
     malformed = 0
     sigstore_verified_count = 0
-    run_covered_aids: set = set()
-    verified_covered_aids: set = set()
-    reconstructed: dict = {}
     # One entry per well-formed run, mirroring the printed one-liner +
     # notes. The summary output mode re-renders runs from this list.
     display_rows: list[dict] = []
@@ -4627,7 +4811,6 @@ def _verify_contributing_runs(
             a for a in (aids_raw if isinstance(aids_raw, list) else [])
             if isinstance(a, str) and a
         ]
-        run_covered_aids.update(aids)
 
         rci_raw = entry.get("content_integrity")
         rci = rci_raw if isinstance(rci_raw, dict) else {}
@@ -4646,6 +4829,7 @@ def _verify_contributing_runs(
 
         notes: list[tuple[str, str]] = []  # (message, hint)
         tamper = False
+        unpinned = False
         unresolved = False
         unverifiable = False
         hash_bound = False
@@ -4695,6 +4879,9 @@ def _verify_contributing_runs(
         signature_b64 = rci.get("signature", "")
         if not isinstance(signature_b64, str):
             signature_b64 = ""
+        if rci.get("key_source") == "workspace":
+            tamper = True
+            notes.append((_ROWS_ONLY_SIGNATURE, _HINT_UNRESOLVED_KEY))
         if not tamper and signature_b64 and results_hash:
             key_source = rci.get("key_source", "")
             pub_pem = rci.get("public_key_pem", "")
@@ -4763,7 +4950,7 @@ def _verify_contributing_runs(
                 # ECDSA key with a companion.
                 pq_failure = _run_pq_failure(
                     rci, results_hash, _fingerprint_of_key(pub_key), key_url,
-                    pq_trust=pq_trust, workspace_pin=workspace_pq_pin)
+                    pq_trust=pq_trust)
                 if pq_failure:
                     signature_ok = False
                     tamper = True
@@ -4774,14 +4961,19 @@ def _verify_contributing_runs(
         dsse_raw = rci.get("dsse_bundle", "")
         if not isinstance(dsse_raw, str):
             dsse_raw = ""
+        predicates: list = []
+        dsse_ok = False
         if not tamper and (rci.get("key_source") == "customer_dsse" or dsse_raw):
             dsse_failure = _contributing_dsse_failure(
-                rci, dsse_raw, results_hash, expected_customer_key_path, workspace_pq_pin)
-            if dsse_failure:
+                rci, dsse_raw, results_hash, key_pin, workspace_pq_pin, predicates)
+            if dsse_failure == _KEY_NOT_PINNED:
+                unpinned = True
+                notes.append((dsse_failure, _HINT_KEY_NOT_PINNED))
+            elif dsse_failure:
                 tamper = True
                 notes.append((dsse_failure, _HINT_RUN_TAMPER))
             else:
-                signature_ok = True
+                signature_ok = dsse_ok = True
 
         # 3. Sigstore bundle — canonical trust anchor when present.
         # Binding is against the run entry's bundle_bind_hash (the
@@ -4812,6 +5004,7 @@ def _verify_contributing_runs(
                     expected_issuer,
                     sigstore_tuf_url,
                     sigstore_trust_config_path,
+                    predicates,
                 )
                 if ok:
                     sigstore_ok = True
@@ -4823,9 +5016,50 @@ def _verify_contributing_runs(
                         _HINT_RUN_TAMPER,
                     ))
 
+        # 4. What the entry shows of the run is what the run signed. Its own
+        # rows are read out of the statement where there is one.
+        run_rows: list | None = None
+        if results_canonical is not None:
+            try:
+                shown_rows = json.loads(results_canonical)
+            except (json.JSONDecodeError, RecursionError):
+                shown_rows = None
+            run_rows = shown_rows if isinstance(shown_rows, list) else []
+        for predicate in predicates:
+            signed_rows = _signed_rows(predicate)[1]
+            difference = _shown_problem(
+                predicate, model_id=model_id, pipeline=pipeline_raw,
+                results=signed_rows if run_rows is None else run_rows)
+            if difference:
+                tamper = True
+                notes.append((f"what the package shows of this run is not what was signed: "
+                              f"{difference}.", _HINT_RUN_TAMPER))
+            else:
+                run_rows = signed_rows
+        own = {str(r.get("assertion_id")) for r in run_rows or [] if isinstance(r, dict)}
+        if (hash_bound or predicates) and not set(aids) <= own:
+            tamper = True
+            notes.append(("the run is said to determine assertion(s) it holds no result for: "
+                          + ", ".join(sorted(set(aids) - own)[:10]) + ".", _HINT_RUN_TAMPER))
+        # 5. A pinned identity holds for every run, each signed by one of
+        # them: a run the server alone vouches for could stand in for one
+        # that failed.
+        if (expected_ci_identity or key_pin) and not (
+                dsse_ok or (sigstore_ok and expected_ci_identity)):
+            if not tamper:
+                notes.append(("no identity the auditor pinned signed this run.",
+                              _HINT_RUN_TAMPER))
+            tamper = True
+        if not tamper and signed is not None:
+            signed.extend((run_id, predicate) for predicate in predicates)
+
         # Status resolution (worst-first).
         if tamper:
             status = _RUN_STATUS_TAMPER
+        elif unpinned:
+            status = _RUN_STATUS_UNPINNED
+        elif predicates and (dsse_ok or sigstore_ok):
+            status = _RUN_STATUS_VERIFIED
         elif not rci and not bundle_json:
             status = _RUN_STATUS_UNSIGNED
             notes.append((
@@ -4866,7 +5100,8 @@ def _verify_contributing_runs(
             sigstore_str = "failed"
         else:
             sigstore_str = "no"
-        note_style = "red" if status == _RUN_STATUS_TAMPER else "yellow"
+        note_style = ("red" if status in (_RUN_STATUS_TAMPER, _RUN_STATUS_UNPINNED)
+                      else "yellow")
         run_line = (
             f"  run {short}  {submitted}  {provider}"
             f"{('/' + sha[:12]) if sha else ''}  "
@@ -4883,93 +5118,14 @@ def _verify_contributing_runs(
             "notes": [(m, h, note_style) for m, h in notes],
         })
 
-        if status == _RUN_STATUS_VERIFIED:
-            verified_covered_aids.update(aids)
-            if results_canonical is not None:
-                try:
-                    run_results = json.loads(results_canonical)
-                except json.JSONDecodeError:
-                    run_results = []
-                if isinstance(run_results, list):
-                    for r in run_results:
-                        if isinstance(r, dict) and r.get("assertion_id"):
-                            reconstructed[r["assertion_id"]] = r.get(
-                                "result", ""
-                            )
-
-    # Reconstructed model verification state from verified runs.
-    if reconstructed:
-        rec_pass = sum(1 for v in reconstructed.values() if v == "pass")
-        console.print(
-            f"\n  Reconstructed from verified runs: "
-            f"{len(reconstructed)} assertion result(s) "
-            f"([green]{rec_pass} pass[/green], "
-            f"[red]{len(reconstructed) - rec_pass} fail[/red])"
-        )
-
-    # Cross-check: an assertion counts as run-covered only when its
-    # status-determining run passed the auditor-side verification
-    # above — an embedded run that failed verification (unresolved
-    # key, unverifiable serialization, tamper, unsigned) provides no
-    # auditor-verifiable coverage. Three derived views:
-    #
-    #   manifest_only          — envelope assertions with NO embedded
-    #                            determining run at all (state asserted
-    #                            by the signed report body only).
-    #   unverified_determined  — determinations by embedded runs that
-    #                            did not pass verification, summed
-    #                            across ALL such runs.
-    #   not_verifiably_covered — envelope assertions not covered by
-    #                            any VERIFIED run. This matches the
-    #                            producer's `assertions_manifest_only`
-    #                            semantics (assertions lacking an
-    #                            auditor-verifiable run), so it is the
-    #                            value the disclosure cross-check
-    #                            compares against.
-    manifest_only = envelope_assertion_ids - run_covered_aids
-    unverified_determined = run_covered_aids - verified_covered_aids
-    not_verifiably_covered = envelope_assertion_ids - verified_covered_aids
-    if manifest_only:
-        sample = ", ".join(sorted(manifest_only)[:10])
-        suffix = ", …" if len(manifest_only) > 10 else ""
-        console.print(
-            f"\n  [yellow]{len(manifest_only)} manifest-only "
-            f"assertion(s) — present in the report's assertion records "
-            f"but not determined by any embedded run: {sample}{suffix}[/yellow]"
-        )
-        _remediation_hint(_HINT_MANIFEST_ONLY, indent="    ")
-    if unverified_determined:
-        console.print(
-            f"  [yellow]{len(unverified_determined)} assertion(s) are "
-            "determined by embedded runs that could not be fully verified "
-            "(see run statuses above).[/yellow]"
-        )
-    if provenance_health is not None:
-        claimed_mo = provenance_health.get("assertions_manifest_only")
-        if (
-            isinstance(claimed_mo, int)
-            and claimed_mo != len(not_verifiably_covered)
-        ):
-            console.print(
-                f"  [yellow]Producer disclosure disagreement: "
-                f"provenance_health.assertions_manifest_only = {claimed_mo}, "
-                f"but cross-referencing the embedded runs the auditor could "
-                f"verify finds {len(not_verifiably_covered)} assertion(s) "
-                f"without auditor-verifiable run coverage.[/yellow]"
-            )
-
     return {
         "total": len(runs),
         "counts": counts,
         "malformed": malformed,
         "display_rows": display_rows,
         "sigstore_verified": sigstore_verified_count,
-        "verified_assertion_ids": verified_covered_aids,
-        "manifest_only": manifest_only,
-        "unverified_determined": unverified_determined,
-        "not_verifiably_covered": not_verifiably_covered,
-        "reconstructed": reconstructed,
-        "failed": counts[_RUN_STATUS_TAMPER] > 0 or malformed > 0,
+        "failed": (counts[_RUN_STATUS_TAMPER] > 0 or counts[_RUN_STATUS_UNPINNED] > 0
+                   or malformed > 0),
     }
 
 
@@ -5110,12 +5266,11 @@ def _verify_contributing_runs(
     "expected_workspace_key_fingerprint",
     default=None,
     help=(
-        "Pin the expected workspace ECDSA public-key fingerprint on every "
-        "embedded workspace-signed submission. Defends against the 'compromised "
-        "Mipiti' scenario: a fabricated report containing a workspace signature "
-        "from an attacker-held key will fail verification because the "
-        "recomputed fingerprint of the public key actually used for "
-        "verification will not match the customer's known workspace key. "
+        "Pin the workspace's registered ECDSA public key by its fingerprint: "
+        "what --expected-customer-key pins by its file, and either is "
+        "enough. Every run in the package must then be signed by that key "
+        "(or by the --expected-ci-identity also pinned), so a report "
+        "fabricated with another key, or with none, fails. "
         "The fingerprint is the SHA-256 hex of the DER SubjectPublicKeyInfo "
         "encoding of the workspace's registered public key (visible in the "
         "workspace settings UI)."
@@ -5128,13 +5283,15 @@ def _verify_contributing_runs(
     type=click.Path(exists=True, dir_okay=False),
     help=(
         "Path to the customer's PEM ECDSA P-256 public key, pinned "
-        "out-of-band, for verifying customer-keyed offline DSSE "
-        "attestations (key_source = customer_dsse). The verifier "
+        "out-of-band, for verifying runs signed with the customer's own key "
+        "(--customer-key or --workspace-signing-key; key_source = "
+        "customer_dsse). The verifier "
         "reconstructs the DSSE PAE from the embedded payload, checks "
         "the signature, and requires the SHA-256 fingerprint of this "
         "pinned key's DER SubjectPublicKeyInfo to equal the key that "
         "actually signed the bundle — the vendor-independence gate. A "
-        "swapped or vendor-substituted key fails here. Required when "
+        "swapped or vendor-substituted key fails here. This or "
+        "--expected-workspace-key is required when "
         "the package carries a customer_dsse envelope: without the pin "
         "the bundle's embedded PEM cannot be trusted and the audit "
         "fails closed."
@@ -5149,7 +5306,7 @@ def _verify_contributing_runs(
         "SHA-256 of the raw public key, shown in the workspace settings). "
         "Every run in the package must then carry a verifying ML-DSA-87 "
         "signature by this key over the run's results hash (over the PAE "
-        "for a customer DSSE bundle), whatever else signed it, keyless "
+        "for a run signed with the customer's own key), whatever else signed it, keyless "
         "(Sigstore) runs included: a run without one fails. The signature "
         "is what ties a run to the pinned workspace; the package's own "
         "workspace fields are never read for it. Pin it for runs made after "
@@ -5409,15 +5566,23 @@ def audit(
     Identity pinning (defense against compromised-platform forgery): pin the
     customer's expected upstream identity via --expected-ci-identity or
     --ci-identity-from-env (Sigstore submissions) and/or --expected-workspace-key
-    (workspace-ECDSA submissions). With these pins, a fabricated report
-    containing upstream evidence bound to a different identity than the
-    customer's CI fails verification regardless of how clean the platform's
-    outer signature appears. The OIDC issuer is derived from the auditor-
-    pinned SAN's prefix (github.com → GitHub Actions, gitlab.com → GitLab);
-    self-hosted issuers require explicit --expected-issuer. Workspace-key
-    pinning recomputes the fingerprint from the public key actually used
-    for verification, so a forged package cannot pass the pin by attaching
-    an attacker-held key while claiming the customer's fingerprint.
+    or --expected-customer-key (runs signed with the customer's own key). With
+    a pin, every run in the package, the latest and each contributing one,
+    must be signed by an identity you pinned: a fabricated report bound to a
+    different identity than the customer's CI fails verification regardless
+    of how clean the platform's outer signature appears. The OIDC issuer is
+    derived from the auditor-pinned SAN's prefix (github.com → GitHub Actions,
+    gitlab.com → GitLab); self-hosted issuers require explicit
+    --expected-issuer. Key pinning recomputes the fingerprint from the public
+    key actually used for verification, so a forged package cannot pass the
+    pin by attaching an attacker-held key while claiming the customer's
+    fingerprint.
+
+    What is shown is what was signed: the model, the pipeline and every
+    result the package shows of a signed run are compared with the run's own
+    signed statement, and a difference fails the audit. A certificate names a
+    repository only where the CI service that vouched for it hosts that
+    repository.
 
     Vendor-survivability (defense against loss-of-platform): pass
     --rekor-anchor and --expected-anchor-identity to resolve the
@@ -5525,6 +5690,8 @@ def _audit_impl(
     # The key sets read are this audit's alone.
     _JWKS_DOCS.clear()
     _ANCHOR_MANIFESTS.clear()
+    key_pin = _pinned_key_fingerprint(
+        expected_customer_key_path, expected_workspace_key_fingerprint)
     # Resolve --ci-identity-from-env to an explicit SAN. Precedence:
     # explicit flag (or MIPITI_VERIFY_CI_IDENTITY env var) > auto-derive
     # flag > none. When both are set we surface a notice on divergence
@@ -5578,8 +5745,8 @@ def _audit_impl(
     # defense, so accepting this configuration silently would let
     # misconfiguration ship to production. Same precedent as
     # --expected-issuer alone (which has zero effect): fail closed.
-    # --expected-customer-key satisfies the same constraint for the
-    # customer-keyed offline DSSE path: the predicate is signed by the
+    # --expected-customer-key or --expected-workspace-key satisfies the same
+    # constraint for a run signed that way: the predicate is signed by the
     # customer's own key, and the fingerprint pin binds verification to
     # that exact key. Predicate pins are therefore meaningful (an
     # attacker cannot mint a predicate the customer's key didn't sign),
@@ -5587,13 +5754,14 @@ def _audit_impl(
     if (
         (expected_model_id or expected_commit_sha or expected_source_digest)
         and not expected_ci_identity
-        and not expected_customer_key_path
+        and not key_pin
     ):
         console.print(
             "[red]Error:[/red] --expected-model-id / --expected-commit-sha "
             "require --expected-ci-identity (or --ci-identity-from-env / "
-            "MIPITI_VERIFY_CI_IDENTITY), or --expected-customer-key for the "
-            "customer-keyed offline DSSE path. Without a pin constraining "
+            "MIPITI_VERIFY_CI_IDENTITY), or --expected-customer-key / "
+            "--expected-workspace-key for a run signed with the customer's "
+            "own key. Without a pin constraining "
             "whose key produced the attestation, an attacker can craft any "
             "predicate values matching your pins — the predicate pins offer "
             "no compromised-platform defense on their own."
@@ -5760,7 +5928,7 @@ def _audit_impl(
     # which the verifier resolves the same way as the HTML scheme:
     # JWKS-keyed public-key lookup by fingerprint, ECDSA-P256 verify.
     # When the PDF additionally carries an audit envelope (Sigstore
-    # bundles, workspace-ECDSA signatures, content_integrity payload),
+    # bundles, customer-signed statements, content_integrity payload),
     # we ALSO dispatch through the JSON audit code path so identity-
     # pinning flags work end-to-end.
     # Tracks the platform pubkey resolved by the PDF outer-signature
@@ -5788,7 +5956,8 @@ def _audit_impl(
         envelope = _extract_pdf_audit_envelope(pdf_bytes)
         pinning_requested = bool(
             expected_ci_identity
-            or expected_workspace_key_fingerprint
+            or key_pin
+            or expected_workspace_pq_fingerprint
             or expected_model_id
             or expected_commit_sha
             or expected_source_digest
@@ -5813,7 +5982,8 @@ def _audit_impl(
             if pinning_requested:
                 console.print(
                     "[red]Error:[/red] identity-pinning flags "
-                    "(--expected-ci-identity / --expected-workspace-key / "
+                    "(--expected-ci-identity / --expected-customer-key / "
+                    "--expected-workspace-key / --expected-workspace-pq-key / "
                     "--expected-model-id / --expected-commit-sha) require an "
                     "audit envelope with CI verification evidence. This PDF "
                     "is a model-only export (no CI runs yet) so pinning "
@@ -5873,7 +6043,7 @@ def _audit_impl(
     if content.strip().startswith("<!DOCTYPE") or content.strip().startswith("<html"):
         # Identity-pinning flags only apply to JSON audit packages —
         # HTML reports don't carry the upstream evidence (Sigstore
-        # bundles, workspace-ECDSA submission signatures) that those
+        # bundles, customer-signed statements) that those
         # flags pin against. Same fail-closed precedent as
         # `--expected-issuer` alone: the auditor explicitly asked for
         # an enforcement that the input format cannot deliver, so
@@ -5884,14 +6054,16 @@ def _audit_impl(
         # they must use a JSON audit package.
         if (
             expected_ci_identity
-            or expected_workspace_key_fingerprint
+            or key_pin
+            or expected_workspace_pq_fingerprint
             or expected_model_id
             or expected_commit_sha
             or expected_source_digest
         ):
             console.print(
                 "[red]Error:[/red] identity-pinning flags "
-                "(--expected-ci-identity / --expected-workspace-key / "
+                "(--expected-ci-identity / --expected-customer-key / "
+                "--expected-workspace-key / --expected-workspace-pq-key / "
                 "--expected-model-id / --expected-commit-sha) only apply to "
                 "JSON audit packages. HTML reports do not carry the upstream "
                 "evidence those flags pin against, so the configuration "
@@ -5943,7 +6115,9 @@ def _audit_impl(
     # but couldn't verify) — those are different states and conflating them
     # makes a clean Sigstore audit look broken.
     content_anchored_in_sigstore = False
-
+    # The predicates the customer's side signed, of every run whose signature
+    # verified here (``evidence_ties``).
+    signed_predicates: list = []
 
     # --- Provenance ---
     console.print("\n[bold]Provenance (Sigstore)[/bold]")
@@ -6099,6 +6273,9 @@ def _audit_impl(
                                 "(expected 'application/vnd.in-toto+json')"
                             )
                         statement = json.loads(payload_bytes)
+                        _named = _certificate_failure(cert, statement)
+                        if _named:
+                            raise ValueError(f"the run was {_named}")
                         bundle_bind_hash_raw = ci.get("bundle_bind_hash", "")
                         if not isinstance(bundle_bind_hash_raw, str):
                             bundle_bind_hash_raw = ""
@@ -6262,7 +6439,10 @@ def _audit_impl(
                             if bb_pq_failure:
                                 raise ValueError(f"bundle binding's {bb_pq_failure}")
                         provenance_verified = True
+                        signed_predicates.append(statement.get("predicate"))
                         console.print("  Bundle signature: [green]VERIFIED[/green]")
+                        from .seen_locations import certified_repo
+                        console.print(f"  Signed by CI of:  {certified_repo(cert)}")
                         console.print("  Rekor inclusion:  [green]VERIFIED[/green] (Merkle proof checked)")
                         if bundle_bind_signature:
                             console.print(
@@ -6437,7 +6617,7 @@ def _audit_impl(
                 # bundle without the corresponding hash is a malformed
                 # / tampered package shape. Fail unconditionally
                 # (regardless of pins) — accepting the package as
-                # VERIFIED via a workspace-ECDSA fallback would emit
+                # VERIFIED on the signature beside it would emit
                 # "VERIFIED — content intact" while a Sigstore bundle
                 # the auditor sees in the package was effectively
                 # ignored, which is misleading.
@@ -6708,16 +6888,10 @@ def _audit_impl(
     #                           rotated keys still verify
     #                           indefinitely. The embedded
     #                           public_key_pem is the verifier input.
-    #   "workspace"           — customer-uploaded ECDSA P-256 key.
-    #                           Customers upload these in Workspace
-    #                           Settings > Security > Signing Key for
-    #                           CI systems that don't issue OIDC
-    #                           tokens (Jenkins, Buildkite, air-gapped
-    #                           runners, etc.). The embedded
-    #                           public_key_pem is the verifier input;
-    #                           the embedded workspace_id binds the
-    #                           key to the workspace that owns the
-    #                           threat model.
+    #   "workspace"           : a signature by a customer-uploaded key over
+    #                           the results alone. It names neither the
+    #                           model nor the pipeline, so it proves
+    #                           nothing of this report and is refused.
     #   "unverifiable_orphan" — the row's fingerprint does not appear
     #                           in the issuer's published key set
     #                           (JWKS / retired-keys history /
@@ -6725,26 +6899,24 @@ def _audit_impl(
     #                           signature half cannot be checked, but
     #                           when the row carries Sigstore
     #                           provenance the report remains verified
-    #                           via that path. Pinning
-    #                           --expected-workspace-key on an
-    #                           unresolved fingerprint is treated as
-    #                           a hard fail since the pin's intent
-    #                           cannot be satisfied.
+    #                           via that path.
     #
     # Audit envelopes without a `key_source` field (older issuer
     # builds) fall through to the legacy fingerprint-blind PEM
     # verification — same behaviour as before this discriminator was
     # introduced, so older packages continue to verify unchanged.
-    #   "customer_dsse"       — customer-keyed offline DSSE attestation.
-    #                           For air-gapped / non-Sigstore CI: the
-    #                           customer signs a standard DSSE / in-toto
-    #                           Statement with their own ECDSA P-256 key
-    #                           offline (no Fulcio, no Rekor). The
-    #                           customer-signed bundle travels opaquely
-    #                           in content_integrity.dsse_bundle. Trust
+    #   "customer_dsse"       : a run signed with the customer's own key,
+    #                           the one the workspace registered. For CI
+    #                           that issues no OIDC tokens, or is
+    #                           air-gapped: the customer signs a standard
+    #                           DSSE / in-toto Statement with their ECDSA
+    #                           P-256 key offline (no Fulcio, no Rekor).
+    #                           The bundle travels opaquely in
+    #                           content_integrity.dsse_bundle. Trust
     #                           derives entirely from the auditor pinning
     #                           the customer's public-key fingerprint
-    #                           out-of-band via --expected-customer-key;
+    #                           out-of-band via --expected-customer-key
+    #                           or --expected-workspace-key;
     #                           the embedded PEM and Mipiti's stored copy
     #                           are convenience only. Verified fully
     #                           offline here.
@@ -6759,6 +6931,7 @@ def _audit_impl(
     if not isinstance(dsse_bundle_raw, str):
         dsse_bundle_raw = ""
     customer_dsse_handled = False
+    dsse_verified = False
     if key_source == "customer_dsse" or dsse_bundle_raw:
         customer_dsse_handled = True
         console.print("\n[bold]Customer-keyed offline DSSE[/bold]")
@@ -6768,9 +6941,9 @@ def _audit_impl(
                 "no content_integrity.dsse_bundle — nothing to verify.[/red]"
             )
             has_failure = True
-        elif not expected_customer_key_path:
+        elif not key_pin:
             # Fail loudly: the fingerprint pin IS the trust basis for
-            # this path. Without --expected-customer-key the bundle's
+            # this path. Without a pinned key the bundle's
             # embedded PEM cannot be trusted, so we never silently accept
             # it — the audit fails closed.
             console.print(
@@ -6779,23 +6952,16 @@ def _audit_impl(
                 "trust derives entirely from the auditor pinning the "
                 "customer's public-key fingerprint out-of-band; without "
                 "the pin the embedded key cannot be trusted. Re-run with "
-                "--expected-customer-key <customer-public-key.pem>.[/red]"
+                "--expected-customer-key <customer-public-key.pem>, or "
+                "--expected-workspace-key <its fingerprint>.[/red]"
             )
             has_failure = True
         else:
             try:
-                from pathlib import Path
-
                 from .customer_dsse_verifier import (
                     CustomerDsseVerificationError,
-                    key_fingerprint,
                     verify_customer_dsse_bundle,
                 )
-
-                expected_pem = Path(expected_customer_key_path).read_text(
-                    encoding="utf-8"
-                )
-                expected_fp = key_fingerprint(expected_pem)
 
                 # Step 4 binds the Statement subject digest to the
                 # report's content hash. The issuer mints that value
@@ -6813,12 +6979,14 @@ def _audit_impl(
                 result = verify_customer_dsse_bundle(
                     dsse_bundle_raw,
                     content_hash=bind_hash,
-                    expected_fingerprint=expected_fp,
+                    expected_fingerprint=key_pin,
                     expected_pq_fingerprint=expected_workspace_pq_fingerprint or "",
                 )
                 content_verified = True
+                dsse_verified = True
+                signed_predicates.append(result.predicate)
                 console.print(
-                    f"  Pinned key fp:   {expected_fp}"
+                    f"  Pinned key fp:   {key_pin}"
                 )
                 console.print(
                     "  DSSE signature:  [green]VALID[/green] "
@@ -6835,7 +7003,7 @@ def _audit_impl(
                                   f"[/yellow] ({_dsse_pq.detail})")
                 console.print(
                     f"  Identity pin:    [green]MATCHED[/green] "
-                    f"(customer key = {expected_fp!r})"
+                    f"(customer key = {key_pin!r})"
                 )
                 console.print(
                     "  Subject digest:  [green]BOUND[/green] "
@@ -6906,6 +7074,9 @@ def _audit_impl(
         # The customer-signed bundle is authoritative for this row; the
         # generic ci["signature"] dispatch below is intentionally skipped.
         pass
+    elif key_source == "workspace":
+        console.print(f"  Signature:       [red]REFUSED[/red]: {_ROWS_ONLY_SIGNATURE}")
+        has_failure = True
     elif ci and ci.get("signature"):
         try:
             from cryptography.hazmat.primitives import hashes, serialization
@@ -6932,40 +7103,6 @@ def _audit_impl(
                     "  Signature:       [cyan]SKIPPED[/cyan] "
                     "(Sigstore provenance is the trust anchor for this row)"
                 )
-                # Identity-pin enforcement still applies even for
-                # sigstore rows: if the auditor pinned
-                # --expected-workspace-key, we recompute the fingerprint
-                # from public_key_pem (when populated) and compare it
-                # to the pin. Match = pin satisfied; mismatch = forged-
-                # key attack or wrong pin. Without pub_pem we can't do
-                # the comparison cryptographically — fail explicitly.
-                if expected_workspace_key_fingerprint:
-                    if not pub_pem:
-                        console.print(
-                            "  [red]--expected-workspace-key was pinned but the "
-                            "package has no public_key_pem to recompute the "
-                            "fingerprint from.[/red]"
-                        )
-                        has_failure = True
-                    else:
-                        pub_key = serialization.load_pem_public_key(pub_pem.encode())
-                        der_bytes = pub_key.public_bytes(
-                            serialization.Encoding.DER,
-                            serialization.PublicFormat.SubjectPublicKeyInfo,
-                        )
-                        computed_fp = hashlib.sha256(der_bytes).hexdigest()
-                        if computed_fp == expected_workspace_key_fingerprint:
-                            console.print(
-                                f"  Identity pin:    [green]MATCHED[/green] "
-                                f"(workspace key = {expected_workspace_key_fingerprint!r})"
-                            )
-                        else:
-                            console.print(
-                                f"  Identity pin:    [red]MISMATCH[/red] "
-                                f"(expected {expected_workspace_key_fingerprint!r}, "
-                                f"got {computed_fp!r})."
-                            )
-                            has_failure = True
             elif key_source == "unverifiable_orphan":
                 # Key-source-aware paths take precedence over the
                 # legacy fingerprint-blind PEM verification below. The
@@ -6983,12 +7120,6 @@ def _audit_impl(
                     "the report remains verified."
                 )
                 _remediation_hint(_HINT_UNRESOLVED_KEY, indent="  ")
-                if expected_workspace_key_fingerprint:
-                    console.print(
-                        "  [red]--expected-workspace-key was pinned but the "
-                        "row's fingerprint did not resolve to any known key.[/red]"
-                    )
-                    has_failure = True
             elif pub_pem:
                 pub_key = serialization.load_pem_public_key(pub_pem.encode())
                 sig = base64.b64decode(ci["signature"])
@@ -7001,8 +7132,7 @@ def _audit_impl(
                 # package's `key_fingerprint` field is just metadata —
                 # a forged package could attach an attacker-controlled
                 # PEM (which signs anything the attacker wants) and
-                # claim any fingerprint it likes, defeating the
-                # --expected-workspace-key pin.
+                # claim any fingerprint it likes.
                 der_bytes = pub_key.public_bytes(
                     serialization.Encoding.DER,
                     serialization.PublicFormat.SubjectPublicKeyInfo,
@@ -7013,8 +7143,7 @@ def _audit_impl(
                 console.print("  Signature:       [green]VALID[/green]")
                 # The platform's ML-DSA-87 signature over the same hash.
                 ci_pq_failure = _run_pq_failure(
-                    ci, stored_hash, computed_fp, key_url, pq_trust=pq_trust,
-                    workspace_pin=expected_workspace_pq_fingerprint or "")
+                    ci, stored_hash, computed_fp, key_url, pq_trust=pq_trust)
                 if ci_pq_failure:
                     content_verified = False
                     console.print(f"  Post-quantum:    [red]FAILED: {ci_pq_failure}[/red]")
@@ -7028,61 +7157,53 @@ def _audit_impl(
                         "key actually used for verification — possible forgery."
                     )
                     has_failure = True
-                # Identity pin: when the auditor supplied
-                # --expected-workspace-key, the recomputed fingerprint
-                # of the public key actually used for verification MUST
-                # match the customer's known workspace key. Mismatch =
-                # either a platform-notarized submission (workspace
-                # path wasn't used) or a forged signature from a
-                # different key. Either way, the auditor wanted strict
-                # matching, so fail loudly.
-                if expected_workspace_key_fingerprint:
-                    if computed_fp == expected_workspace_key_fingerprint:
-                        console.print(
-                            f"  Identity pin:    [green]MATCHED[/green] "
-                            f"(workspace key = {expected_workspace_key_fingerprint!r})"
-                        )
-                    else:
-                        console.print(
-                            f"  Identity pin:    [red]MISMATCH[/red] "
-                            f"(expected {expected_workspace_key_fingerprint!r}, "
-                            f"got {computed_fp!r}). Possible causes: this submission "
-                            "was platform-notarized rather than workspace-signed, "
-                            "or the report was forged with a different key."
-                        )
-                        has_failure = True
-                else:
-                    console.print(
-                        "  Identity pin:    [yellow]SKIPPED[/yellow] "
-                        "(no --expected-workspace-key pinned)"
-                    )
             else:
                 console.print("  [yellow]No public key in package — cannot verify signature[/yellow]")
-                if expected_workspace_key_fingerprint:
-                    console.print(
-                        "  [red]--expected-workspace-key was pinned but the "
-                        "package has no public_key_pem to recompute the "
-                        "fingerprint from.[/red]"
-                    )
-                    has_failure = True
         except Exception as e:
             console.print(f"  Signature:       [red]INVALID: {_signature_failure(e)}[/red]")
             _remediation_hint(_HINT_RUN_TAMPER, indent="  ")
             has_failure = True
     else:
         console.print("  [yellow]No content integrity signature in package[/yellow]")
-        # Same logic as the missing-bundle case: when the auditor pinned
-        # the workspace key, omitting the content_integrity signature is
-        # itself a failure. A compromised platform could otherwise drop
-        # the signature to bypass the pin.
-        if expected_workspace_key_fingerprint:
-            console.print(
-                "  [red]--expected-workspace-key was pinned but the package "
-                "carries no content_integrity signature. The pin's intent "
-                "(workspace-signed submissions) cannot be satisfied without "
-                "a signature to verify.[/red]"
-            )
+
+    # A pinned identity: the latest run is signed by one of those the auditor
+    # pinned, whatever the platform says beside it. The platform's own
+    # signature, or a key's PEM the package merely carries, is not one.
+    if (expected_ci_identity or key_pin) and not (
+            dsse_verified or (provenance_verified and expected_ci_identity)):
+        console.print(
+            "  Identity pin:    [red]NOT SATISFIED[/red] (the run is not signed by "
+            + " or ".join(
+                ([f"the CI identity {expected_ci_identity!r}"] if expected_ci_identity else [])
+                + ([f"the key {key_pin!r}"] if key_pin else []))
+            + "). Possible causes: the run was signed another way, which needs its own "
+            "pin, was signed by the platform alone, or the report was forged.")
+        has_failure = True
+    elif not (expected_ci_identity or key_pin) and not provenance_verified:
+        console.print(
+            "  Identity pin:    [yellow]SKIPPED[/yellow] (no identity pinned: only the "
+            "platform says whose run this is)")
+
+    # What the package shows of the latest run is what the run signed. The
+    # statement is the customer's; everything beside it is the platform's
+    # copy, under the platform's own signatures.
+    for _predicate in signed_predicates:
+        from .evidence_ties import copies_problem, shown_problem
+
+        _run_shown = pkg.get("verification_run")
+        _run_shown = _run_shown if isinstance(_run_shown, dict) else {}
+        _model_shown = pkg.get("model") if isinstance(pkg.get("model"), dict) else {}
+        _difference = shown_problem(
+            _predicate, model_id=_model_shown.get("id"), results=_run_shown.get("results"),
+            pipeline=_run_shown.get("pipeline")) or copies_problem(
+                pkg, _run_shown.get("results") or [])
+        if _difference:
+            console.print("  As signed:       [red]NO[/red] (what the package shows of the run "
+                          f"is not what was signed: {_difference})")
+            _remediation_hint(_HINT_RUN_TAMPER, indent="  ")
             has_failure = True
+        else:
+            console.print("  As signed:       [green]YES[/green] (model, pipeline and results)")
 
     # The workspace's post-quantum companion, pinned: the latest run, however
     # it was signed (a customer DSSE row over its bundle's PAE).
@@ -7155,6 +7276,18 @@ def _audit_impl(
     assertions_by_ctrl = assertions_by_ctrl_raw if isinstance(assertions_by_ctrl_raw, dict) else {}
     assertions_by_asm_raw = pkg.get("assertions_by_assumption")
     assertions_by_asm = assertions_by_asm_raw if isinstance(assertions_by_asm_raw, dict) else {}
+    # A functional test's, and those about a node of the model's tree: no
+    # result names its parent, so it is found here.
+    functional_map = {
+        str(f["id"]): f for section in ("functional_tests", "node_assertions")
+        for f in (pkg[section] if isinstance(pkg.get(section), list) else [])
+        if isinstance(f, dict) and f.get("id")
+    }
+    by_fn_raw = pkg.get("assertions_by_functional_test")
+    assertions_by_fn = {
+        **{fid: f.get("assertions") for fid, f in functional_map.items()},
+        **(by_fn_raw if isinstance(by_fn_raw, dict) else {}),
+    }
     sufficiency_raw = pkg.get("sufficiency")
     sufficiency_map = sufficiency_raw if isinstance(sufficiency_raw, dict) else {}
 
@@ -7179,6 +7312,7 @@ def _audit_impl(
     #      it as a data-integrity issue rather than mis-grouping it.
     by_ctrl: dict = {}
     by_asm: dict = {}
+    by_fn: dict = {}
     unmapped_results: list = []
     malformed_count = 0
     for r in results:
@@ -7214,10 +7348,15 @@ def _audit_impl(
                         as_id = asid
                         break
 
+        ft_id = "" if ctrl_id or as_id else next(
+            (fid for fid, asserts in assertions_by_fn.items() if _aid_in(asserts)), "")
+
         if ctrl_id:
             by_ctrl.setdefault(ctrl_id, []).append(r)
         elif as_id:
             by_asm.setdefault(as_id, []).append(r)
+        elif ft_id:
+            by_fn.setdefault(ft_id, []).append(r)
         else:
             unmapped_results.append(r)
 
@@ -7238,19 +7377,21 @@ def _audit_impl(
         )
         has_failure = True
 
-    ctrl_count = len(by_ctrl)
+    # The controls evidence is filed under, whichever of them the latest run
+    # reported on.
+    evidenced = set(by_ctrl) | {
+        cid for cid, asserts in assertions_by_ctrl.items() if asserts} | {
+        cid for cid, c in controls_map.items()
+        if isinstance(c, dict) and c.get("assertions") and not c.get("deleted")}
+    ctrl_count = len(evidenced)
     asm_count = len(by_asm)
-    ctrl_pass = sum(1 for rs in by_ctrl.values() for r in rs if r.get("result") == "pass")
-    asm_pass = sum(1 for rs in by_asm.values() for r in rs if r.get("result") == "pass")
-    ctrl_assertion_total = sum(len(rs) for rs in by_ctrl.values())
-    asm_assertion_total = sum(len(rs) for rs in by_asm.values())
     suff_count = sum(
-        1 for cid, _ in by_ctrl.items()
+        1 for cid in evidenced
         if isinstance(sufficiency_map.get(cid), dict)
         and sufficiency_map[cid].get("status") == "sufficient"
     )
     insuff_count = sum(
-        1 for cid, _ in by_ctrl.items()
+        1 for cid in evidenced
         if isinstance(sufficiency_map.get(cid), dict)
         and sufficiency_map[cid].get("status") == "insufficient"
     )
@@ -7324,6 +7465,14 @@ def _audit_impl(
             status_marker = f" [dim]({status})[/dim]" if status and status != "active" else ""
             console.print(f"\n  [bold]{as_id}[/bold]{marker}{status_marker}  {desc}")
             for r in as_results:
+                _render_assertion_result(r)
+
+    if by_fn:
+        console.print("\n[bold]Functional tests and models[/bold]")
+        for ft_id, ft_results in sorted(by_fn.items()):
+            desc = functional_map.get(ft_id, {}).get("description", "")
+            console.print(f"\n  [bold]{ft_id}[/bold]  {desc}")
+            for r in ft_results:
                 _render_assertion_result(r)
 
     if unmapped_results:
@@ -7421,18 +7570,10 @@ def _audit_impl(
     )
     if isinstance(provenance_health_raw, dict):
         _render_provenance_health(provenance_health_raw)
+    signed_runs: list = [(str(vr.get("id") or ""), p) for p in signed_predicates]
     if isinstance(contributing_runs_raw, list) and contributing_runs_raw:
-        envelope_assertion_ids = {
-            r.get("assertion_id")
-            for r in results
-            if isinstance(r, dict) and r.get("assertion_id")
-        }
         run_prov = _verify_contributing_runs(
             contributing_runs_raw,
-            envelope_assertion_ids,
-            provenance_health_raw
-            if isinstance(provenance_health_raw, dict)
-            else None,
             key_url=key_url,
             expected_ci_identity=expected_ci_identity,
             expected_issuer=expected_issuer,
@@ -7440,7 +7581,10 @@ def _audit_impl(
             sigstore_trust_config_path=sigstore_trust_config_path,
             pq_trust=pq_trust,
             workspace_pq_pin=expected_workspace_pq_fingerprint or "",
-            expected_customer_key_path=expected_customer_key_path or "",
+            key_pin=key_pin,
+            model_id=str((pkg.get("model") or {}).get("id") or "")
+            if isinstance(pkg.get("model"), dict) else "",
+            signed=signed_runs,
         )
         if run_prov["failed"]:
             has_failure = True
@@ -7452,6 +7596,31 @@ def _audit_impl(
             "  [yellow]The report discloses run-level provenance but "
             "embeds no contributing runs.[/yellow]"
         )
+
+    # --- What the package files, held to what was signed ---
+    # Every status names the run it is of. One a signed result denies fails
+    # the audit. A pass no signed result shows is the platform's word alone:
+    # it fails under a pinned identity, and keeps the verdict partial without.
+    from .evidence_ties import standing as _standing
+
+    filed_report = _standing(pkg, signed_runs, reported=[
+        r["assertion_id"] for rs in (*by_ctrl.values(), *by_asm.values()) for r in rs])
+    _render_standing(filed_report, pinned=bool(expected_ci_identity or key_pin))
+    if filed_report.contradicted or filed_report.failing or (
+            filed_report.not_shown and (expected_ci_identity or key_pin)):
+        has_failure = True
+
+    # --- What the evidence was approved for ---
+    # Each assertion as the package files it, against the approvals the
+    # verified runs signed. A difference is a caveat, not a failure: a control
+    # is merged or refined for good reasons, and the check still passed.
+    from rich.markup import escape
+
+    from .evidence_ties import check as _ties_check
+
+    ties_report = _ties_check(pkg, [p for _run, p in signed_runs])
+    if ties_report is not None:
+        _render_ties(ties_report)
 
     # --- Composition (recursive-tree effective view) ---
     # Additive section emitted by post-#835 backends when
@@ -7611,23 +7780,26 @@ def _audit_impl(
             _ver = run_prov["counts"][_RUN_STATUS_VERIFIED]
             _total = run_prov["total"]
             _tamper = run_prov["counts"][_RUN_STATUS_TAMPER]
+            _unpinned = run_prov["counts"][_RUN_STATUS_UNPINNED]
             if run_prov["failed"]:
                 console.print(
                     f"  Run-level provenance:   [red]FAILED[/red] "
                     f"({_ver}/{_total} run(s) verified, "
-                    f"{_tamper} tamper-mismatch)"
+                    f"{_tamper} tamper-mismatch"
+                    + (f", {_unpinned} key not pinned" if _unpinned else "") + ")"
                 )
-            elif _ver == _total and not run_prov["manifest_only"]:
+            elif _ver == _total and not (filed_report.not_shown
+                                         or filed_report.contradicted):
                 console.print(
                     f"  Run-level provenance:   [green]VERIFIED[/green] "
                     f"({_ver}/{_total} run(s), full assertion coverage)"
                 )
             else:
-                _mo = len(run_prov["manifest_only"])
-                _mo_part = f", {_mo} manifest-only assertion(s)" if _mo else ""
+                _ns = len(filed_report.not_shown)
+                _ns_part = f", {_ns} assertion(s) not shown" if _ns else ""
                 console.print(
                     f"  Run-level provenance:   [yellow]PARTIAL[/yellow] "
-                    f"({_ver}/{_total} run(s) verified{_mo_part})"
+                    f"({_ver}/{_total} run(s) verified{_ns_part})"
                 )
         elif run_disclosure_present:
             console.print(
@@ -7655,7 +7827,8 @@ def _audit_impl(
         # Auditor pin enforcement.
         pin_lines = [
             ("Identity (SAN/issuer):  ", expected_ci_identity, "--expected-ci-identity"),
-            ("Workspace key:          ", expected_workspace_key_fingerprint, "--expected-workspace-key"),
+            ("Customer's own key:     ", key_pin, "--expected-customer-key"
+             if expected_customer_key_path else "--expected-workspace-key"),
             ("Model ID:               ", expected_model_id, "--expected-model-id"),
             ("Commit SHA:             ", expected_commit_sha, "--expected-commit-sha"),
             ("Source digest:          ", expected_source_digest, "--expected-source-digest"),
@@ -7677,16 +7850,19 @@ def _audit_impl(
 
     # --- Verdict ---
     # Emit a verdict that accurately describes what was actually
-    # verified. Tally control- and assumption-bound assertion results
-    # separately: assumptions are external trust statements (sufficiency
-    # doesn't apply) but their CI verdicts are still observable evidence
-    # the auditor cares about.
+    # verified. The counts are of the assertions the package files, never of
+    # the latest run's rows, which may be a part of them. Control- and
+    # assumption-bound ones are told apart: assumptions are external trust
+    # statements, which sufficiency does not apply to.
     def _assertion_breakdown() -> str:
         parts = []
-        if ctrl_assertion_total or not asm_assertion_total:
-            parts.append(f"{ctrl_pass}/{ctrl_assertion_total} control assertions pass")
-        if asm_assertion_total:
-            parts.append(f"{asm_pass}/{asm_assertion_total} assumption assertions pass")
+        for section, word in (("controls", "control"), ("assumptions", "assumption"),
+                              ("functional_tests", "functional-test"),
+                              ("node_assertions", "model")):
+            total = sum(1 for f in filed_report.filed if f[1] == section)
+            if total or (section == "controls" and not filed_report.filed):
+                passing = sum(1 for f in filed_report.passing if f[1] == section)
+                parts.append(f"{passing}/{total} {word} assertions pass")
         if unmapped_results:
             unmapped_pass = sum(1 for r in unmapped_results if r.get("result") == "pass")
             parts.append(f"{unmapped_pass}/{len(unmapped_results)} unmapped pass")
@@ -7753,7 +7929,8 @@ def _audit_impl(
                 f"This package contains no cryptographic evidence of authenticity. "
                 f"{_assertion_breakdown()}"
             )
-        elif ctrl_count > 0 and suff_count < ctrl_count:
+        elif filed_report.not_shown or (ctrl_count > 0 and suff_count < ctrl_count):
+            # A pass no signed run shows is the platform's word alone.
             # Any non-sufficient control (insufficient OR pending) demotes
             # the verdict to PARTIALLY VERIFIED. "Pending" means the
             # sufficiency evaluation hasn't completed yet (e.g. the
@@ -7771,6 +7948,9 @@ def _audit_impl(
             # so the auditor can act.
             pending_count = ctrl_count - suff_count - insuff_count
             breakdown_parts = []
+            if filed_report.not_shown:
+                breakdown_parts.append(f"{len(filed_report.not_shown)} assertion(s) shown by "
+                                       "no signed run")
             if insuff_count > 0:
                 breakdown_parts.append(f"{insuff_count} insufficient")
             if pending_count > 0:
@@ -7820,23 +8000,16 @@ def _audit_impl(
                 provenance_health_raw
             ):
                 render.caveat(message, hint)
+        if filed_report.not_shown:
+            render.caveat(
+                f"{len(filed_report.not_shown)} assertion(s) are filed as passing, or with no "
+                "status, and no signed run in the package shows it (see Filed statuses).",
+                _HINT_NOT_SHOWN,
+            )
+        if filed_report.pending:
+            render.caveat(f"{len(filed_report.pending)} assertion(s) are filed with a tier "
+                          "still pending: the report claims nothing of it.")
         if run_prov is not None:
-            manifest_only = run_prov["manifest_only"]
-            if manifest_only:
-                sample = ", ".join(sorted(manifest_only)[:10])
-                suffix = ", …" if len(manifest_only) > 10 else ""
-                render.caveat(
-                    f"{len(manifest_only)} manifest-only assertion(s) — "
-                    f"present in the report's assertion records but not "
-                    f"determined by any embedded run: {sample}{suffix}",
-                    _HINT_MANIFEST_ONLY,
-                )
-            if run_prov["unverified_determined"]:
-                render.caveat(
-                    f"{len(run_prov['unverified_determined'])} assertion(s) "
-                    "are determined by embedded runs that could not be "
-                    "fully verified (see run statuses above)."
-                )
             # Notes attached to VERIFIED runs (e.g. an unbindable
             # bundle on a run that still verified via hash+signature)
             # are not shown under the run line in summary mode — they
@@ -7845,6 +8018,17 @@ def _audit_impl(
                 if row["status"] == _RUN_STATUS_VERIFIED:
                     for message, hint, _style in row["notes"]:
                         render.caveat(message, hint)
+        if ties_report is not None and ties_report.differing:
+            render.caveat(
+                f"{len(ties_report.differing)} assertion(s) are filed as evidence for "
+                "something other than what the customer's side approved them for, or its "
+                "text changed since: "
+                + escape("; ".join(f"{f.assertion_id} {f.problem}"
+                                   for f in ties_report.differing[:10]))
+                + ("; …" if len(ties_report.differing) > 10 else ""),
+                "Read each beside its control. 'mipiti-verify approve' lists them for the "
+                "repository's approvers.",
+            )
         if behavioural_report is not None:
             for tool, why in sorted(behavioural_report.tools_missing.items()):
                 render.caveat(f"Certificates and proofs not re-checked here: {why}.")
@@ -7907,15 +8091,6 @@ def _audit_impl(
                 for message, hint, style in row["notes"]:
                     console.print(f"      [{style}]{message}[/{style}]")
                     _remediation_hint(hint)
-        reconstructed = run_prov["reconstructed"]
-        if reconstructed:
-            rec_pass = sum(1 for v in reconstructed.values() if v == "pass")
-            console.print(
-                f"  Reconstructed from verified runs: "
-                f"{len(reconstructed)} assertion result(s) "
-                f"([green]{rec_pass} pass[/green], "
-                f"[red]{len(reconstructed) - rec_pass} fail[/red])"
-            )
 
     def _print_disclosure_crosscheck() -> None:
         if run_prov is None:
@@ -7927,7 +8102,8 @@ def _audit_impl(
             else None
         )
         claimed_mo = ph.get("assertions_manifest_only") if ph else None
-        computed = len(run_prov["not_verifiably_covered"])
+        computed = len({f.assertion_id for f in filed_report.not_shown}
+                       - {f[0] for f in filed_report.failing})
         if not isinstance(claimed_mo, int):
             console.print(
                 "  [yellow]No producer disclosure to cross-check "
@@ -8033,6 +8209,15 @@ def _audit_impl(
             for r in as_results:
                 if r.get("result") != "pass":
                     _print_assertion_summary_row(r)
+        for ft_id, ft_results in sorted(by_fn.items()):
+            n_pass = sum(1 for r in ft_results if r.get("result") == "pass")
+            n_fail = len(ft_results) - n_pass
+            fail_disp = f"[red]{n_fail} fail[/red]" if n_fail else f"{n_fail} fail"
+            console.print(f"  [bold]{ft_id}[/bold]  {len(ft_results)} assertion(s): "
+                          f"{n_pass} pass, {fail_disp}  (functional test or model)")
+            for r in ft_results:
+                if r.get("result") != "pass":
+                    _print_assertion_summary_row(r)
         if unmapped_results:
             console.print("\n[yellow bold]Unmapped results[/yellow bold]")
             console.print(
@@ -8055,6 +8240,7 @@ def _audit_impl(
         _print_verdict()
         _print_trust_contract()
         _print_runs_summary()
+        _render_standing(filed_report, pinned=bool(expected_ci_identity or key_pin))
         _print_disclosure_crosscheck()
         _print_caveats()
         _print_results_summary()
@@ -8070,6 +8256,9 @@ def _audit_impl(
             console.print("\n[bold]Declared controls[/bold]")
             for line in _commitments_summary_lines(commitments_report):
                 console.print(line)
+        if ties_report is not None and ties_report.total:
+            console.print("\n[bold]Evidence as approved[/bold]")
+            console.print(_ties_line(ties_report))
         if isinstance(comp_raw, dict):
             _render_composition_summary(comp_raw)
         evidence_detail = render.take_saved()

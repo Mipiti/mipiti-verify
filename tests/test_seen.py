@@ -16,9 +16,11 @@ from pathlib import Path
 
 import pytest
 
+from mipiti_verify import machine_keys
 from mipiti_verify import seen as S
 from mipiti_verify import seen_check as C
 from mipiti_verify import seen_locations as L
+from mipiti_verify.code_refs import PathKey, PathKeys
 
 SECRET = "k" * 40
 
@@ -367,6 +369,16 @@ def test_a_keyless_report_carries_no_path_and_no_token(repo):
     assert body["changed_files"] == {"C1": 1} and body["keyed"] is False
 
 
+@pytest.mark.parametrize("key", [SECRET, None])
+def test_a_report_names_the_scope_it_was_served(repo, key):
+    """So a component moved while the run was under way is not taken as read."""
+    held = S.load_key(key) if key else None
+    served = state(git(repo, "rev-parse", "HEAD"))
+    for scope, want in (({"scope_id": "s1"}, "s1"), ({}, None)):
+        result = C.check(repo, {**served, **scope}, held, env={}, marks_for=lambda t: {})
+        assert C.report_body(result, held, ref="main").get("scope_id") == want
+
+
 def test_a_keyed_report_carries_no_path(repo):
     base = git(repo, "rev-parse", "HEAD")
     write(repo, "src/secret_name_here.py", ["x"])
@@ -595,24 +607,24 @@ def test_more_agents_than_the_platform_takes_are_refused():
 
 @pytest.fixture
 def no_keychain(monkeypatch):
-    monkeypatch.setattr(L, "_keyring", lambda: None)
+    monkeypatch.setattr(machine_keys, "_keyring", lambda: None)
 
 
 def test_a_new_agent_key_is_kept_owner_only_outside_the_repository(tmp_path, no_keychain):
     env = {"XDG_CONFIG_HOME": str(tmp_path / "cfg")}
-    line, where = L.new_agent_key("alice-laptop", env)
+    line, where = L.agent_line("alice-laptop", env)
     assert where == str(tmp_path / "cfg" / "mipiti" / "seen-agent.key")
     assert os.stat(where).st_mode & 0o777 == 0o600
     private = L.load_agent_key(env)
     assert L.parse_roster(line)[0].public == private.public_key().public_bytes_raw()
     assert "alice-laptop mlkem1024:" in line and open(where).read().strip() not in line
-    with pytest.raises(L.LocationsError, match="already holds"):
-        L.new_agent_key("alice-laptop", env)
+    # Asked again, the same key: one is never replaced.
+    assert L.agent_line("alice-laptop", env) == (line, "")
 
 
 def test_a_key_file_others_can_read_is_refused(tmp_path, no_keychain):
     env = {"XDG_CONFIG_HOME": str(tmp_path / "cfg")}
-    _, where = L.new_agent_key("a", env)
+    _, where = L.agent_line("a", env)
     os.chmod(where, 0o644)
     with pytest.raises(L.LocationsError, match="other users"):
         L.load_agent_key(env)
@@ -621,7 +633,7 @@ def test_a_key_file_others_can_read_is_refused(tmp_path, no_keychain):
 def test_a_key_file_inside_a_working_tree_is_refused(repo, no_keychain):
     env = {"XDG_CONFIG_HOME": str(repo / "cfg")}
     with pytest.raises(L.LocationsError, match="working tree"):
-        L.new_agent_key("a", env)
+        L.agent_line("a", env)
     path = repo / "cfg" / "mipiti" / "seen-agent.key"
     path.parent.mkdir(parents=True)
     path.write_text("x")
@@ -640,29 +652,132 @@ def test_the_keychain_is_used_where_there_is_one(tmp_path, monkeypatch):
         def set_password(self, service, account, value):
             held[(service, account)] = value
 
-    monkeypatch.setattr(L, "_keyring", lambda: Keychain())
+    monkeypatch.setattr(machine_keys, "_keyring", lambda: Keychain())
     env = {"XDG_CONFIG_HOME": str(tmp_path / "cfg")}
-    line, where = L.new_agent_key("a", env)
+    line, where = L.agent_line("a", env)
     assert where == "the keychain" and not (tmp_path / "cfg").exists()
     assert L.parse_roster(line)[0].public == \
         L.load_agent_key(env).public_key().public_bytes_raw()
-    with pytest.raises(L.LocationsError, match="already holds"):
-        L.new_agent_key("a", env)
+    assert L.agent_line("a", env) == (line, "")
 
 
 def test_the_environment_key_is_read_first(tmp_path, no_keychain):
     import base64
 
     private, line = _agent()
-    env = {L.ENV_KEY: base64.b64encode(private.private_bytes_raw()).decode(),
+    env = {"MIPITI_MACHINE_KEY": base64.b64encode(private.private_bytes_raw()).decode(),
            "XDG_CONFIG_HOME": str(tmp_path / "none")}
     assert L.load_agent_key(env).public_key().public_bytes_raw() == \
         L.parse_roster(line)[0].public
 
 
 def test_no_agent_key_says_how_to_make_one(tmp_path, no_keychain):
-    with pytest.raises(L.LocationsError, match="--new-agent-key"):
+    with pytest.raises(L.LocationsError, match="mipiti-verify init"):
         L.load_agent_key({"XDG_CONFIG_HOME": str(tmp_path / "none")})
+
+
+#: The key the fixtures' repositories hold (``conftest.py``).
+KEYS = PathKeys((PathKey(bytes(range(64))),))
+
+
+def _served(s: dict) -> dict:
+    """A read as the platform holds it: every path encrypted."""
+    def sealed(comps):
+        return [{**c, "path": KEYS.seal_path(c["path"])} for c in comps]
+    return {**s, "components": sealed(s["components"]),
+            "other_components": sealed(s["other_components"]),
+            "protected_paths": [KEYS.seal_path(p) for p in s["protected_paths"]]}
+
+
+def test_a_read_opens_with_this_repositorys_keys(repo):
+    here, repo_id = "github.com/acme/shop", "github.com/acme/shop"
+    foreign = PathKeys((PathKey(b"x" * 64),))
+    s = _served(state("b", others=[{"id": "O", "repo_url": here, "path": "docs"}],
+                      protected=["src/a.py"]))
+    s["protected_paths"] += [
+        KEYS.seal_path("src/**/*.py", "glob"), foreign.seal_path("elsewhere"),
+        KEYS.seal_cite({"path": "src/b.py", "lines": "1-2", "digest": "0" * 64})]
+    s["other_components"].append({"id": "P", "repo_url": here, "path": foreign.seal_path("x")})
+    s["components"].append({"id": "E", "repo_url": "github.com/acme/else",
+                            "path": foreign.seal_path("x")})
+    got = C.opened_state(s, repo, repo_id)
+    assert [c["path"] for c in got["components"]] == ["src", s["components"][1]["path"]]
+    assert [c["id"] for c in got["other_components"]] == ["O"]
+    assert got["protected_paths"] == ["src/a.py", "src/b.py"]
+    for path in ("src", foreign.seal_path("src")):
+        s["components"][0]["path"] = path
+        with pytest.raises(C.SeenError, match="component C1"):
+            C.opened_state(s, repo, repo_id)
+
+
+def test_a_baseline_covers_a_component_written_again_only_where_it_is_the_same_place(repo):
+    """The server serves the path a baseline was taken in beside the one the
+    component has now; whether both are one place is read here."""
+    from mipiti_verify.code_refs import normalise
+
+    old = PathKeys((PathKey(b"k" * 64),))
+    keys = PathKeys((PathKey(b"n" * 64), *old.keys))
+    repo_id = "github.com/acme/shop"
+    cases = {"clear": ("src", True), "earlier key": (old.seal_path("src"), True),
+             "now": (keys.seal_path("src"), True), "elsewhere": (old.seal_path("web"), False),
+             "elsewhere, clear": ("web", False), "nothing": ("", False), "garbled": (7, False),
+             "lost key": (PathKeys((PathKey(b"x" * 64),)).seal_path("src"), False)}
+    (repo / ".mipiti").mkdir(exist_ok=True)
+    s = state("a" * 40, base_scope=())
+    s["components"][0]["path"] = keys.seal_path("src")
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr("mipiti_verify.checkout.Checkout.keys", keys)
+        for name, (was, covered) in cases.items():
+            s["baselines"][0]["restated"] = {"C1": was, "gone": was}
+            got = C.opened_state(s, repo, repo_id)["baselines"][0]
+            assert got["components"] == (["C1"] if covered else []), name
+            # What the run says of it: the reference it has now, as served.
+            assert got["restated"] == ({"C1": keys.seal_path("src")} if covered else {}), name
+        s["baselines"][0]["restated"] = "C1"
+        got = C.opened_state(s, repo, repo_id)["baselines"][0]
+        assert got["components"] == [] and got["restated"] == {}
+    assert normalise("src") == "src"
+
+
+def test_a_report_names_the_baselines_it_found_a_component_unmoved_since(repo):
+    """Signed with the rest, so the platform keeps what the run saw and the
+    earlier key can be dropped. Of the baselines used alone, with or without a
+    token key, and never a path."""
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, "src/a.py", ["changed"])
+    commit(repo)
+    ref = KEYS.seal_path("src")
+    s = state(base)
+    s["baselines"][0]["restated"] = {"C1": ref}
+    s["baselines"].append({"commit": "f" * 40, "components": ["C1"], "restated": {"C1": ref}})
+    for key in (S.load_key(SECRET), None):
+        body = C.report_body(C.check(repo, s, key, env={}), key, ref="main", model_id="m")
+        assert body["restated"] == {base: {"C1": ref}}
+        assert "src" not in json.dumps(body)
+    s["baselines"][0]["restated"] = {}
+    assert "restated" not in C.report_body(C.check(repo, s, None, env={}), None, ref="main")
+
+
+def test_only_a_whole_commit_id_of_the_servers_is_given_to_git(repo, tmp_path):
+    """The server names a baseline's commit: what is no commit id could be an
+    option of git's, or a branch here to write over."""
+    git(repo, "branch", "mine")
+    mine, ran = git(repo, "rev-parse", "mine"), tmp_path / "ran"
+    write(repo, "src/a.py", ["another"])
+    commit(repo, "another")
+    git(repo, "update-ref", "refs/pull/7/head", "HEAD")
+    git(repo, "remote", "set-url", "origin", str(repo))
+    asked = []
+    real = C._ok
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(C, "_ok", lambda root, *args: asked.append(args) or real(root, *args))
+        for sha in ("+refs/pull/7/head:refs/heads/mine", "refs/pull/7/head", "HEAD", "main", "",
+                    f"--upload-pack=touch {ran}; git-upload-pack", mine[:12], mine + "\n",
+                    mine.upper().replace("0", "O")):
+            assert C.has_commit(repo, sha) is False, sha
+            assert C.maximal_ancestors(repo, [sha], "HEAD") == []
+        assert asked == [] and git(repo, "rev-parse", "mine") == mine and not ran.exists()
+        assert C.has_commit(repo, mine) is True
 
 
 class _Client:
@@ -670,7 +785,7 @@ class _Client:
     and the reports it is sent."""
 
     def __init__(self, states: dict[str, dict]):
-        self.states, self.reports = states, []
+        self.states, self.reports = {m: _served(s) for m, s in states.items()}, []
 
     def list_models(self):
         return [{"id": m} for m in self.states]
@@ -792,7 +907,7 @@ def _open(monkeypatch, repo: Path, stored, *args, signed: str = "", agent=None):
     monkeypatch.setattr(cli, "MipitiClient", lambda **kw: client)
     monkeypatch.setattr(L, "signature_problem", lambda bundle, body, verifier=None: signed)
     monkeypatch.setenv("GITHUB_REPOSITORY", "Acme/Shop")
-    env = {L.ENV_KEY: base64.b64encode(agent.private_bytes_raw()).decode()} if agent else {}
+    env = {"MIPITI_MACHINE_KEY": base64.b64encode(agent.private_bytes_raw()).decode()} if agent else {}
     out = CliRunner().invoke(cli.main, ["seen", "m", "--open", "--project-root", str(repo),
                                         *args], env=env)
     return out, client
@@ -842,6 +957,89 @@ def test_open_with_no_report_standing_says_so(repo, monkeypatch):
 def test_signature_problem_refuses_what_is_not_cis_report():
     assert L.signature_problem("", {}) == "the report is unsigned"
     assert L.signature_problem("not a bundle", {}).startswith("the signature does not verify")
+
+
+@pytest.mark.parametrize("part, said, why", [
+    ("commit", "d" * 40, "another commit"),
+    ("repo", "github.com/a/c", "signed by github.com/a/b, not by github.com/a/c"),
+    ("ref", "refs/heads/main", "another branch"), ("ref", "", "another branch"),
+    ("ref", "y", "another branch"), ("ref", "x", ""), ("ref", "refs/heads/x", "")])
+def test_a_report_is_cis_only_for_the_commit_repository_and_ref_certified(
+        monkeypatch, part, said, why):
+    from types import SimpleNamespace
+
+    from sigstore.models import Bundle
+
+    from mipiti_verify.sigstore_signer import SEEN_PREDICATE_TYPE, seen_content_hash
+
+    body = {"commit": "c" * 40, "repo": "github.com/a/b", "ref": "refs/heads/x", part: said}
+    payload = json.dumps({"predicateType": SEEN_PREDICATE_TYPE, "subject": [
+        {"digest": {"sha256": seen_content_hash(body).split(":")[1]}}]}).encode()
+    monkeypatch.setattr(Bundle, "from_json", lambda text: SimpleNamespace(
+        signing_certificate=None))
+    monkeypatch.setattr(L, "_extension", lambda cert, oid: {
+        ".8": "https://token.actions.githubusercontent.com",
+        "12": "https://github.com/a/b", "13": "c" * 40, "14": "refs/heads/x"}[oid[-2:]])
+    verifier = SimpleNamespace(verify_dsse=lambda bundle, policy: ("", payload))
+    got = L.signature_problem("signed", body, verifier)
+    assert (why in got) if why else got == ""
+
+
+@pytest.mark.parametrize("cert, said, why", [
+    ({}, {}, ""),
+    ({"issuer": "https://gitlab.example.org", "repo": "https://gitlab.example.org/a/b"},
+     {"repo": "https://gitlab.example.org/a/b.git"}, ""),
+    ({"repo": "https://github.com/ACME/app"}, {}, ""),
+    # A service that hosts no repository names one its own user typed.
+    ({"issuer": "https://oidc.circleci.com/org/1"}, {}, "does not host"),
+    ({"issuer": "https://gitlab.com"}, {}, "does not host"),
+    ({"repo": "https://token.actions.githubusercontent.com/acme/app"},
+     {"repo": "token.actions.githubusercontent.com/acme/app"}, "does not host"),
+    ({"issuer": "http://token.actions.githubusercontent.com"}, {}, "does not host"),
+    ({"issuer": "https://github.com"}, {}, ""),
+    ({"issuer": "https://github.com.evil.test"}, {}, "does not host"),
+    ({"issuer": "https://github.com@evil.test"}, {}, "does not host"),
+    ({"issuer": ""}, {}, "does not host"),
+    ({"repo": ""}, {}, "signed by no repository"),
+    ({"repo": "https://github.com/eve/app"}, {}, "signed by github.com/eve/app"),
+    ({"commit": "d" * 40}, {}, "another commit"),
+    ({"commit": ""}, {}, "no commit"),
+    ({"commit": ""}, {"commit": ""}, "no commit"),
+    ({}, {"commit": ""}, "another commit"),
+    ({}, {"repo": None}, ""),
+    ({"issuer": "https://oidc.circleci.com/org/1"}, {"repo": None}, "does not host"),
+])
+def test_a_certificate_speaks_for_a_repository_its_issuer_hosts_at_a_commit(cert, said, why):
+    from ._ci_signing import COMMIT, REPO, ci_certificate
+
+    got = L.certificate_problem(ci_certificate(**cert), **{
+        "repo": REPO, "commit": COMMIT, **said})
+    assert (why in got) if why else got == ""
+
+
+@pytest.mark.parametrize("length", [1, 127, 128, 255, 256, 300])
+def test_a_certificates_text_is_read_whole_whatever_its_length(length):
+    """A repository's address of 128 bytes or more is encoded with a longer
+    length, and names the same repository."""
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    text = "r" * length
+    size = length.to_bytes((length.bit_length() + 7) // 8, "big")
+    der = b"\x0c" + (size if length < 128 else bytes([0x80 | len(size)]) + size) + text.encode()
+    key, name, now = ec.generate_private_key(ec.SECP256R1()), x509.Name([]), \
+        datetime.datetime(2026, 1, 1)
+    oid = "1.3.6.1.4.1.57264.1.12"
+    cert = x509.CertificateBuilder().subject_name(name).issuer_name(name) \
+        .public_key(key.public_key()).serial_number(1).not_valid_before(now) \
+        .not_valid_after(now + datetime.timedelta(days=1)) \
+        .add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier(oid), der), False) \
+        .sign(key, hashes.SHA256())
+    assert L._extension(cert, oid) == text
+    assert L._extension(cert, "1.3.6.1.4.1.57264.1.13") == ""
 
 
 def test_new_agent_key_prints_the_roster_line_only(tmp_path, monkeypatch, no_keychain):
@@ -896,3 +1094,8 @@ def test_repo_identity_forms_agree():
     assert C.normalise_repo("https://github.com/Acme/Shop.git") == "github.com/acme/shop"
     assert C.normalise_repo("git@github.com:Acme/Shop") == "github.com/acme/shop"
     assert C.normalise_repo("https://user@github.com/Acme/Shop") == "github.com/acme/shop"
+    # The port of an SSH address is the SSH service's, not the repository's.
+    for ssh in ("ssh://git@git.acme.io:2222/Acme/Shop.git", "git+ssh://git.acme.io:22/acme/shop"):
+        assert C.normalise_repo(ssh) == "git.acme.io/acme/shop"
+    assert C.normalise_repo("ssh://git@[::1]:22/acme/shop") == "[::1]/acme/shop"
+    assert C.normalise_repo("http://localhost:3000/acme/shop") == "localhost:3000/acme/shop"

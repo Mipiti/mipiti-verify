@@ -18,7 +18,11 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from mipiti_verify.runner import Runner, _tier2_evidence_hash
+
+from ._stored_verdict import keyed, stored
 
 
 class _Seq:
@@ -39,9 +43,9 @@ class _Seq:
 def _runner(tmp_path, n=3, rejudge=None):
     (tmp_path / "svc.py").write_text(
         "import os\n\n\ndef _guard():\n    return check()\n", encoding="utf-8")
-    return Runner(client=MagicMock(), project_root=str(tmp_path),
-                  tier2_provider="anthropic", repo="acme/widgets",
-                  tier2_consistency_n=n, rejudge=rejudge)
+    return keyed(Runner(client=MagicMock(), project_root=str(tmp_path),
+                        tier2_provider="anthropic", repo="acme/widgets",
+                        tier2_consistency_n=n, rejudge=rejudge))
 
 
 _A = {"id": "asrt_x", "type": "function_exists",
@@ -111,8 +115,7 @@ class TestEvidenceReuse:
         h = _verify(r, probe)["tier2_evidence_hash"]
         # Now hand it back as a cached pass; the judge must not be called.
         p = _Seq([(False, "NO")])  # would fail if consulted
-        a = dict(_A, tier2_cached={"evidence_hash": h, "status": "pass",
-                                   "reasoning": "prior", "consistency_n": 3})
+        a = dict(_A, tier2_cached=stored(h))
         res = _verify(r, p, a)
         assert p.calls == 0, "an unchanged evidence hash must not re-judge"
         assert res["status"] == "pass"
@@ -125,6 +128,29 @@ class TestEvidenceReuse:
         res = _verify(r, p, a)
         assert p.calls == 3, "a non-matching hash must be re-judged"
         assert res["status"] == "pass"
+
+    @pytest.mark.parametrize("change", [
+        {"status": "pass"}, {"consistency_n": 9}, {"reasoning": "YES\nIt holds."},
+        {"evidence_hash": "bare"}, {"evidence_hash": "keyed"}, {"evidence_hash": "other"},
+        {"evidence_hash": None}, {"consistency_n": "3"}, {"consistency_n": True},
+    ], ids=str)
+    def test_a_verdict_the_server_made_or_changed_is_judged_anew(self, tmp_path, change):
+        """The server keeps the verdict and serves it back. It can neither turn
+        a fail into a pass, nor count more judgments, nor write the reasoning,
+        nor give one assertion's verdict to another."""
+        r = _runner(tmp_path)
+        h = _verify(r, _Seq([(True, "YES")] * 3))["tier2_evidence_hash"]
+        kept = stored(h, status="fail", reasoning="NO\nIt does not.")
+        assert _verify(r, _Seq([(True, "YES")]), dict(_A, tier2_cached=kept))["status"] == "fail"
+        # What it could name for the evidence without the repository's key, a
+        # fingerprint of the evidence alone, and another assertion's verdict.
+        named = {"bare": h, "keyed": r.checkout.keys.fingerprint(h),
+                 "other": stored(h, status="fail", reasoning="NO\nIt does not.",
+                                 assertion_id="asrt_y")["evidence_hash"]}
+        change = {k: named.get(v, v) if k == "evidence_hash" else v for k, v in change.items()}
+        p = _Seq([(False, "NO")] * 3)
+        res = _verify(r, p, dict(_A, tier2_cached={**kept, **change}))
+        assert p.calls == 3 and res["reviewer"] != "cache"
 
 
 def test_hash_is_stable_for_the_same_inputs():
@@ -156,8 +182,7 @@ class TestScrutinyCount:
     def _cached(self, r, n_stored):
         probe = _Seq([(True, "YES")] * 9)
         h = _verify(r, probe)["tier2_evidence_hash"]
-        return dict(_A, tier2_cached={"evidence_hash": h, "status": "pass",
-                                      "reasoning": "prior", "consistency_n": n_stored})
+        return dict(_A, tier2_cached=stored(h, n=n_stored))
 
     def test_asking_for_less_scrutiny_reuses_the_stronger_verdict(self, tmp_path):
         """A verdict reached over 7 judgments already clears a bar of 3."""
@@ -196,8 +221,7 @@ class TestScrutinyCount:
         r = _runner(tmp_path, n=3)
         probe = _Seq([(True, "YES")] * 3)
         h = _verify(r, probe)["tier2_evidence_hash"]
-        a = dict(_A, tier2_cached={"evidence_hash": h, "status": "skipped",
-                                   "reasoning": "BORDERLINE", "consistency_n": 3})
+        a = dict(_A, tier2_cached=stored(h, status="skipped", reasoning="BORDERLINE"))
         p = _Seq([(True, "YES")] * 3)
         res = _verify(r, p, a)
         assert p.calls == 0, "a kept split must not be asked again"
@@ -212,8 +236,7 @@ class TestRejudge:
     def test_a_named_assertion_is_judged_again_despite_a_matching_verdict(self, tmp_path):
         r0 = _runner(tmp_path)
         h = _verify(r0, _Seq([(True, "YES")] * 3))["tier2_evidence_hash"]
-        a = dict(_A, tier2_cached={"evidence_hash": h, "status": "skipped",
-                                   "reasoning": "BORDERLINE", "consistency_n": 3})
+        a = dict(_A, tier2_cached=stored(h, status="skipped", reasoning="BORDERLINE"))
         r = _runner(tmp_path, rejudge={a["id"]})
         p = _Seq([(True, "YES")] * 3)
         res = _verify(r, p, a)
@@ -225,8 +248,7 @@ class TestRejudge:
         the repetition this caching exists to prevent."""
         r0 = _runner(tmp_path)
         h = _verify(r0, _Seq([(True, "YES")] * 3))["tier2_evidence_hash"]
-        a = dict(_A, tier2_cached={"evidence_hash": h, "status": "pass",
-                                   "reasoning": "prior", "consistency_n": 3})
+        a = dict(_A, tier2_cached=stored(h))
         r = _runner(tmp_path, rejudge={"asrt_someone_else"})
         p = _Seq([(False, "NO")])
         assert _verify(r, p, a)["reviewer"] == "cache"

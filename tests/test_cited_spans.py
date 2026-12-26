@@ -15,6 +15,7 @@ import pytest
 from mipiti_verify import cited_spans as cs
 from mipiti_verify import file_access
 from mipiti_verify.cited_spans import check_all, digest_lines
+from mipiti_verify.code_refs import PathKey, PathKeys
 
 CODE = ["import os", "", "def check(op):", "    if op.cls != 'admin':", "        raise Denied()",
         "    return True"]
@@ -203,19 +204,107 @@ def test_the_run_reports_every_span_and_counts_them(tmp_path):
 
     root = _repo(tmp_path)
     _rewrite(root, ["# moved"] + CODE)
-    runner = Runner.__new__(Runner)
-    runner.client = MagicMock()
+    runner = Runner(client=MagicMock(key_scope="verifier"), project_root=str(root), repo="a/b")
+    keys = runner.checkout.keys
+
+    def sealed(sid, path="src/auth.py", lines="3-5", digest=digest_lines(CITED), by=keys):
+        return {"span_id": sid, "cite": by.seal_cite(
+            {"path": path, "lines": lines, "digest": digest})}
+
+    (root / "gone").symlink_to(root / ".env")
     runner.client.get_cited_spans.return_value = {"spans": [
-        _span(), _span(span_id="sp-2", path="src/gone.py"), _span(span_id="sp-3", digest=""),
-        _span(span_id="sp-4", path=".env", lines=[3, 3], digest=SECRET)]}
+        sealed("sp-1"), sealed("sp-2", path="src/gone.py"),
+        sealed("sp-3", path="gone", lines="3", digest=SECRET),
+        sealed("another-repo", by=PathKeys((PathKey(b"x" * 64),))), _span(span_id="clear")]}
     runner.client.report_cited_spans.return_value = {"unconfirmed": ["Q2"]}
-    out = runner._report_cited_spans("m1", root, {"commit_sha": "abc"})
+    out = runner._report_cited_spans("m1", {"commit_sha": "abc"})
     sent = runner.client.report_cited_spans.call_args
-    assert sent.args[0] == "m1" and sent.kwargs["commit"] == "abc"
-    assert [r["status"] for r in sent.args[1]] == ["moved", "missing", "unverifiable", "refused"]
-    assert all("digest" not in r for r in sent.args[1])
-    assert out == {"checked": 4, "unchanged": 0, "moved": 1, "changed": 0, "missing": 1,
-                   "refused": 1, "unverifiable": 1, "unchecked": 0, "unconfirmed": ["Q2"]}
+    model_id, body = sent.args
+    assert model_id == "m1" == body["model_id"] and body["commit"] == "abc"
+    assert "sigstore_bundle" not in body, "no identity to sign it with"
+    moved = sealed("sp-1", lines="4-6")["cite"]
+    assert body["spans"] == [{"span_id": "sp-1", "status": "moved", "cite": moved},
+                            {"span_id": "sp-2", "status": "missing"},
+                            {"span_id": "sp-3", "status": "refused"}]
+    assert out == {"checked": 3, "unchanged": 0, "moved": 1, "changed": 0, "missing": 1,
+                   "refused": 1, "unverifiable": 0, "unchecked": 0, "unconfirmed": ["Q2"]}
+
+
+def test_an_id_served_for_two_spans_is_reported_for_neither(tmp_path):
+    root, keys = _repo(tmp_path), PathKeys((PathKey(b"k" * 64),))
+
+    def served(sid, lines):
+        return {"span_id": sid, "cite": keys.seal_cite(
+            {"path": "src/auth.py", "lines": lines, "digest": digest_lines(CITED)})}
+
+    notes = []
+    got = cs.check_sealed(root, [served("a", "3-5"), served("b", "3-5"), served("b", "1-3")],
+                          keys, notes)
+    assert got == [{"span_id": "a", "status": "unchanged"}]
+    assert len(notes) == 1 and "more than once" in notes[0] and notes[0].endswith(": b")
+
+
+def test_a_citation_an_earlier_key_made_is_written_again_where_its_lines_stand(tmp_path):
+    """Only a run can say that the new citation names the lines of the old."""
+    root, old = _repo(tmp_path), PathKeys((PathKey(b"k" * 64),))
+    keys = PathKeys((PathKey(b"n" * 64), *old.keys))
+    here = {"path": "src/auth.py", "lines": "3-5", "digest": digest_lines(CITED)}
+    got = cs.check_sealed(root, [
+        {"span_id": "same", "cite": old.seal_cite(here)},
+        {"span_id": "changed", "cite": old.seal_cite({**here, "digest": "0" * 64})},
+        {"span_id": "current", "cite": keys.seal_cite(here)}], keys, [])
+    assert got == [{"span_id": "same", "status": "unchanged", "cite": keys.seal_cite(here)},
+                   {"span_id": "changed", "status": "changed"},
+                   {"span_id": "current", "status": "unchanged"}]
+
+
+def _signing_runner(tmp_path, monkeypatch, sign):
+    from mipiti_verify.runner import Runner
+
+    root = _repo(tmp_path)
+    runner = Runner(client=MagicMock(key_scope="verifier"), project_root=str(root), repo="a/b",
+                    oidc_token="tok")
+    runner.client.get_cited_spans.return_value = {"spans": [
+        {"span_id": "sp-1", "cite": runner.checkout.keys.seal_cite(
+            {"path": "src/auth.py", "lines": "3-5", "digest": "a" * 64})}]}
+    monkeypatch.setattr("mipiti_verify.sigstore_signer.sign_cited_span_report", sign)
+    monkeypatch.setenv("SOURCE_REVISION", "abc")
+    monkeypatch.setenv("SOURCE_DEFAULT_BRANCH", "trunk")
+    for name in ("GITHUB_ACTIONS", "GITLAB_CI"):
+        monkeypatch.delenv(name, raising=False)
+    return runner, root
+
+
+def test_the_report_is_signed_whole_with_the_default_branch(tmp_path, monkeypatch, capsys):
+    signed = {}
+
+    def sign(token, *, body, **_):
+        signed.update(token=token, body=dict(body))
+        return "bundle", "sha256:h"
+    runner, root = _signing_runner(tmp_path, monkeypatch, sign)
+    runner.client.report_cited_spans.return_value = {
+        "unconfirmed": [], "decisions": {"counted": False, "why_not": "not a run on the "
+                                         "default branch", "needs_reconfirming": ["d1"],
+                                         "would_change": ["d2", "d3"]}}
+    out = runner._report_cited_spans("m1", {"commit_sha": "abc"})
+    body = runner.client.report_cited_spans.call_args.args[1]
+    assert signed["token"] == "tok"
+    assert signed["body"] == {"commit": "abc", "model_id": "m1", "default_branch": "trunk",
+                              "spans": [{"span_id": "sp-1", "status": "changed"}]}
+    assert body == {**signed["body"], "sigstore_bundle": "bundle", "content_hash": "sha256:h"}
+    assert out["decisions_to_reconfirm"] == ["d1"]
+    assert out["decisions_would_change"] == ["d2", "d3"]
+
+
+def test_a_report_that_cannot_be_signed_is_sent_unsigned(tmp_path, monkeypatch):
+    def sign(*_, **__):
+        raise RuntimeError("no transparency log")
+    runner, root = _signing_runner(tmp_path, monkeypatch, sign)
+    runner.client.report_cited_spans.return_value = {"unconfirmed": []}
+    out = runner._report_cited_spans("m1", {"commit_sha": "abc"})
+    body = runner.client.report_cited_spans.call_args.args[1]
+    assert "sigstore_bundle" not in body and body["spans"]
+    assert "decisions_to_reconfirm" not in out
 
 
 def test_a_model_with_no_spans_or_no_such_read_reports_nothing(tmp_path):
@@ -224,10 +313,10 @@ def test_a_model_with_no_spans_or_no_such_read_reports_nothing(tmp_path):
     runner = Runner.__new__(Runner)
     runner.client = MagicMock()
     runner.client.get_cited_spans.return_value = None
-    assert runner._report_cited_spans("m1", tmp_path, {}) == {}
+    assert runner._report_cited_spans("m1", {}) == {}
     runner.client.report_cited_spans.assert_not_called()
     runner.client.get_cited_spans.side_effect = RuntimeError("down")
-    assert runner._report_cited_spans("m1", tmp_path, {}) == {}
+    assert runner._report_cited_spans("m1", {}) == {}
 
 
 def test_check_all_skips_what_is_not_a_span(tmp_path):
@@ -286,9 +375,19 @@ def test_the_cite_command_prints_json_and_refuses_a_secret(tmp_path):
     ok = CliRunner().invoke(main, ["cite", "--project-root", str(root), "src/auth.py:3-5",
                                    "src/auth.py:6"])
     assert ok.exit_code == 0, ok.output
-    assert json.loads(ok.output) == [
+    keys = PathKeys((PathKey(bytes(range(64))),))
+    assert "src" not in ok.output
+    assert [keys.open_cite(token) for token in json.loads(ok.output)] == [
         {"path": "src/auth.py", "lines": "3-5", "digest": digest_lines(CITED)},
         {"path": "src/auth.py", "lines": "6", "digest": digest_lines(["    return True"])}]
+    # The path is from the repository's root, wherever in it this is run.
+    (root / "src" / "src").mkdir()
+    (root / "src" / "src" / "auth.py").write_text("another file\n" * 9)
+    _git(root, "add", "src")
+    file_access.clear_cache()
+    below = CliRunner().invoke(main, ["cite", "--project-root", str(root / "src"),
+                                      "src/auth.py:3-5"])
+    assert json.loads(below.output) == json.loads(ok.output)[:1]
     refused = CliRunner().invoke(main, ["cite", "--project-root", str(root), ".env:3"])
     assert refused.exit_code == 1 and "hunter2" not in refused.output
     assert "file refused by the secret-file list" in refused.output

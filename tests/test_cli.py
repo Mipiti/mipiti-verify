@@ -7,6 +7,8 @@ from click.testing import CliRunner
 
 from mipiti_verify.cli import main
 
+from ._ci_signing import COMMIT, ci_certificate, predicate
+
 
 class TestCLI:
     def test_version(self):
@@ -92,14 +94,20 @@ class TestCLI:
         mock_client = MagicMock()
         mock_client.get_pending.side_effect = [
             {"controls": {"CTRL-01": [{"id": "a1"}]}},
-            {"controls": {"CTRL-01": [{"id": "a2"}]}},
+            {"controls": {"CTRL-01": [{"id": "a2"}]},
+             "assumptions": {"AS-01": [{"id": "a3"}]},
+             "functional_tests": {"FT-01": [{"id": "a4"}, {"id": "a5"}]}},
         ]
         MockClient.return_value = mock_client
 
         runner = CliRunner()
-        result = runner.invoke(main, ["list", "m1", "--api-key", "test-key"])
+        result = runner.invoke(main, ["list", "m1", "--api-key", "test-key", "--repo", "o/r"])
         assert result.exit_code == 0
-        assert "CTRL-01" in result.output
+        rows = [[c.strip() for c in line.strip("│ ").split("│")]
+                for line in result.output.splitlines() if "-01" in line]
+        assert rows == [["AS-01", "0", "1"], ["CTRL-01", "1", "1"], ["FT-01", "0", "2"]]
+        assert [c.kwargs for c in mock_client.get_pending.call_args_list] == [
+            {"tier": 1, "repo": "o/r"}, {"tier": 2, "repo": "o/r"}]
 
     @patch("mipiti_verify.cli.MipitiClient")
     def test_report(self, MockClient):
@@ -384,24 +392,43 @@ class TestAuditIdentityPinning:
         assert "SKIPPED" in result.output  # workspace-key-pin skipped notice
 
     def test_workspace_key_pin_match(self, tmp_path):
-        path, fp = self._build_signed_pkg(tmp_path)
-        runner = CliRunner()
-        result = runner.invoke(main, [
-            "audit", path,
-            "--expected-workspace-key", fp,
-        ])
-        assert result.exit_code == 0
-        assert "MATCHED" in result.output
+        """The registered key pinned by its fingerprint: a run it signed."""
+        from mipiti_verify.customer_dsse_verifier import key_fingerprint
 
-    def test_workspace_key_pin_mismatch_fails(self, tmp_path):
+        path, pub = TestCustomerDsseAudit()._customer_dsse_pkg(tmp_path)
+        with open(pub, encoding="utf-8") as f:
+            fp = key_fingerprint(f.read())
+        result = CliRunner().invoke(main, ["audit", path, "--expected-workspace-key", fp])
+        assert result.exit_code == 0, result.output
+        assert "MATCHED" in result.output
+        # Both options name the one registered key.
+        both = CliRunner().invoke(main, ["audit", path, "--expected-workspace-key", fp,
+                                         "--expected-customer-key", pub])
+        assert both.exit_code == 0, both.output
+
+    def test_two_different_pinned_keys_are_a_usage_error(self, tmp_path):
+        path, pub = TestCustomerDsseAudit()._customer_dsse_pkg(tmp_path)
+        result = CliRunner().invoke(main, ["audit", path, "--expected-customer-key", pub,
+                                           "--expected-workspace-key", "ff" * 32])
+        assert result.exit_code == 2
+        assert "different keys" in " ".join(result.output.split())
+
+    def test_an_unreadable_pinned_key_is_a_usage_error(self, tmp_path):
         path, _ = self._build_signed_pkg(tmp_path)
-        runner = CliRunner()
-        result = runner.invoke(main, [
-            "audit", path,
-            "--expected-workspace-key", "wrong-fingerprint" * 4,
-        ])
-        assert result.exit_code == 1
-        assert "MISMATCH" in result.output
+        bad = tmp_path / "bad.pem"
+        bad.write_text("not a key")
+        result = CliRunner().invoke(main, ["audit", path, "--expected-customer-key", str(bad)])
+        assert result.exit_code == 2
+        assert "could not be read" in " ".join(result.output.split())
+
+    def test_a_run_the_platform_alone_signed_satisfies_no_key_pin(self, tmp_path):
+        """Not even the pin of the very key the package carries: that
+        signature names no model, and the platform says whose key it is."""
+        path, fp = self._build_signed_pkg(tmp_path)
+        for pin in (fp, "ab" * 32):
+            result = CliRunner().invoke(main, ["audit", path, "--expected-workspace-key", pin])
+            assert result.exit_code == 1
+            assert "NOT SATISFIED" in result.output
 
     def test_ci_identity_from_env_no_env_errors(self, tmp_path, monkeypatch):
         """--ci-identity-from-env without recognised CI env vars exits 2."""
@@ -525,7 +552,7 @@ class TestAuditIdentityPinning:
         ])
         assert result.exit_code == 1
         assert "No content integrity signature" in result.output
-        assert "cannot be satisfied" in result.output
+        assert "NOT SATISFIED" in result.output
 
     def test_pin_set_but_bundle_has_no_content_hash_fails(self, tmp_path):
         """Bundle present + no results_hash + pin set = FAIL (Bug 14).
@@ -583,7 +610,7 @@ class TestAuditIdentityPinning:
         ])
         assert result.exit_code == 1
         assert "No public key in package" in result.output
-        assert "no public_key_pem" in result.output
+        assert "NOT SATISFIED" in result.output
 
     def test_malformed_package_top_level_not_dict_fails_cleanly(self, tmp_path):
         """A package whose top-level JSON is not an object (e.g. an
@@ -995,16 +1022,11 @@ class TestPredicatePins:
         inside cli.py's `audit` command so verify_dsse returns the
         supplied Statement payload."""
         import json as _j
-        from datetime import datetime, timezone
-
         from unittest.mock import MagicMock, patch
 
-        # Build a fake Bundle whose `signing_certificate` attributes
-        # are accessed to print certificate / log_entry info.
-        fake_cert = MagicMock()
-        fake_cert.subject.rfc4514_string.return_value = ""
-        fake_cert.not_valid_before_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
-        fake_cert.not_valid_after_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
+        # The job's certificate, at the commit its statement names.
+        commit = statement["predicate"]["pipeline"].setdefault("commit_sha", COMMIT)
+        fake_cert = ci_certificate(commit=commit)
         fake_log = MagicMock()
         fake_log.log_index = 1
         fake_log.integrated_time = 0
@@ -1281,7 +1303,7 @@ class TestBundleBindExplicit:
                 {"name": "t", "digest": {"sha256": subject_digest}}
             ],
             "predicateType": "https://mipiti.io/attestations/v1/verification-run",
-            "predicate": {"model_id": "m1", "pipeline": {"commit_sha": "abc"}},
+            "predicate": predicate(),
         }
         return str(path), statement
 
@@ -1290,14 +1312,9 @@ class TestBundleBindExplicit:
         returns the supplied Statement payload. Same shape as the
         existing TestPredicatePins helper."""
         import json as _j
-        from datetime import datetime, timezone
-
         from unittest.mock import MagicMock, patch
 
-        fake_cert = MagicMock()
-        fake_cert.subject.rfc4514_string.return_value = ""
-        fake_cert.not_valid_before_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
-        fake_cert.not_valid_after_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
+        fake_cert = ci_certificate()
         fake_log = MagicMock()
         fake_log.log_index = 1
         fake_log.integrated_time = 0
@@ -1450,8 +1467,9 @@ class TestAuditPackageComprehensive:
         assert "asrt_1" in out_flat
         # Sufficiency caveat appears, no per-row sufficiency line.
         assert "Sufficiency does not apply" in out_flat
-        # The verdict tally separates control vs assumption assertions.
-        assert "1/1 assumption assertions pass" in out_flat
+        # The verdict tally separates control vs assumption assertions. Filed
+        # with no status and signed by nobody, it is shown by nothing.
+        assert "0/1 assumption assertions pass" in out_flat
         # Summary mode: the assumption appears as a one-line count and
         # the passing assertion's per-row detail is not enumerated.
         result_summary = runner.invoke(main, ["audit", pkg_path])
@@ -1459,8 +1477,8 @@ class TestAuditPackageComprehensive:
         summary_flat = " ".join(result_summary.output.split())
         assert "AS1" in summary_flat
         assert "1 assertion(s): 1 pass, 0 fail" in summary_flat
-        assert "asrt_1" not in summary_flat
-        assert "1/1 assumption assertions pass" in summary_flat
+        assert "asrt_1 Tier" not in summary_flat
+        assert "0/1 assumption assertions pass" in summary_flat
 
     def test_denormalised_control_id_drives_grouping_when_lookup_tables_empty(self, tmp_path):
         """The per-result ``control_id`` denorm field is the primary
@@ -1649,15 +1667,14 @@ class TestTrustContractSigstoreAnchored:
             "_type": "https://in-toto.io/Statement/v1",
             "subject": [{"name": "t", "digest": {"sha256": bind_hex}}],
             "predicateType": "https://mipiti.io/attestations/v1/verification-run",
-            "predicate": {"model_id": "m1", "pipeline": {"commit_sha": "abc"}},
+            "predicate": predicate(results),
         }
         return str(path), statement, platform_pub_pem
 
     def _patch_sigstore(self, statement):
         from unittest.mock import MagicMock, patch
         bundle_mock = MagicMock()
-        bundle_mock.signing_certificate.not_valid_before_utc = None
-        bundle_mock.signing_certificate.not_valid_after_utc = None
+        bundle_mock.signing_certificate = ci_certificate()
         log_entry_mock = MagicMock()
         log_entry_mock.log_index = 0
         log_entry_mock.integrated_time = 0
@@ -1811,25 +1828,15 @@ class TestBundleBindKeyResolution:
             "predicateType": (
                 "https://mipiti.io/attestations/v1/verification-run"
             ),
-            "predicate": {
-                "model_id": "m1", "pipeline": {"commit_sha": "abc"}
-            },
+            "predicate": predicate(),
         }
         return str(path), statement
 
     def _patch_sigstore(self, statement):
         import json as _j
-        from datetime import datetime, timezone
         from unittest.mock import MagicMock, patch
 
-        fake_cert = MagicMock()
-        fake_cert.subject.rfc4514_string.return_value = ""
-        fake_cert.not_valid_before_utc = datetime(
-            2026, 5, 1, tzinfo=timezone.utc
-        )
-        fake_cert.not_valid_after_utc = datetime(
-            2026, 5, 1, tzinfo=timezone.utc
-        )
+        fake_cert = ci_certificate()
         fake_log = MagicMock()
         fake_log.log_index = 1
         fake_log.integrated_time = 0
@@ -2004,7 +2011,6 @@ class TestBundleBindKeyResolution:
         import gzip
         import hashlib
         import json as _j
-        from datetime import datetime, timezone
         from unittest.mock import MagicMock, patch
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import ec
@@ -2097,18 +2103,9 @@ class TestBundleBindKeyResolution:
             "predicateType": (
                 "https://mipiti.io/attestations/v1/verification-run"
             ),
-            "predicate": {
-                "model_id": "m1", "pipeline": {"commit_sha": "abc"}
-            },
+            "predicate": predicate(),
         }
-        fake_cert = MagicMock()
-        fake_cert.subject.rfc4514_string.return_value = ""
-        fake_cert.not_valid_before_utc = datetime(
-            2026, 5, 1, tzinfo=timezone.utc
-        )
-        fake_cert.not_valid_after_utc = datetime(
-            2026, 5, 1, tzinfo=timezone.utc
-        )
+        fake_cert = ci_certificate()
         fake_log = MagicMock()
         fake_log.log_index = 1
         fake_log.integrated_time = 0
@@ -2297,54 +2294,17 @@ class TestIdentityPolicySkippedBlock:
             "predicateType": (
                 "https://mipiti.io/attestations/v1/verification-run"
             ),
-            "predicate": {
-                "model_id": "m1", "pipeline": {"commit_sha": "abc"},
-            },
+            "predicate": predicate(),
         }
         return str(path), statement
 
     def _patch_sigstore(self, statement, claimed_san):
-        """Same shape as TestPredicatePins / TestBundleBindExplicit
-        but configures the cert mock to expose a SAN extension via
-        the `cryptography.x509` extension API."""
+        """Same shape as TestPredicatePins / TestBundleBindExplicit,
+        the certificate naming `claimed_san`."""
         import json as _j
-        import sys as _sys
-        from datetime import datetime, timezone
         from unittest.mock import MagicMock, patch
 
-        # Build a SAN extension whose
-        # `get_values_for_type(UniformResourceIdentifier)` returns
-        # `[claimed_san]`. The extension's class identity must be
-        # `SubjectAlternativeName` so `get_extension_for_class` finds
-        # it.
-        from cryptography.x509 import (
-            SubjectAlternativeName,
-            UniformResourceIdentifier,
-        )
-
-        san_ext = MagicMock()
-        san_ext.value.get_values_for_type.side_effect = (
-            lambda type_: [claimed_san]
-            if type_ is UniformResourceIdentifier
-            else []
-        )
-
-        fake_cert = MagicMock()
-        fake_cert.subject.rfc4514_string.return_value = ""
-        fake_cert.not_valid_before_utc = datetime(
-            2026, 5, 1, tzinfo=timezone.utc
-        )
-        fake_cert.not_valid_after_utc = datetime(
-            2026, 5, 1, tzinfo=timezone.utc
-        )
-        fake_cert.extensions.get_extension_for_class.side_effect = (
-            lambda cls: san_ext
-            if cls is SubjectAlternativeName
-            else (_ for _ in ()).throw(
-                Exception("unexpected extension class")
-            )
-        )
-
+        fake_cert = ci_certificate(san=claimed_san)
         fake_log = MagicMock()
         fake_log.log_index = 1
         fake_log.integrated_time = 0
@@ -2590,11 +2550,11 @@ class TestAuditWorkspaceFingerprintBinding:
             "audit", path,
             "--expected-workspace-key", victim_fp,
         ])
-        # Two failures: claim-mismatch and pin-mismatch (pin uses
-        # recomputed fp, which is attacker's, not victim's).
+        # Two failures: the claim is another key's, and no run is signed by
+        # the pinned one.
         assert result.exit_code == 1
         assert "CLAIM MISMATCH" in result.output
-        assert "MISMATCH" in result.output
+        assert "NOT SATISFIED" in result.output
 
 
 class TestDeriveCiIdentityFromEnv:
@@ -3005,13 +2965,9 @@ class TestRekorAnchor:
         """Patch sigstore Bundle.from_json + Verifier.production so
         verify_dsse returns the supplied manifest dict as DSSE payload."""
         import json as _j
-        from datetime import datetime, timezone
         from unittest.mock import MagicMock, patch
 
-        fake_cert = MagicMock()
-        fake_cert.subject.rfc4514_string.return_value = ""
-        fake_cert.not_valid_before_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
-        fake_cert.not_valid_after_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
+        fake_cert = ci_certificate()
         fake_log = MagicMock()
         fake_log.log_index = 42
         fake_log.integrated_time = 0
@@ -3475,17 +3431,19 @@ class TestKeySourceDiscriminator:
         assert result.exit_code == 0
         assert "VALID" in result.output
 
-    def test_workspace_key_source_verifies_normally(self, tmp_path):
-        """`key_source: "workspace"` should also take the embedded-PEM
-        verify branch and report VALID."""
-        path, _ = self._platform_signed_pkg(
+    @pytest.mark.parametrize("pinned", [False, True])
+    def test_a_signature_over_the_results_alone_is_refused(self, tmp_path, pinned):
+        """`key_source: "workspace"`: a key's signature over the results'
+        hash holds for whatever model it is shown under, so it proves
+        nothing, pinned or not."""
+        path, fp = self._platform_signed_pkg(
             tmp_path, "workspace",
             workspace_id="ws-42",
         )
-        runner = CliRunner()
-        result = runner.invoke(main, ["audit", path])
-        assert result.exit_code == 0
-        assert "VALID" in result.output
+        result = CliRunner().invoke(
+            main, ["audit", path] + (["--expected-workspace-key", fp] if pinned else []))
+        assert result.exit_code == 1
+        assert "over its results alone" in " ".join(result.output.split())
 
     def test_unverifiable_orphan_emits_clean_warning_not_failure(
         self, tmp_path,
@@ -3662,8 +3620,9 @@ class TestCustomerDsseAudit:
             "control_objectives": [],
             "controls": [],
             "verification_run": {
-                "id": "r1", "pipeline": {}, "results": [],
-                "submitted_at": "",
+                "id": "r1",
+                "pipeline": {"provider": "jenkins", "commit_sha": commit_sha},
+                "results": [], "submitted_at": "",
             },
             "provenance": None,
             "content_integrity": {
@@ -5030,7 +4989,7 @@ class TestContributingRunsProvenance:
             ],
             "results_canonical": results_canonical,
             "content_integrity": {
-                "key_source": "workspace",
+                "key_source": "platform",
                 "results_hash": results_hash,
                 "signature": base64.b64encode(sig).decode(),
                 "key_fingerprint": self._fingerprint(key),
@@ -5065,13 +5024,24 @@ class TestContributingRunsProvenance:
         control_ids = sorted({
             r["control_id"] for r in results if r.get("control_id")
         })
+        # Each status is filed with the run that determined it, as the
+        # platform files it; "" where no embedded run did.
+        run_of = {
+            aid: run["run_id"] for run in contributing_runs or []
+            if isinstance(run, dict) for aid in run.get("assertion_ids") or []
+        }
         pkg = {
             "model": {"id": "m1", "title": "t", "feature_description": "fd",
                       "version": 1, "assets": [], "attackers": [],
                       "trust_boundaries": []},
             "control_objectives": [],
             "controls": [
-                {"id": cid, "description": f"Control {cid}"}
+                {"id": cid, "description": f"Control {cid}", "assertions": [
+                    {"id": r["assertion_id"], "type": "function_exists",
+                     "tier1_status": r["result"],
+                     "tier1_run_id": run_of.get(r["assertion_id"], ""),
+                     "tier2_status": "pending", "tier2_run_id": ""}
+                    for r in results if r.get("control_id") == cid]}
                 for cid in control_ids
             ],
             "verification_run": {
@@ -5101,10 +5071,10 @@ class TestContributingRunsProvenance:
 
     # ----- Happy path -----
 
-    def test_two_verified_runs_reconstruct_state(self, tmp_path):
-        """Two runs, each signing its own canonical results; both
-        verify, the reconstructed state covers every assertion, and the
-        trust contract reports full run-level provenance."""
+    def test_two_platform_signed_runs_verify_and_show_no_pass(self, tmp_path):
+        """Two runs, each verifying under the platform's own signature. The
+        customer's side signed neither, so neither shows the passes the
+        package files: the verdict is partial."""
         k1, k2 = self._keypair(), self._keypair()
         run1 = self._signed_run(
             k1, "run-aaaa1111", [
@@ -5134,9 +5104,10 @@ class TestContributingRunsProvenance:
         assert "run run-aaaa" in out_flat
         assert "run run-bbbb" in out_flat
         assert out_flat.count("VERIFIED sigstore: no") == 2
-        assert "Reconstructed from verified runs: 2 assertion result(s)" in out_flat
-        assert "manifest-only" not in out_flat.lower()
-        assert "Run-level provenance: VERIFIED (2/2 run(s)" in out_flat
+        assert "Verdict: PARTIALLY VERIFIED" in out_flat
+        assert "Not shown: asrt_001" in out_flat and "Not shown: asrt_002" in out_flat
+        assert ("Run-level provenance: PARTIAL (2/2 run(s) verified, "
+                "2 assertion(s) not shown)") in out_flat
         # Per-run pipeline attribution is shown.
         assert "github/deadbeefcafe" in out_flat
         assert "gitlab/0123456789ab" in out_flat
@@ -5255,7 +5226,7 @@ class TestContributingRunsProvenance:
         assert result.exit_code == 0, result.output
         out_flat = " ".join(result.output.split())
         assert "UNVERIFIABLE SERIALIZATION" not in out_flat
-        assert "Run-level provenance: VERIFIED (2/2 run(s)" in out_flat
+        assert "Run-level provenance: PARTIAL (2/2 run(s) verified" in out_flat
 
     # ----- Unresolved / orphan key -----
 
@@ -5298,10 +5269,10 @@ class TestContributingRunsProvenance:
     # ----- Per-run Sigstore bundle binding -----
 
     @staticmethod
-    def _patch_sigstore_statement(subject_hex: str):
+    def _patch_sigstore_statement(subject_hex: str, rows: list[dict]):
         """Patch the Sigstore Bundle and Verifier symbols so verify_dsse
         returns an in-toto Statement whose Subject digest is
-        `subject_hex`. Same shape as the TestBundleBindExplicit helper."""
+        `subject_hex`, of a run of `rows` as `_signed_run` pipelines it."""
         import json as _j
 
         from unittest.mock import MagicMock, patch
@@ -5311,9 +5282,12 @@ class TestContributingRunsProvenance:
             "subject": [
                 {"name": "mipiti-verification", "digest": {"sha256": subject_hex}},
             ],
-            "predicate": {},
+            "predicate": predicate(
+                rows, commit="deadbeefcafe", provider="github", assertions=[
+                    {"id": r["assertion_id"], "type": "function_exists"} for r in rows]),
         }
         fake_bundle = MagicMock()
+        fake_bundle.signing_certificate = ci_certificate(commit="deadbeefcafe")
         fake_verifier = MagicMock()
         fake_verifier.verify_dsse.return_value = (
             "application/vnd.in-toto+json",
@@ -5347,7 +5321,8 @@ class TestContributingRunsProvenance:
         path, _ = self._build_pkg(
             tmp_path, contributing_runs=[run1], results=results,
         )
-        bp, vp = self._patch_sigstore_statement(bind_hex)
+        bp, vp = self._patch_sigstore_statement(
+            bind_hex, __import__("json").loads(run1["results_canonical"]))
         with bp, vp:
             runner = CliRunner()
             result = runner.invoke(main, ["audit", path])
@@ -5376,7 +5351,8 @@ class TestContributingRunsProvenance:
             tmp_path, contributing_runs=[run1], results=results,
         )
         # Bundle Subject digest differs from the entry's claimed bind hash.
-        bp, vp = self._patch_sigstore_statement("ef" * 32)
+        bp, vp = self._patch_sigstore_statement("ef" * 32, [
+            {"assertion_id": "asrt_001", "result": "pass", "tier": 1}])
         with bp, vp:
             runner = CliRunner()
             result = runner.invoke(main, ["audit", path])
@@ -5408,7 +5384,8 @@ class TestContributingRunsProvenance:
         path, _ = self._build_pkg(
             tmp_path, contributing_runs=[run1], results=results,
         )
-        bp, vp = self._patch_sigstore_statement("cd" * 32)
+        bp, vp = self._patch_sigstore_statement("cd" * 32, [
+            {"assertion_id": "asrt_001", "result": "pass", "tier": 1}])
         with bp, vp:
             runner = CliRunner()
             result = runner.invoke(main, ["audit", path])
@@ -5425,18 +5402,17 @@ class TestContributingRunsProvenance:
     def test_sigstore_run_plus_unresolved_runs_agree_with_producer(
         self, tmp_path,
     ):
-        """Pinned production scenario: one Sigstore-attested run
-        (correctly bound and verified, determining 6 assertions) plus
-        two unresolved-key runs determining the remaining 50 of 56.
-        With the bundle bound against bundle_bind_hash the run
-        verifies, the auditor's not-verifiably-covered count equals
-        the producer's assertions_manifest_only (50), and no
+        """One Sigstore-attested run (correctly bound and verified, 6
+        assertions' statuses name it) plus two unresolved-key runs the
+        remaining 50 of 56 name. The auditor's count of passes not shown
+        equals the producer's assertions_manifest_only (50), and no
         disagreement is reported."""
         k1, k2, k3 = self._keypair(), self._keypair(), self._keypair()
         bind_hex = "cd" * 32
         run1 = self._signed_run(
             k1, "run-aaaa1111", [
-                {"assertion_id": f"asrt_{i:03d}", "result": "pass", "tier": 1}
+                {"assertion_id": f"asrt_{i:03d}", "result": "pass", "tier": 1,
+                 "signed_at": "2026-07-01T12:00:00+00:00"}
                 for i in range(1, 7)
             ],
         )
@@ -5475,7 +5451,8 @@ class TestContributingRunsProvenance:
             tmp_path, contributing_runs=[run1, run2, run3], results=results,
             provenance_health=health,
         )
-        bp, vp = self._patch_sigstore_statement(bind_hex)
+        bp, vp = self._patch_sigstore_statement(
+            bind_hex, __import__("json").loads(run1["results_canonical"]))
         with bp, vp:
             runner = CliRunner()
             result = runner.invoke(main, ["audit", path])
@@ -5483,26 +5460,27 @@ class TestContributingRunsProvenance:
         out_flat = " ".join(result.output.split())
         assert "VERIFIED sigstore: yes" in out_flat
         assert out_flat.count("UNRESOLVED KEY") >= 2
-        # 9 + 41 determinations across the two non-verified runs.
-        assert (
-            "50 assertion(s) are determined by embedded runs that could "
-            "not be fully verified" in out_flat
-        )
-        assert "disagreement" not in out_flat.lower()
+        # 9 + 41 filed as passing in the two non-verified runs.
+        assert "6/56 control assertions pass" in out_flat
+        assert "(50 assertion(s) shown by no signed run)" in out_flat
+        assert "AGREES" in out_flat and "disagreement" not in out_flat.lower()
         assert "TAMPER" not in out_flat
 
-    # ----- Manifest-only cross-check -----
+    # ----- Passes no signed run shows -----
 
-    def test_manifest_only_assertions_reported_with_hint(self, tmp_path):
-        """Assertions carried by the report's records but determined by
-        no embedded run are manifest-only provenance; the count matches
+    def test_a_pass_that_names_no_run_is_reported_with_a_hint(self, tmp_path):
+        """A pass filed with no run is the platform's word; the count matches
         the producer's provenance_health disclosure."""
         k1 = self._keypair()
+        bind_hex = "cd" * 32
         run1 = self._signed_run(
             k1, "run-aaaa1111", [
-                {"assertion_id": "asrt_001", "result": "pass", "tier": 1},
+                {"assertion_id": "asrt_001", "result": "pass", "tier": 1,
+                 "signed_at": "2026-07-01T12:00:00+00:00"},
             ],
         )
+        run1["content_integrity"]["bundle_bind_hash"] = f"sha256:{bind_hex}"
+        run1["provenance"] = {"bundle": "{}"}
         results = [
             {"assertion_id": "asrt_001", "result": "pass", "tier": 1,
              "control_id": "c1"},
@@ -5516,53 +5494,42 @@ class TestContributingRunsProvenance:
             "runs_embedded": 1,
             "runs_orphan_key": 0,
             "runs_unverifiable_serialization": 0,
-            "runs_sigstore": 0,
-            "resolution_window_truncated": False,
+            "runs_sigstore": 1,
             "warnings": [],
         }
         path, _ = self._build_pkg(
             tmp_path, contributing_runs=[run1], results=results,
             provenance_health=health,
         )
-        runner = CliRunner()
-        result = runner.invoke(main, ["audit", path, "--full"])
+        hint = "Have the project's CI run verification again, signing its results"
+        named = "Not shown: asrt_002 under c1: its tier-1 result names no run"
+        bp, vp = self._patch_sigstore_statement(
+            bind_hex, __import__("json").loads(run1["results_canonical"]))
+        with bp, vp:
+            runner = CliRunner()
+            result = runner.invoke(main, ["audit", path, "--full"])
+            result_summary = runner.invoke(main, ["audit", path])
         assert result.exit_code == 0, result.output
         out_flat = " ".join(result.output.split())
         assert "Provenance health (producer disclosure)" in out_flat
-        assert "1 manifest-only assertion(s)" in out_flat
-        assert "asrt_002" in out_flat
-        assert (
-            "re-run verification in CI to restore end-to-end run provenance"
-            in out_flat
-        )
-        # Producer disclosure and cross-check agree — no disagreement note.
-        assert "disagreement" not in out_flat.lower()
+        assert named in out_flat and hint in out_flat
+        assert "1/2 assertion(s) are filed as passing and shown" in out_flat
         assert "Run-level provenance: PARTIAL" in out_flat
-        # Summary mode: the manifest-only count surfaces as a caveat
-        # with the same remediation hint, and the cross-check section
-        # states the agreement explicitly.
-        result_summary = runner.invoke(main, ["audit", path])
+        # Summary mode says the same, counts it as a caveat, and states
+        # that the producer's own count agrees.
         assert result_summary.exit_code == 0, result_summary.output
         summary_flat = " ".join(result_summary.output.split())
-        assert "1 manifest-only assertion(s)" in summary_flat
-        assert "asrt_002" in summary_flat
-        assert (
-            "re-run verification in CI to restore end-to-end run provenance"
-            in summary_flat
-        )
+        assert named in summary_flat and hint in summary_flat
+        assert "1 assertion(s) are filed as passing, or with no status" in summary_flat
         assert "AGREES" in summary_flat
         assert "disagreement" not in summary_flat.lower()
         assert "Run-level provenance: PARTIAL" in summary_flat
 
     def test_unresolved_runs_crosscheck_matches_producer(self, tmp_path):
-        """The cross-check uses the producer's semantics: an assertion
-        is run-covered only when its status-determining run passed
-        auditor-side verification. With every embedded run failing key
-        resolution, the producer's `assertions_manifest_only` (all
-        verified assertions lack an auditor-verifiable run) agrees
-        with the auditor's finding — no disagreement is reported —
-        and the unverified-determination summary sums determinations
-        across ALL non-verified runs."""
+        """A pass is shown only by a run that passed auditor-side
+        verification. With every embedded run failing key resolution,
+        the producer's `assertions_manifest_only` (all of them) agrees
+        with the auditor's finding."""
         k1, k2 = self._keypair(), self._keypair()
         run1 = self._signed_run(
             k1, "run-aaaa1111", [
@@ -5603,13 +5570,10 @@ class TestContributingRunsProvenance:
         assert result.exit_code == 0, result.output
         out_flat = " ".join(result.output.split())
         assert out_flat.count("UNRESOLVED KEY") >= 2
-        # Determinations summed across BOTH non-verified runs (2 + 3).
-        assert (
-            "5 assertion(s) are determined by embedded runs that could "
-            "not be fully verified" in out_flat
-        )
-        # Producer and auditor agree under matching semantics.
-        assert "disagreement" not in out_flat.lower()
+        # Those of BOTH non-verified runs (2 + 3).
+        assert "0/5 control assertions pass" in out_flat
+        assert "(5 assertion(s) shown by no signed run)" in out_flat
+        assert "AGREES" in out_flat and "disagreement" not in out_flat.lower()
 
     def test_genuine_disagreement_with_unresolved_runs_still_flagged(
         self, tmp_path,
@@ -5682,8 +5646,8 @@ class TestContributingRunsProvenance:
 
     def test_old_envelope_without_contributing_runs_graceful(self, tmp_path):
         """Envelopes that predate the contributing-runs keys verify
-        exactly as before, with run-level coverage reported as unknown
-        — never a failure."""
+        with run-level coverage reported as unknown, which is no failure:
+        the passes no signed run shows leave the verdict partial."""
         results = [
             {"assertion_id": "asrt_001", "result": "pass", "tier": 1,
              "control_id": "c1"},
@@ -5696,7 +5660,7 @@ class TestContributingRunsProvenance:
         assert "Contributing runs" not in out_flat
         assert "Run-level provenance: UNKNOWN" in out_flat
         assert "report predates run-level provenance disclosure" in out_flat
-        assert "Verdict: VERIFIED" in result.output
+        assert "Verdict: PARTIALLY VERIFIED" in result.output
 
     def test_empty_contributing_runs_reported_not_unknown(self, tmp_path):
         """A present-but-empty contributing_runs list is a disclosure
@@ -6025,8 +5989,8 @@ class TestAuditSummaryMode:
         # Per-control count line, not per-assertion enumeration.
         assert "CTRL-A 2 assertion(s): 2 pass, 0 fail" in out_flat
         assert "Sufficiency: pending" in out_flat
-        assert "asrt_ok_1" not in out_flat
-        assert "asrt_ok_2" not in out_flat
+        assert "asrt_ok_1 Tier" not in out_flat
+        assert "asrt_ok_2 Tier" not in out_flat
         assert "checked the invariant" not in out_flat
 
     def test_summary_expands_failed_assertion_detail(self, tmp_path):
@@ -6039,7 +6003,7 @@ class TestAuditSummaryMode:
         assert "Tier 2 FAIL" in out_flat
         assert "the guard clause is missing entirely." in out_flat
         # ...while passing assertions stay collapsed.
-        assert "asrt_ok_1" not in out_flat
+        assert "asrt_ok_1 Tier" not in out_flat
         assert "CTRL-B 1 assertion(s): 0 pass, 1 fail" in out_flat
 
     def test_full_shows_passing_detail(self, tmp_path):
@@ -6143,7 +6107,7 @@ class TestSigstoreNoOpNoticeSuppression:
                 {"name": "test", "digest": {"sha256": bundle_bind_hash_hex}},
             ],
             "predicateType": "https://mipiti.io/attestations/v1/verification-run",
-            "predicate": {"model_id": "m1", "pipeline": {}},
+            "predicate": predicate(),
         }
         return str(path), statement
 
@@ -6153,12 +6117,8 @@ class TestSigstoreNoOpNoticeSuppression:
         plus an unrelated record that must survive the filter."""
         import json as _j
         import logging as _logging
-        from datetime import datetime, timezone
 
-        fake_cert = MagicMock()
-        fake_cert.subject.rfc4514_string.return_value = ""
-        fake_cert.not_valid_before_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
-        fake_cert.not_valid_after_utc = datetime(2026, 5, 1, tzinfo=timezone.utc)
+        fake_cert = ci_certificate()
         fake_bundle = MagicMock()
         fake_bundle.signing_certificate = fake_cert
 

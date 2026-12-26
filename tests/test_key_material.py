@@ -26,7 +26,6 @@ from mipiti_verify.workspace_key_signer import (
     WorkspaceKeySigner,
     WorkspacePQSigner,
     load_pq_signer,
-    results_hash,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -80,10 +79,15 @@ def test_pem_text_is_used_as_given_and_named_inline() -> None:
 
 
 def test_the_workspace_key_signs_from_its_text() -> None:
+    import json
+
     key, pem = _ec_pem()
-    h = results_hash([{"assertion_id": "a1", "result": "pass"}])
-    signature, _ = WorkspaceKeySigner(pem).sign(h)
-    key.public_key().verify(base64.b64decode(signature), h.encode(), ec.ECDSA(hashes.SHA256()))
+    bundle = json.loads(WorkspaceKeySigner(pem).sign_run(
+        model_id="m1", tier=1, content_hash="sha256:" + "0" * 64, pipeline={},
+        assertions=[], results=[{"assertion_id": "a1", "result": "pass"}]))
+    key.public_key().verify(base64.b64decode(bundle["signature"]),
+                            compute_pae(base64.b64decode(bundle["payload"])),
+                            ec.ECDSA(hashes.SHA256()))
 
 
 def test_the_companion_signs_from_its_text() -> None:

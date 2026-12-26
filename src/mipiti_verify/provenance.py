@@ -15,7 +15,9 @@ this module only sources the human/traceability labels.
 
 from __future__ import annotations
 
+import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 
@@ -29,6 +31,10 @@ class SourceProvenance:
     repo_ref: str = ""     # opaque repo identity (remote URL / depot path / …)
     run_id: str = ""
     run_url: str = ""
+    #: The repository's default branch, by name; empty where the CI does not
+    #: say. No part of the pipeline dict: only a signed cited-code report
+    #: names it.
+    default_branch: str = ""
 
     def to_pipeline_dict(self) -> dict[str, str]:
         """Serialize to the pipeline-metadata shape the API expects.
@@ -43,6 +49,21 @@ class SourceProvenance:
             "commit_sha": self.revision_id,
             "branch": self.branch,
         }
+
+
+def _github_default_branch(env: Mapping[str, str]) -> str:
+    """The default branch as the event that started the run names it. A
+    scheduled run's event may name no repository, and GitHub runs a schedule
+    on the default branch alone."""
+    try:
+        with open(env.get("GITHUB_EVENT_PATH", ""), encoding="utf-8") as f:
+            repository = (json.load(f) or {}).get("repository") or {}
+        named = repository.get("default_branch")
+    except (OSError, ValueError, AttributeError):
+        named = None
+    if isinstance(named, str) and named:
+        return named
+    return env.get("GITHUB_REF_NAME", "") if env.get("GITHUB_EVENT_NAME") == "schedule" else ""
 
 
 def resolve_provenance(env: dict[str, str] | None = None) -> SourceProvenance:
@@ -61,6 +82,7 @@ def resolve_provenance(env: dict[str, str] | None = None) -> SourceProvenance:
             repo_ref=repo,
             run_id=run_id,
             run_url=f"{server}/{repo}/actions/runs/{run_id}" if server else "",
+            default_branch=_github_default_branch(env),
         )
 
     if env.get("GITLAB_CI"):
@@ -71,6 +93,7 @@ def resolve_provenance(env: dict[str, str] | None = None) -> SourceProvenance:
             repo_ref=env.get("CI_PROJECT_PATH", ""),
             run_id=env.get("CI_PIPELINE_ID", ""),
             run_url=env.get("CI_PIPELINE_URL", ""),
+            default_branch=env.get("CI_DEFAULT_BRANCH", ""),
         )
 
     # Generic / any-VCS provider: explicit env vars so a non-git runner (SVN,
@@ -85,6 +108,7 @@ def resolve_provenance(env: dict[str, str] | None = None) -> SourceProvenance:
             revision_id=rev,
             branch=branch,
             repo_ref=repo,
+            default_branch=env.get("SOURCE_DEFAULT_BRANCH", ""),
         )
 
     return SourceProvenance(provider="local")

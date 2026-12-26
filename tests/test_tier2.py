@@ -675,3 +675,41 @@ class TestGetProvider:
                 sys.modules["anthropic"] = saved
             else:
                 sys.modules.pop("anthropic", None)
+
+    def test_ollama_is_asked_over_http(self):
+        """The provider is built and asked as a run does it, against a server
+        that answers as Ollama's chat endpoint."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        asked = []
+
+        class Ollama(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                asked.append((self.path, json.loads(body)))
+                out = json.dumps({"message": {"content": "YES\nIt is defined."}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Ollama)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            provider = get_provider("ollama", model="m",
+                                    ollama_url=f"http://127.0.0.1:{server.server_port}/")
+            got = provider.evaluate(assertion_type="function_exists",
+                                    assertion_params={"name": "check_token"},
+                                    source_code="def check_token(): ...")
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert got == (True, "It is defined.")
+        (path, body), = asked
+        assert path == "/api/chat" and body["model"] == "m"
+        assert "def check_token(): ..." in body["messages"][0]["content"]

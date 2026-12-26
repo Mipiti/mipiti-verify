@@ -19,13 +19,13 @@
 (*    the auditor's setting --require-post-quantum (on by default) or      *)
 (*    --allow-classical;                                                   *)
 (*                                                                         *)
-(*  - an audit package, a latest run and a contributing run, keyless,      *)
-(*    workspace-signed or a customer DSSE bundle, as the audit command     *)
-(*    accepts it: each row's own check (a DSSE row's bundle against the    *)
-(*    pinned customer key, then the row's post-quantum check, paired by    *)
-(*    the platform's key set or, for a workspace-signed row, by the pin),  *)
+(*  - an audit package, a latest run and a contributing run, keyless or a  *)
+(*    bundle signed with the customer's own key, as the audit command      *)
+(*    accepts it: each row's own check (a bundle against the pinned key,   *)
+(*    then the row's post-quantum check, paired by the pin of the          *)
+(*    companion, or, for a keyless row, by the platform's key set),        *)
 (*    composed with the auditor's pin of the workspace's companion         *)
-(*    (--expected-workspace-pq-key) on every row.                          *)
+(*    (--expected-workspace-pq-key) and of its key on every row.           *)
 (*                                                                         *)
 (* Who made a signature is the ground truth (`sigBy`, `sigOver`); what     *)
 (* the verifier reads are the claims (`kid`, `embedded`, `named`, the      *)
@@ -111,16 +111,17 @@ Accept(a) ==
 (* An audit package: a latest run and a contributing run, under the        *)
 (* auditor's settings.                                                     *)
 (*                                                                         *)
-(* A row is workspace-signed, a customer DSSE bundle, or one the workspace *)
+(* A row is a DSSE bundle signed with the customer's own key, or one that  *)
 (* key did not sign ("keyless": keyless, or notarized by the platform      *)
 (* alone; the post-quantum checks treat them alike). The auditor holds or  *)
 (* not the platform's key set pairing the run key with its companion       *)
 (* (`pairing`), pins or not the workspace's companion (`pin`), requires    *)
 (* post-quantum signatures or not (`require`), and pins or not the         *)
-(* customer's DSSE key (`custKey`).                                        *)
+(* customer's key (`custKey`). No CI identity is pinned here: `audit.tla`  *)
+(* covers that pin, and the two together.                                  *)
 (***************************************************************************)
 RowIds == {"latest", "contributing"}
-Kinds  == {"keyless", "workspace", "cdsse"}
+Kinds  == {"keyless", "cdsse"}
 
 Rows == [
     kind  : Kinds,
@@ -139,17 +140,13 @@ Auditors == [pin : BOOLEAN, pairing : BOOLEAN, require : BOOLEAN, custKey : BOOL
 
 Packages == [aud : Auditors, rows : [RowIds -> RowSpace]]
 
-\* A workspace-signed row whose run key the platform's key set does not
-\* pair is paired with the pinned companion: the pin is the key set the
-\* auditor holds for that workspace (`cli._run_pq_failure`, workspace_pin).
-PairedByPin(r, aud) == aud.pin /\ r.kind = "workspace" /\ ~M("pin_not_paired")
-
 \* The artifact a row's own post-quantum check reads: a DSSE row's bundle
-\* (step 5 of its verification, paired with the pin), any other row's
-\* `post_quantum` record (paired by the key set, or by the pin).
+\* (step 5 of its verification, paired with the pin: the pin is the key set
+\* the auditor holds for the workspace), any other row's `post_quantum`
+\* record (paired by the platform's key set).
 RowArtifact(r, aud) ==
-    LET trusted == IF r.kind = "cdsse" THEN aud.pin
-                   ELSE aud.pairing \/ PairedByPin(r, aud)
+    LET trusted == IF r.kind = "cdsse" THEN aud.pin /\ ~M("pin_not_paired")
+                   ELSE aud.pairing
     IN [require   |-> aud.require,
         trusted   |-> trusted,
         companion |-> IF trusted THEN KP ELSE NOKEY,
@@ -162,14 +159,15 @@ RowArtifact(r, aud) ==
         algOk     |-> TRUE]
 
 \* A row's own check: a DSSE row, latest or contributing, only with its
-\* bundle verified against the pinned customer key; then its post-quantum
-\* check.
+\* bundle verified against the pinned customer key; a row that key did not
+\* sign only where no key is pinned; then its post-quantum check.
 RowOwn(x, p) ==
     LET r == p.rows[x] IN
     IF r.kind = "cdsse"
     THEN \/ (x = "contributing" /\ M("contrib_dsse_unchecked"))
          \/ p.aud.custKey /\ r.dsse = "valid" /\ Accept(RowArtifact(r, p.aud))
-    ELSE Accept(RowArtifact(r, p.aud))
+    ELSE /\ (~p.aud.custKey \/ M("key_pin_not_everywhere"))
+         /\ Accept(RowArtifact(r, p.aud))
 
 \* `cli._workspace_pq_pin_failure` on one row: the pinned key's signature
 \* over the row's own message, the row's copy of the key hashing to the pin.
@@ -259,15 +257,20 @@ DsseRowVerified ==
         \A x \in RowIds : pkg.rows[x].kind = "cdsse" =>
             pkg.aud.custKey /\ pkg.rows[x].dsse = "valid"
 
-\* A package of genuine workspace-signed and customer DSSE runs is accepted
-\* under the pin, whatever the requirement and with no platform key set:
+\* Where the auditor pins the customer's key, every run row of an accepted
+\* package is signed with it, latest and contributing.
+PinnedKeyOnEveryRow ==
+    pkg.aud.custKey /\ PackageAccept(pkg) =>
+        \A x \in RowIds : pkg.rows[x].kind = "cdsse" /\ pkg.rows[x].dsse = "valid"
+
+\* A package of genuine runs signed with the customer's key is accepted
+\* under both pins, whatever the requirement and with no platform key set:
 \* the pin is the key set the auditor holds for the workspace.
 GenuinePinnedAccepted ==
-    /\ pkg.aud.pin
+    /\ pkg.aud.pin /\ pkg.aud.custKey
     /\ \A x \in RowIds :
-          /\ pkg.rows[x].kind # "keyless"
+          /\ pkg.rows[x].kind = "cdsse" /\ pkg.rows[x].dsse = "valid"
           /\ Genuine(pkg.rows[x])
-          /\ pkg.rows[x].kind = "cdsse" => pkg.aud.custKey /\ pkg.rows[x].dsse = "valid"
     => PackageAccept(pkg)
 
 \* The verdict reads nothing the package says of its workspace.

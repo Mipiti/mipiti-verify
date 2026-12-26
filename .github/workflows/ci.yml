@@ -251,9 +251,40 @@ jobs:
 
       - name: Formal verification (every read stays in the repository, RepoContainment.tla)
         # Every entry point that reads or counts a file, on a real tree with
-        # links out and in, and three regressions that must be caught.
+        # links out and in, runs started below the repository's root, and the
+        # regressions that must be caught.
         if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
         run: python formal/check_repo_containment.py
+
+      - name: Formal verification (originals and approvals are OriginalsAndApprovals.tla)
+        # Every state of each of the module's views through the shipped code,
+        # with real keys and signatures, and the regressions it must catch.
+        if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
+        run: python formal/check_originals_and_approvals.py
+
+      - name: Formal verification (no code runs beside a key, TestsWithoutKeys.tla)
+        # The commands that run a project's code, under every combination of
+        # keys and every file of tests, and the regressions it must catch.
+        if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
+        run: python formal/check_tests_without_keys.py
+
+      - name: Formal verification (only those listed open the path key, PathKeyCopies.tla)
+        # Every state of the module held as real files with real keys, each
+        # command run in it, and the regressions it must catch.
+        if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
+        run: python formal/check_path_key_copies.py
+
+      - name: Formal verification (an audit passes only what was signed, FiledStatuses.tla)
+        # Every package of the module through the shipped audit, every run of
+        # it through the shipped runner, and the regressions it must catch.
+        if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
+        run: python formal/check_filed_statuses.py
+
+      - name: Formal verification (a machine keeps one key, OneMachineKey.tla)
+        # Every state of the module, with a real key file and a keychain that
+        # answers, is silent or is absent, and two regressions.
+        if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.inert != 'true' }}
+        run: python formal/check_one_machine_key.py
 
       - name: Formal proofs (TLAPS, in the pinned tools image)
         # Every *Proofs.tla, checked by the tlapm the design-check image
@@ -296,7 +327,9 @@ jobs:
           expect_violation() {  # cfg module property label
             local out rc
             out=$(tlc -config "$1" "$2" 2>&1); rc=$?
-            if echo "$out" | grep -q "Invariant $3 is violated"; then
+            # The second is how TLC says it of a property that reads no
+            # variable, which it evaluates before exploring anything.
+            if echo "$out" | grep -qE "Invariant $3 is violated|invariant of $3 is equal to FALSE"; then
               echo "  $4: $3 violated, as it must be"; return 0
             fi
             if echo "$out" | grep -q "Model checking completed. No error has been found"; then
@@ -324,17 +357,89 @@ jobs:
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> cs_check.cfg
             expect_violation cs_check.cfg ChunkedSubmission.tla "$p" "$m" || exit 1
           done
-          echo "--- TLC: RepoContainment (Contained, Permitted) ---"
+          echo "--- TLC: RepoContainment (Contained, Permitted, AsNamed, StatedWhereRead, StaysWhereStarted) ---"
           tlc -config RepoContainment.cfg RepoContainment.tla
-          for pair in file:Contained mechanism:Contained component:Contained \
+          for pair in file:Contained mechanism:Contained \
                       glob_match:Contained file_list:Permitted mechanism_list:Permitted \
                       span_list:Permitted digest_list:Permitted glob_list:Permitted \
                       scope_list:Permitted raw_name:Permitted vcs:Permitted \
-                      none:WitRefused none:WitMoved none:WitHeld; do
+                      span_from_base:AsNamed component_moves:StaysWhereStarted \
+                      prefix_of_root:StatedWhereRead \
+                      none:WitRefused none:WitBelow none:WitHeld; do
             m=${pair%%:*}; p=${pair##*:}
             sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' RepoContainment.cfg > rc_check.cfg
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> rc_check.cfg
             expect_violation rc_check.cfg RepoContainment.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: OriginalsAndApprovals (what a reader is shown, who is given access, what CI runs, what evidence is for) ---"
+          for view in \
+            "originals_read signer_unchecked:OnlyAskedDecrypted run_unchecked:OnlyAskedDecrypted hash_unchecked:OnlyAskedDecrypted commitment_unchecked:OnlyRunKeyPassedOn no_signature_binds:ShownIsSigned first_lock_only:GenuineShown none:WitSharedShown none:WitForgedOpens" \
+            "originals_prove inner_unchecked:ProvenAlone inner_signer_unchecked:ProvenAlone inner_run_unchecked:ProvenAlone inner_result_unchecked:ProvenAlone inner_text_unchecked:ProvenAlone" \
+            "originals_give seal_results_only:OnlyListedGiven add_results_only:OnlyListedGiven list_from_working_tree:OnlyListedGiven share_unlisted:OnlyListedGiven none:WitResultsOnly" \
+            "approvals_admit unapproved_runs:OnlyApprovedRuns approver_unlisted:OnlyApprovedRuns model_not_signed:OnlyApprovedRuns type_not_signed:OnlyApprovedRuns params_not_signed:OnlyApprovedRuns description_not_signed:OnlyApprovedRuns subject_not_signed:OnlyApprovedRuns text_not_signed:OnlyApprovedRuns beside_read:OnlyApprovedDone added_anywhere:AddedOnlyToTargets added_is_signed:AddedDecidesNothing none:WitRuns none:WitFilledIn none:WitRemoved" \
+            "checks_answered id_twice:AnsweredAsAsked none:WitBothTaken none:WitTwiceTaken" \
+            "approvals_file row_signer_unchecked:ConfirmedAsApproved not_run_counts:ConfirmedAsApproved another_check_counts:ConfirmedAsApproved subject_not_compared:ConfirmedAsApproved text_not_compared:ConfirmedAsApproved none:WitConfirmed none:WitMoved" \
+            "verdict_reuse print_unkeyed:OnlyReachedReused evidence_not_in_print:OnlyReachedReused check_not_in_print:OnlyReachedReused answer_not_in_print:OnlyReachedReused none:WitReused none:WitJudgedAgain" \
+            "report_open report_signer_unchecked:OnlyAskedReportOpened report_ref_uncertified:OnlyAskedReportOpened report_repo_not_asked:OnlyAskedReportOpened report_ref_not_asked:OnlyAskedReportOpened report_model_not_asked:OnlyAskedReportOpened none:WitOpened" \
+            "run_shown shown_model_unchecked:ShownAsSigned shown_count_unchecked:ShownAsSigned shown_check_unchecked:ShownAsSigned shown_result_unchecked:ShownAsSigned shown_words_unchecked:ShownAsSigned none:WitTaken none:WitWordless" \
+            "certificate_read cert_repo_not_asked:HostSpeaks cert_issuer_unchecked:HostSpeaks cert_commit_absent:HostSpeaks cert_commit_not_said:HostSpeaks none:WitCertified none:WitClaimed"; do
+            cfg=${view%% *}
+            tlc -config "$cfg.cfg" OriginalsAndApprovals.tla
+            for pair in ${view#* }; do
+              m=${pair%%:*}; p=${pair##*:}
+              sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' "$cfg.cfg" > oa_check.cfg
+              printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> oa_check.cfg
+              expect_violation oa_check.cfg OriginalsAndApprovals.tla "$p" "$m" || exit 1
+            done
+          done
+          echo "--- TLC: TestsWithoutKeys (NoKeyRead, NoKeyHanded, OnlyApprovedRan) ---"
+          tlc -config TestsWithoutKeys.cfg TestsWithoutKeys.tla
+          for pair in beside_keys:NoKeyRead compile_beside_keys:NoKeyRead fetch_runs:NoKeyRead \
+                      all_handed:NoKeyHanded file_trusted:OnlyApprovedRan \
+                      none:WitRan none:WitNamedUnapproved none:WitOwnRead; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' TestsWithoutKeys.cfg > tk_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> tk_check.cfg
+            expect_violation tk_check.cfg TestsWithoutKeys.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: PathKeyCopies (NothingInClear, RemovedStayOut, OneKeyInUse, OpenedAsWritten, OpensForAll, NoneShed, OnlyMachinesApprove) ---"
+          tlc -config PathKeyCopies.cfg PathKeyCopies.tla
+          # A third key: letting a machine in again takes one of its own.
+          for pair in clear_committed:NothingInClear removed_given:RemovedStayOut \
+                      settled_unasked:RemovedStayOut seal_unchecked:OneKeyInUse \
+                      seal_unchecked:OpenedAsWritten copies_unsealed:OpensForAll \
+                      damaged_kept:OpensForAll remove_without_rotation:NoneShed \
+                      ci_approves:OnlyMachinesApprove none:WitCiOpens none:WitRemoved \
+                      none:WitTornFile none:WitDamaged none:WitLetInAgain; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e 's/MaxKey = 2/MaxKey = 3/' \
+                -e '/^INVARIANTS/,$d' PathKeyCopies.cfg > pk_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> pk_check.cfg
+            expect_violation pk_check.cfg PathKeyCopies.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: FiledStatuses, any package (FiledIsSigned, NothingShownDenies, JudgedWhatWasFound) ---"
+          tlc -config FiledStatuses_any.cfg FiledStatuses.tla
+          echo "--- TLC: FiledStatuses, an honest server (HonestPasses) ---"
+          tlc -config FiledStatuses_honest.cfg FiledStatuses.tla
+          for pair in time_per_tier:NothingShownDenies judged_unsaid:JudgedWhatWasFound \
+                      result_unread:FiledIsSigned later_unread:NothingShownDenies \
+                      not_run_unread:NothingShownDenies evidence_unread:JudgedWhatWasFound \
+                      unfiled_unsaid:FiledIsSigned missing_unsaid:FiledIsSigned \
+                      check_unread:FiledIsSigned none:WitPasses none:WitTwoRuns \
+                      none:WitRestated none:WitNotRunSince none:WitContradicted; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' FiledStatuses_any.cfg > fs_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> fs_check.cfg
+            expect_violation fs_check.cfg FiledStatuses.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: OneMachineKey (OneForEver, OneHeld) ---"
+          tlc -config OneMachineKey.cfg OneMachineKey.tla
+          for pair in silent_is_empty:OneForEver differing_unsaid:OneHeld \
+                      none:WitFile none:WitTwo none:WitSilent; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' OneMachineKey.cfg > mk_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> mk_check.cfg
+            expect_violation mk_check.cfg OneMachineKey.tla "$p" "$m" || exit 1
           done
         working-directory: formal
 
@@ -414,6 +519,10 @@ jobs:
           - audit_main_orphan_results_allowed
           - audit_main_model_only
           - audit_main_sufficiency
+          # What the package shows of its runs against what was signed, and
+          # every run under the auditor's pins (V13..V17), with a mutant
+          # per guard.
+          - audit_main_shown
           # Post-quantum acceptance (formal/AuditPostQuantum.tla): one
           # artifact under the trusted pairing, the key it names and the
           # requirement, and a package of a latest and a contributing run
@@ -506,7 +615,7 @@ jobs:
           # keeps, and each witness must be reached.
           case "$CFG" in
             audit_pq_artifact) CHECKS="pairing_ignored:PairingRefusesStrip require_ignored:RequireMeansCompanion require_unanchored:RequireMeansCompanion none:WitDual none:WitClassical" ;;
-            audit_pq_package)  CHECKS="pin_latest_only:PinEveryRow pin_reads_metadata:PinReadsNoMetadata pin_not_paired:GenuinePinnedAccepted contrib_dsse_unchecked:DsseRowVerified none:WitPackagePass" ;;
+            audit_pq_package)  CHECKS="pin_latest_only:PinEveryRow pin_reads_metadata:PinReadsNoMetadata pin_not_paired:GenuinePinnedAccepted contrib_dsse_unchecked:DsseRowVerified key_pin_not_everywhere:PinnedKeyOnEveryRow none:WitPackagePass" ;;
             *)                 CHECKS="" ;;
           esac
           for pair in $CHECKS; do
@@ -515,6 +624,29 @@ jobs:
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> pq_check.cfg
             expect_violation pq_check.cfg "$TLA_MODULE" "$p" "$m" || exit 1
           done
+          # Each guard on what a package shows of its runs, replaced by one
+          # that never fails, must break its property; each witness must be
+          # reached.
+          if [ "$CFG" = audit_main_shown ]; then
+            for check in \
+                LatestAltered:Never2:V14_ShownAsSigned \
+                OtherAltered:Never1:V14_ShownAsSigned \
+                LatestUnnamed:Never2:V15_CertificateNamesItsHost \
+                OtherUnnamed:Never1:V15_CertificateNamesItsHost \
+                OtherUnpinned:Never2:V13_EveryRunByAPinnedIdentity \
+                KeyPinUnmet:Never2:V13_EveryRunByAPinnedIdentity \
+                OtherRowsOnly:Never1:V16_RowsOnlyNeverPasses \
+                IsRowsOnly:Never1:V16_RowsOnlyNeverPasses \
+                none:none:WitBothKindsPass none:none:WitUnpinnedPlatformPasses; do
+              IFS=: read -r guard never property <<< "$check"
+              sed -e '/^INVARIANTS/,$d' "$CFG.cfg" > shown_check.cfg
+              if [ "$guard" != none ]; then
+                printf 'CONSTANTS\n    %s <- %s\n' "$guard" "$never" >> shown_check.cfg
+              fi
+              printf 'INVARIANTS\n    %s\n' "$property" >> shown_check.cfg
+              expect_violation shown_check.cfg audit.tla "$property" "$guard" || exit 1
+            done
+          fi
         working-directory: formal
 
   # One context standing for the whole audit-tlc matrix.
