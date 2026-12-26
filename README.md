@@ -646,7 +646,7 @@ jobs:
       # recorded as evidence; verification reads it and runs nothing itself.
       - run: pytest --junitxml=report.xml
 
-      - uses: Mipiti/mipiti-verify@00075804c213288303392666a90ab165227420e4 # v0.66.0
+      - uses: Mipiti/mipiti-verify@e249ba6fd5b3d3396de9808c4c66a1a2a0756c8c # v0.67.0
         with:
           # Required
           api-key: ${{ secrets.MIPITI_API_KEY }}
