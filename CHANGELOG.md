@@ -9,6 +9,42 @@ Every merged change is released: a version's section is written by its
 release, from the changelog entry in the description of each pull request it
 ships.
 
+## [0.67.0] - 2026-12-26
+
+### Added
+
+- **Changed (breaking):** `cite` and the check of cited code take paths from the root of the repository, whatever `--project-root` is. (#529)
+- **Changed (breaking):** `--component` only chooses which checks run. A check's paths are from `--project-root`, not from the component's directory, and `--component-path/--no-component-path` are removed. Submit a check whose path was from a component's directory again with its path from the project root. (#529)
+- **Fixed:** `--changed-files` finds a check whose file changed where `--project-root` is below the root of the repository. (#529)
+- **Changed (breaking):** `run` and the `attest-*` commands read and run nothing for an assertion that no key in the repository's `.mipiti/approvers` approved exactly as it stands. It is reported `skipped`. Set a repository up with `mipiti-verify init`, then run `mipiti-verify protect MODEL_ID` once for each model. (#529)
+- **Changed (breaking):** paths, globs, cited ranges and expected hashes are encrypted with the repository's path key before anything is sent. `mipiti-verify cite` prints encrypted citations. (#529)
+- **Changed (breaking):** CI needs a key to those paths. Make it once with `mipiti-verify path-key new-ci-key`, keep it as the secret `MIPITI_CI_KEY`, and pass it as the action's `ci-key`. (#529)
+- **Changed (breaking):** `attest-dependence`, `attest-reach` and `attest-construction` refuse to start in a step whose environment holds a Mipiti key, since the code they run could read it. (#529)
+- **Removed (breaking):** `--from-model`, `--api-key`, `--base-url` and `--repo` of `attest-dependence` and `attest-reach`. Run `fetch-pairs` in a job that holds the API key and pass its file to `--pairs-from`. (#529)
+- **Changed:** a tier-1 result is sent with one of a few fixed sentences. The check's own words, which may name a file or a value, stay in the run's log. (#529)
+- **Changed:** copied code, literal values, file names, line numbers and every value sent encrypted are removed from a tier-2 explanation before it is signed and sent. (#529)
+- **Changed:** a machine has one key for everything, in its keychain or in `MIPITI_MACHINE_KEY`, which replaces `MIPITI_SEEN_AGENT_KEY`. A key made earlier with `seen --new-agent-key` stays in use. (#529)
+- **Added:** `path-key`, which lists, adds and removes the machines that can open the path key, and changes the key. (#529)
+- **Added:** `fetch-pairs MODEL_ID` writes the tests a model names to a file, for a job that holds no key to run with `--pairs-from`. (#529)
+- **Added:** `init`, `protect`, `approve`, `protect-json`, `open-json` and `changed`, for setting a repository up and preparing requests. (#529)
+- **Added:** an approval covers what an assertion is evidence for, and `audit` names each one filed elsewhere, or whose control was reworded, since it was approved. (#529)
+- **Added:** the unfiltered explanations, signed and encrypted for the people `.mipiti/readers` lists. `open` reads them, checking them against what the repository's CI signed; `readers` and `share` manage who can. A reader's key can be held wrapped by a cloud key service. (#529)
+- **Added:** each run follows the code that decisions on a model cite, and prints what merging the branch would change. (#529)
+- **Fixed:** `seen --open` refused a signed report whose certificate names a repository or a workflow in 128 characters or more. (#529)
+- **Changed:** a stored tier-2 verdict is used again only where your own CI reached it. After upgrading, each stored verdict is judged again once. (#529)
+- **Fixed:** `seen --open` took a genuine report of another model, repository or branch for the one asked for. It now refuses one. (#529)
+- **Changed (breaking):** `--workspace-signing-key` signs the whole run, in the same bundle as `--customer-key`. An audit refuses a run signed over its results alone: run verification again. Your registered key stays the same. (#529)
+- **Changed (breaking):** `audit` needs the key pinned for a run signed with your own key: its fingerprint with `--expected-workspace-key`, or its file with `--expected-customer-key`. Without it the run is reported `KEY NOT PINNED` and the audit fails. (#529)
+- **Changed (breaking):** with a CI identity or a key pinned, every run the package shows must be signed by a pinned identity. (#529)
+- **Changed (breaking):** a keyless signature counts for a repository only where its CI service hosts that repository: GitHub Actions for github.com, or a GitLab server for its own. Other CI services sign with a key of your own. (#529)
+- **Fixed:** `audit` showed the results a package carries without comparing them with what CI signed. It now fails a package that shows anything else. (#529)
+- **Fixed:** `run`, `list` and the fetched test pairs left out the evidence filed for functional tests, which stayed pending. (#529)
+- **Fixed:** `list` asks for this repository's checks (`--repo` names another). It showed only those bound to no repository. (#529)
+- **Changed:** `protect` and `approve` refuse on a machine `.mipiti/approvers` does not list, and say what to run. (#529)
+- **Fixed:** `audit` stopped with an error on a signed row it could not parse. (#529)
+- **Fixed:** `--tier2-provider ollama` failed on every check before asking the model. (#529)
+- **Fixed:** `seen --open` stopped with an error on a report of a shape it does not read, or on text a terminal cannot show. It now refuses the report and says why. (#529)
+
 ## [0.66.0] - 2026-12-22
 
 ### Added
