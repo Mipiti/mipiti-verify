@@ -85,3 +85,32 @@ def test_pipeline_metadata_delegates(monkeypatch):
     d = _pipeline_metadata()
     assert d["provider"] == "generic"
     assert d["commit_sha"] == "rev-1"
+
+
+def _github(tmp_path, event, **env):
+    path = tmp_path / "event.json"
+    path.write_text(event, encoding="utf-8")
+    return resolve_provenance({"GITHUB_ACTIONS": "true", "GITHUB_EVENT_PATH": str(path),
+                               "GITHUB_REF_NAME": "feature", **env})
+
+
+def test_the_default_branch_is_the_one_the_ci_names(tmp_path):
+    named = _github(tmp_path, '{"repository": {"default_branch": "trunk"}}')
+    assert named.default_branch == "trunk"
+    assert "default_branch" not in named.to_pipeline_dict()
+    assert resolve_provenance({"GITLAB_CI": "1", "CI_DEFAULT_BRANCH": "main"}) \
+        .default_branch == "main"
+    assert resolve_provenance({"SOURCE_REVISION": "r1", "SOURCE_DEFAULT_BRANCH": "trunk"}) \
+        .default_branch == "trunk"
+
+
+def test_a_schedule_runs_on_the_default_branch(tmp_path):
+    p = _github(tmp_path, '{"schedule": "0 1 * * *"}', GITHUB_EVENT_NAME="schedule",
+                GITHUB_REF_NAME="main")
+    assert p.default_branch == "main"
+
+
+def test_a_default_branch_nothing_names_is_left_empty(tmp_path):
+    for event in ("{}", "[]", "not json", '{"repository": {"default_branch": 3}}'):
+        assert _github(tmp_path, event).default_branch == ""
+    assert resolve_provenance({"GITHUB_ACTIONS": "true"}).default_branch == ""

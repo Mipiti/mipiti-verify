@@ -173,17 +173,19 @@ class Check:
         return self.status == FAILED
 
 
-def check(message: bytes, **kwargs) -> Check:
-    """:func:`_check`, with :data:`REQUIRE` turning into a failure anything
-    an ECDSA break alone could forge: a classically signed or unchecked
-    artifact, and one whose verifying ML-DSA-87 key is not anchored."""
+def check(message: bytes, *, require: Optional[bool] = None, **kwargs) -> Check:
+    """:func:`_check`, with :data:`REQUIRE` (or ``require``, where the caller
+    decides) turning into a failure anything an ECDSA break alone could forge:
+    a classically signed or unchecked artifact, and one whose verifying
+    ML-DSA-87 key is not anchored."""
     result = _check(message, **kwargs)
-    if REQUIRE["on"] and result.status in (CLASSICAL, UNCHECKED):
+    required = REQUIRE["on"] if require is None else require
+    if required and result.status in (CLASSICAL, UNCHECKED):
         return Check(FAILED, "no verifying ML-DSA-87 signature, and a classically "
                              f"signed artifact is refused ({result.detail}); "
                              "--allow-classical accepts it on its ECDSA signature",
                      kid=result.kid)
-    if REQUIRE["on"] and result.status == DUAL and not result.anchored:
+    if required and result.status == DUAL and not result.anchored:
         return Check(FAILED, "the ML-DSA-87 signature verifies, but under a key only "
                              f"the artifact names ({result.key_source}), which an ECDSA "
                              "forger could write with a key of their own; pin the key "

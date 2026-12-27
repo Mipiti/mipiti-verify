@@ -17,10 +17,8 @@ the content key. The plaintext is padded to a size the report's counts give
 (:func:`padded_size`), so its length tells the platform nothing the tokens do
 not.
 
-An agent's private key lives on its own machine: in the operating system's
-keychain (through ``keyring``, the ``agent`` extra), else in an owner-only
-file under the user's configuration directory, outside any repository, else,
-on a host built for one job, in ``MIPITI_SEEN_AGENT_KEY``.
+An agent's private key is its machine's opening key
+(:mod:`mipiti_verify.machine_keys`).
 """
 
 from __future__ import annotations
@@ -29,18 +27,16 @@ import base64
 import hashlib
 import json
 import os
-import stat
 import struct
-import subprocess
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import mlkem
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from .machine_keys import MachineKeyError, ensure_machine_key, load_opening_key
 
 #: Where a repository lists the agents a report's locations are encrypted to.
 AGENTS_FILE = ".mipiti/seen-agents"
@@ -59,9 +55,7 @@ def path_slots(path: str) -> int:
     """How many 256-byte slots ``path`` takes in the files' table."""
     return -(-(2 + len(path.encode("utf-8", "surrogateescape"))) // FILE_SLOT)
 
-ENV_KEY = "MIPITI_SEEN_AGENT_KEY"
-KEYCHAIN_SERVICE = "mipiti-verify-seen"
-KEYCHAIN_ACCOUNT = "agent-key"
+
 _INFO = b"mipiti seen locations v1\x00"
 
 
@@ -132,6 +126,30 @@ def roster_line(name: str, public: bytes) -> str:
 
 
 # --- sealing and opening ---------------------------------------------------------
+
+
+def as_reported(got: Any, *, model_id: str, repo: str,
+                ref: str) -> tuple[dict[str, Any], str, set[str]]:
+    """A standing report as the server sent it: its body, its signature and
+    the units marked since. One of another shape is refused whole, since what
+    it lists could not be told. So is one of another model, repository or
+    ref than was asked for: its signature would be its own repository's, and
+    say nothing of this one."""
+    got = got if isinstance(got, dict) else {"report": got}
+    body = got.get("report")
+    body = {} if body is None else body
+    unseen = body.get("unseen") or {} if isinstance(body, dict) else None
+    version = body.get("chunker_version") or 0 if isinstance(body, dict) else None
+    if not isinstance(unseen, dict) or type(version) is not int or not all(
+            isinstance(units, list) and all(isinstance(u, dict) and str(
+                u.get("unit_token", "")).isascii() for u in units) for units in unseen.values()):
+        raise LocationsError("the server's answer is not a report this version reads")
+    for what, asked in (("model_id", model_id), ("repo", repo), ("ref", ref)):
+        if str(body.get(what) or "") != asked:
+            raise LocationsError(f"the server's answer is a report of another {what} than asked")
+    marked = got.get("marked")
+    return body, str(got.get("sigstore_bundle") or ""), {
+        m for m in (marked if isinstance(marked, list) else []) if isinstance(m, str)}
 
 
 def unit_order(unseen: dict[str, list[dict[str, Any]]]) -> list[str]:
@@ -237,7 +255,8 @@ def open_sealed(locations: dict[str, Any], private: mlkem.MLKEM1024PrivateKey,
     if not isinstance(locations, dict) or locations.get("scheme") != SCHEME:
         raise LocationsError("the report's locations are not in a scheme this version reads")
     mine = hashlib.sha256(private.public_key().public_bytes_raw()).hexdigest()[:32]
-    entry = next((r for r in locations.get("recipients") or []
+    recipients = locations.get("recipients")
+    entry = next((r for r in (recipients if isinstance(recipients, list) else [])
                   if isinstance(r, dict) and r.get("key_id") == mine), None)
     if entry is None:
         raise LocationsError("this machine's key is not among the report's recipients: add "
@@ -264,116 +283,41 @@ def open_sealed(locations: dict[str, Any], private: mlkem.MLKEM1024PrivateKey,
 # --- the agent's private key ------------------------------------------------------
 
 
-def key_file_path(env: dict[str, str] | None = None) -> Path:
-    """Where a machine with no keychain keeps its key, outside any repository."""
-    env = env if env is not None else dict(os.environ)
-    if sys.platform == "win32" and env.get("APPDATA"):
-        return Path(env["APPDATA"]) / "mipiti" / "seen-agent.key"
-    base = env.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(base) / "mipiti" / "seen-agent.key"
-
-
-def _keyring():
-    try:
-        import keyring  # noqa: PLC0415
-        from keyring.backends import fail  # noqa: PLC0415
-    except ImportError:
-        return None
-    try:
-        if isinstance(keyring.get_keyring(), fail.Keyring):
-            return None
-    except Exception:
-        return None
-    return keyring
-
-
-def _inside_work_tree(path: Path) -> bool:
-    """Whether ``path`` is, or would be once made, inside a git working tree:
-    asked of its nearest directory that exists."""
-    where = path.parent.absolute()
-    while not where.is_dir() and where != where.parent:
-        where = where.parent
-    try:
-        out = subprocess.run(["git", "-C", str(where), "rev-parse", "--is-inside-work-tree"],
-                             capture_output=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return out.returncode == 0 and out.stdout.strip() == b"true"
-
-
-def _from_seed(text: str, where: str) -> mlkem.MLKEM1024PrivateKey:
-    try:
-        return mlkem.MLKEM1024PrivateKey.from_seed_bytes(_unb64(text.strip(), where))
-    except ValueError as e:
-        raise LocationsError(f"{where} does not hold an agent key") from e
-
-
 def load_agent_key(env: dict[str, str] | None = None) -> mlkem.MLKEM1024PrivateKey:
-    """This machine's agent key: ``MIPITI_SEEN_AGENT_KEY`` where it is set,
-    else the keychain, else the key file. A key file inside a git working
-    tree, or one another user can read, is refused."""
-    env = env if env is not None else dict(os.environ)
-    if env.get(ENV_KEY):
-        return _from_seed(env[ENV_KEY], ENV_KEY)
-    kr = _keyring()
-    if kr is not None:
-        try:
-            held = kr.get_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
-        except Exception:
-            held = None
-        if held:
-            return _from_seed(held, "the keychain's agent key")
-    path = key_file_path(env)
-    if not path.is_file():
-        raise LocationsError("this machine has no agent key: make one with "
-                             "'mipiti-verify seen --new-agent-key NAME'")
-    if _inside_work_tree(path):
-        raise LocationsError(f"{path} is inside a git working tree: move it out, so it is "
-                             "never committed")
-    if os.name == "posix" and path.stat().st_mode & 0o077:
-        raise LocationsError(f"{path} can be read by other users: chmod 600 it")
-    return _from_seed(path.read_text(), str(path))
+    """This machine's opening key."""
+    try:
+        return load_opening_key(env)
+    except MachineKeyError as e:
+        raise LocationsError(str(e)) from e
 
 
-def new_agent_key(name: str, env: dict[str, str] | None = None) -> tuple[str, str]:
-    """Make this machine's agent key and keep it: ``(the roster line, where
-    it was kept)``. The private key is never printed. A machine already
-    holding one is refused, so a key is never replaced unseen."""
+def agent_line(name: str, env: dict[str, str] | None = None) -> tuple[str, str]:
+    """This machine's roster line, its key made where it has none: ``(the
+    line, where a new key was kept, or "")``. The private key is never
+    printed."""
     if not name or any(c.isspace() for c in name):
         raise LocationsError("the agent's name is one word, such as alice-laptop")
-    env = env if env is not None else dict(os.environ)
-    private = mlkem.MLKEM1024PrivateKey.generate()
-    seed = _b64(private.private_bytes_raw())
-    line = roster_line(name, private.public_key().public_bytes_raw())
-    kr = _keyring()
-    if kr is not None:
-        try:
-            if kr.get_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT):
-                raise LocationsError("this machine's keychain already holds an agent key")
-            kr.set_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, seed)
-            return line, "the keychain"
-        except LocationsError:
-            raise
-        except Exception:
-            pass
-    path = key_file_path(env)
-    if _inside_work_tree(path):
-        raise LocationsError(f"{path} is inside a git working tree; set XDG_CONFIG_HOME "
-                             "outside it")
-    path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, stat.S_IRUSR | stat.S_IWUSR)
-    except FileExistsError as e:
-        raise LocationsError(f"{path} already holds an agent key") from e
-    with os.fdopen(fd, "w") as fh:
-        fh.write(seed + "\n")
-    return line, str(path)
+        where = ensure_machine_key(env)
+    except MachineKeyError as e:
+        raise LocationsError(str(e)) from e
+    return roster_line(name, load_agent_key(env).public_key().public_bytes_raw()), where
 
 
 # --- the report's signature ------------------------------------------------------
 
+_OID_ISSUER = "1.3.6.1.4.1.57264.1.8"
 _OID_SOURCE_REPO_URI = "1.3.6.1.4.1.57264.1.12"
 _OID_SOURCE_REPO_DIGEST = "1.3.6.1.4.1.57264.1.13"
+_OID_SOURCE_REPO_REF = "1.3.6.1.4.1.57264.1.14"
+#: The one issuer that hosts repositories under another name than its own.
+_GITHUB_ISSUER_HOST = "token.actions.githubusercontent.com"
+
+
+def same_ref(signed: str, said: str) -> bool:
+    """Whether a certificate's ref is the one a report names. GitLab names a
+    branch or a tag to its jobs without the ``refs/`` it certifies."""
+    return bool(said) and signed in (said, f"refs/heads/{said}", f"refs/tags/{said}")
 
 
 def _extension(cert: Any, oid: str) -> str:
@@ -384,7 +328,10 @@ def _extension(cert: Any, oid: str) -> str:
     except Exception:
         return ""
     if isinstance(raw, bytes) and len(raw) > 2 and raw[0] == 0x0C:
-        return raw[2:2 + raw[1]].decode("utf-8", "replace")
+        # A text of 128 bytes or more has its length in the bytes that follow.
+        size = raw[1] & 0x7F if raw[1] & 0x80 else 0
+        length = int.from_bytes(raw[2:2 + size], "big") if size else raw[1]
+        return raw[2 + size:2 + size + length].decode("utf-8", "replace")
     return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
 
 
@@ -393,11 +340,44 @@ def _repo_of(uri: str) -> str:
     return text[:-4].lower() if text.endswith(".git") else text.lower()
 
 
+def issuer_hosts(issuer: str, repo_uri: str) -> bool:
+    """Whether the service that vouched for a CI identity is the one that
+    hosts the repository it names. Any other service only repeats what its
+    own user told it about a repository."""
+    scheme, _, rest = issuer.partition("://")
+    host = rest.split("/", 1)[0].lower()
+    named = _repo_of(repo_uri).split("/", 1)[0]
+    if scheme.lower() != "https" or not host or not named:
+        return False
+    return named == ("github.com" if host == _GITHUB_ISSUER_HOST else host)
+
+
+def certified_repo(cert: Any) -> str:
+    """The repository a certificate names, host and all."""
+    return _repo_of(_extension(cert, _OID_SOURCE_REPO_URI))
+
+
+def certificate_problem(cert: Any, *, commit: str, repo: str | None = None) -> str:
+    """Why a certificate does not show that ``repo``'s own CI (host and all;
+    any repository's, where ``None``) signed at ``commit``, or ``""``."""
+    uri = _extension(cert, _OID_SOURCE_REPO_URI)
+    signer = _repo_of(uri)
+    wanted = signer if repo is None else _repo_of(repo)
+    if not signer or signer != wanted:
+        return f"signed by {signer or 'no repository'}, not by {wanted or 'a named repository'}"
+    if not issuer_hosts(_extension(cert, _OID_ISSUER), uri):
+        return "signed through a CI service that does not host the repository it names"
+    at = _extension(cert, _OID_SOURCE_REPO_DIGEST).lower()
+    if not at or at != commit.lower():
+        return "signed at another commit" if at else "signed at no commit"
+    return ""
+
+
 def signature_problem(bundle_json: str, body: dict[str, Any], verifier: Any = None) -> str:
     """Why a report's signature is not CI's for it, or ``""``: the bundle
     verifies against the Sigstore trust root, under the seen report's own
     predicate type, over exactly this body, by a CI identity of the body's
-    own repository at its own commit."""
+    own repository at its own commit, on its own ref."""
     from sigstore.models import Bundle  # noqa: PLC0415
     from sigstore.verify import policy  # noqa: PLC0415
 
@@ -415,20 +395,25 @@ def signature_problem(bundle_json: str, body: dict[str, Any], verifier: Any = No
         statement = json.loads(payload)
     except Exception as e:
         return f"the signature does not verify: {e}"
-    if statement.get("predicateType") != SEEN_PREDICATE_TYPE:
+    if not isinstance(statement, dict) or statement.get("predicateType") != SEEN_PREDICATE_TYPE:
         return "the signature is not over a seen report"
     digest = seen_content_hash(body).split(":", 1)[1]
-    if digest not in [((s or {}).get("digest") or {}).get("sha256", "")
-                      for s in statement.get("subject") or []]:
+    subjects = statement.get("subject")
+    digests = [s["digest"].get("sha256") for s in (subjects if isinstance(subjects, list) else [])
+               if isinstance(s, dict) and isinstance(s.get("digest"), dict)]
+    if digest not in digests:
         return "the signature is over another body"
     cert = bundle.signing_certificate
-    if _extension(cert, _OID_SOURCE_REPO_DIGEST).lower() != str(body.get("commit", "")).lower():
-        return "signed at another commit"
-    if _repo_of(_extension(cert, _OID_SOURCE_REPO_URI)) != str(body.get("repo", "")).lower():
-        return "signed by another repository"
+    problem = certificate_problem(cert, repo=str(body.get("repo") or ""),
+                                  commit=str(body.get("commit") or ""))
+    if problem:
+        return problem
+    if not same_ref(_extension(cert, _OID_SOURCE_REPO_REF), str(body.get("ref", ""))):
+        return "signed on another branch"
     return ""
 
 
-__all__ = ["AGENTS_FILE", "Agent", "LocationsError", "associated_data", "key_file_path",
-           "load_agent_key", "new_agent_key", "open_sealed", "padded_size", "parse_roster",
-           "roster_line", "seal", "signature_problem", "unit_order"]
+__all__ = ["AGENTS_FILE", "Agent", "LocationsError", "agent_line", "as_reported",
+           "associated_data", "certificate_problem", "certified_repo", "issuer_hosts",
+           "load_agent_key", "open_sealed", "padded_size", "parse_roster", "roster_line",
+           "same_ref", "seal", "signature_problem", "unit_order"]

@@ -664,9 +664,9 @@ def _sign_ecdsa(payload: bytes, key_path: str, passphrase: str) -> str:
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
 
-    from .customer_dsse_signer import _load_private_key, compute_pae
+    from .customer_dsse_signer import compute_pae, load_private_key
 
-    key = _load_private_key(key_path, passphrase or None)
+    key = load_private_key(key_path, passphrase or None)
     signature = key.sign(compute_pae(payload), ec.ECDSA(hashes.SHA256()))
     public_pem = key.public_key().public_bytes(
         serialization.Encoding.PEM,

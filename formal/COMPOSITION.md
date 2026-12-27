@@ -70,18 +70,18 @@ matching pinning:
 | Invariant | Why bundle_bind doesn't affect its truth value |
 |---|---|
 | `I1_SanPinIsBinding` | Premise references `pins.san`/`model_id`/`commit_sha` and `bundle = ABSENT`. Conclusion: `Audit ∈ {FAILED, USAGE_ERROR}`. Bundle-absent states have `bundle_bind` already pinned to `NONE/NONE` in `InitBase`. Bundle-present states satisfy the premise vacuously (`bundle ≠ ABSENT`), so the implication holds trivially. |
-| `I2_WorkspacePinIsBinding` | Premise: `pins.workspace_fp ≠ NONE` AND `ws_sig = ABSENT`. Conclusion: `Audit ∈ {FAILED, USAGE_ERROR}`. Independent of `bundle_bind`: the workspace-pin-without-ws_sig case fires `Audit = FAILED` via the I2 branch in `Audit`, not the bundle-bind branches. |
+| `I2_WorkspacePinIsBinding` | Premise: `pins.workspace_fp ≠ NONE`, `pins.san = NONE` and a run the customer's key did not sign (`ws_sig = ABSENT`, or a `key_source` other than `KS_CUSTOMER_DSSE`). Conclusion: `Audit ∈ {FAILED, USAGE_ERROR}`. The `KeyPinUnmet` branch in `Audit` fires before the bundle-bind branches, so `bundle_bind` is irrelevant. |
 | `I3_IssuerNeverSelfAttested` | Premise references `pins.san`, `bundle ≠ ABSENT`, `ResolveIssuer(pins) ≠ NONE`, `bundle.issuer ≠ ResolveIssuer`. Conclusion: `Audit = FAILED`. The bundle-issuer-mismatch branch fires before the bundle-bind branches in `Audit`'s ordering, so `bundle_bind` is irrelevant. |
-| `I4_WorkspaceFpBound` | Premise: `pins.workspace_fp ≠ NONE` AND `ws_sig ≠ ABSENT` AND `ws_sig.signing_key_fp ≠ pins.workspace_fp`. Conclusion: `Audit ∈ {FAILED, USAGE_ERROR}`. The workspace-fp-mismatch branch in `Audit` is independent of `bundle_bind`. |
+| `I4_WorkspaceFpBound` | Premise: `pins.workspace_fp ≠ NONE` AND a customer_dsse row with `ws_sig.signing_key_fp ≠ pins.workspace_fp`. Conclusion: `Audit ∈ {FAILED, USAGE_ERROR}`. A customer_dsse row is bundle-absent, so `bundle_bind` is already `NONE/NONE`. |
 | `I5_VerifiedImpliesEvidence` | Premise: `Audit = VERIFIED`. For `Audit = VERIFIED`, the bundle-bind branches must NOT have fired (else FAILED), so `bundle_bind` is in the canonical-matching state. Pinning to that state in Config 1 covers all `Audit = VERIFIED` reachable states. |
 | `I6_ContentHashBoundToResults` | Premise: `Audit ∈ {VERIFIED, PARTIALLY_VERIFIED}` and `results_hash ≠ NONE`. Same `Audit = positive ⇒ bundle_bind matching` argument as I5. |
-| `I7_SanRequiredForCoPins` | Premise: `pins.san = NONE` AND co-pin set. Conclusion: `Audit = USAGE_ERROR`. The USAGE_ERROR branch fires first in `Audit` (before any bundle-bind logic), so `bundle_bind` is irrelevant. |
+| `I7_SanRequiredForCoPins` | Premise: `pins.san = NONE` AND an issuer pinned, or a model or commit pinned with no key pinned either. Conclusion: `Audit = USAGE_ERROR`. The USAGE_ERROR branch fires first in `Audit` (before any bundle-bind logic), so `bundle_bind` is irrelevant. |
 | `I9_AllPresentSignaturesValid` | Premise: `Audit = VERIFIED`. Same `Audit = VERIFIED ⇒ bundle_bind matching` argument as I5. |
 | `I10_UnboundBundleNotVerified` | Premise: `bundle ≠ ABSENT` AND `results_hash = NONE`. Conclusion: `Audit ∈ {UNVERIFIED, FAILED, USAGE_ERROR}`. The bundle-without-results_hash branch in `Audit` is structurally orthogonal to `bundle_bind` (it fires before the bind check). |
 | `I11_BundleSanMatchesPin` | Premise: `Audit = VERIFIED` AND `bundle ≠ ABSENT` AND `pins.san ≠ NONE`. Same `Audit = VERIFIED ⇒ bundle_bind matching` argument. |
 | `I12_BundleModelIdMatchesPin` | Same `Audit = VERIFIED ⇒ bundle_bind matching` argument. |
 | `I13_BundleCommitShaMatchesPin` | Same `Audit = VERIFIED ⇒ bundle_bind matching` argument. |
-| `V3_OrphanWithWorkspacePinFails` | Premise: `ws_sig.key_source = KS_ORPHAN` AND `pins.workspace_fp ≠ NONE` (no other pins set). Conclusion: `Audit ∈ {FAILED, USAGE_ERROR}`. The orphan + workspace-pin branch in `Audit` is independent of `bundle_bind` — fires before the bundle-bind check on bundle-present states; on bundle-absent states `bundle_bind` is already NONE. |
+| `V3_OrphanWithWorkspacePinFails` | Premise: `ws_sig.key_source = KS_ORPHAN` AND `pins.workspace_fp ≠ NONE` (no other pins set). Conclusion: `Audit ∈ {FAILED, USAGE_ERROR}`. It is I2's case for an orphan row, and the same `KeyPinUnmet` branch decides it, before any bundle-bind check. |
 
 ### Invariants in Config 2 (full `bundle_bind` cross-product)
 
@@ -164,21 +164,20 @@ sub-configs would never be detected.
 parameterised `InitBase(genCustomerDsse)` with `genCustomerDsse =
 FALSE`. `InitBase(FALSE)` enumerates `pkg \in PackageGen(FALSE)`,
 whose `WSSigGen(FALSE)` generator **drops `KS_CUSTOMER_DSSE` from the
-`key_source` domain and pins the three customer_dsse-only WSSig
+`key_source` domain and pins the two customer_dsse-only WSSig
 fields to singletons**:
 
 ```tla
 key_source                : KeySources \ {KS_CUSTOMER_DSSE}
 dsse_predicate_model_id   : {NONE}
 dsse_predicate_commit_sha : {NONE}
-customer_key_fp_match     : {TRUE}
 ```
 
 i.e. **Config 2 never generates a customer_dsse row** — and, because
 this is a smaller *enumerated set* (not a post-`\in` filter), TLC's
 init-state generator never materialises the customer_dsse
-sub-product (~18× fewer WSSig records: `3·3·2` collapsed to `1·1·1`,
-`KeySources` 6→5). `Init_main` (Config 1) and the legacy `Init` call
+sub-product (9× fewer predicate combinations per WSSig record: `3·3`
+collapsed to `1·1`; `KeySources` 6→5). `Init_main` (Config 1) and the legacy `Init` call
 `InitBase(TRUE)`, where `PackageGen(TRUE)` is byte-equivalent to the
 original `Package` (customer_dsse fully generated). Note
 `PackageGen(FALSE) ⊆ Package`, so `TypeOK == pkg \in Package` still
@@ -225,9 +224,8 @@ customer_dsse — `V5a`/`V5b`/`V5c` legitimately need it, and Config
 transitive operator closure of `ConfigBindInvariants`/`TypeOK` (the
 same call-graph the AST proof in `check_audit_view_faithful.py`
 walks) reaches `KS_CUSTOMER_DSSE` / `dsse_predicate_*` /
-`customer_key_fp_match` / `IsCustomerDsse` **only** through the
-shared, invariant-agnostic `Audit` / `WSSig` / `KeySources`
-infrastructure. **No Config-2 invariant body itself** references any
+`IsCustomerDsse` **only** through the shared, invariant-agnostic
+`Audit` / `WSSig` / `KeySources` infrastructure. **No Config-2 invariant body itself** references any
 customer_dsse symbol, nor does any Config-2 invariant observe the
 customer_dsse `Audit` terminal-dispatch outcome (each requires
 `bundle # ABSENT`, which customer_dsse — being bundle-absent — can
@@ -405,21 +403,17 @@ disjointness are asserted by `check_audit_partition_total.py`
 one argued above, and `check_audit_view_faithful.py` reads every
 `audit_bind_*.cfg`.
 
-## Scenario-knob slices (V6..V12)
+## Scenario-knob slices (V6..V17)
 
-Three new state variables — `has_orphan_results`, `is_model_only`,
-`sufficiency_state` — model the verdict-affecting behaviour added
-across PR #249 (require-attestation flag — runner-side only, no
-audit-side invariant), PR #254 (MODEL_ONLY verdict for unverified-
-model PDFs), and PR #258 (orphan-results fail-close + pending-
-sufficiency demotion). Each variable is pinned to a canonical
-"nominal" default (`FALSE` / `FALSE` / `SUFF_NA`) in every existing
-cfg via `DefaultScenarioPins` in `InitBaseConstraints`, so the
-existing Config-1 and Config-2 state spaces are byte-equivalent to
-the pre-extension TLC runs.
+Four state variables (`has_orphan_results`, `is_model_only`,
+`sufficiency_state` and `shown`) model verdict-affecting behaviour
+apart from the envelope. Each is pinned to a canonical "nominal"
+default (`FALSE` / `FALSE` / `SUFF_NA` / `NothingAmiss`) in every
+Config-1 and Config-2 cfg via `DefaultScenarioPins` in
+`InitBaseConstraints`, so those state spaces do not grow with them.
 
-The new invariants V6..V12 are verified in four dedicated cfgs that
-each vary ONE scenario variable and pin the others to defaults:
+V6..V17 are verified in five dedicated cfgs that each vary ONE
+scenario variable and pin the others to defaults:
 
 | cfg                                          | varies            | `AllowOrphanResults` | invariants exercised |
 |---|---|---|---|
@@ -427,6 +421,18 @@ each vary ONE scenario variable and pin the others to defaults:
 | `audit_main_orphan_results_allowed.cfg`      | `has_orphan_results` | `TRUE`               | V9 (override branch) |
 | `audit_main_model_only.cfg`                  | `is_model_only`     | `FALSE`              | V10, V11, V12 |
 | `audit_main_sufficiency.cfg`                 | `sufficiency_state` | `FALSE`              | V6, V7 |
+| `audit_main_shown.cfg`                       | `shown`             | `FALSE`              | V13, V14, V15, V16, V17 |
+
+`shown` is what the package shows of its runs: whether the latest run's
+model, pipeline and results are those its statement signs, whether its
+certificate comes from the host of the repository it names and names the
+run's commit, and a contributing run or none (who signed it, and the same
+two questions of it). `audit_main_shown.cfg` varies it with every pin but
+the commit's and with the four ways the latest run can be signed. CI also
+drops each of the operator's guards over it in turn (`Never1`, `Never2`)
+and requires the property that guard keeps to be violated, and requires
+both witnesses (`WitBothKindsPass`, `WitUnpinnedPlatformPasses`) to be
+reached, so the refusals are not met by refusing everything.
 
 Splitting the orphan-results scenario across two cfgs by
 `AllowOrphanResults` value follows the "BOOLEAN scenarios live in
@@ -439,20 +445,19 @@ verdict, never via individual envelope fields. Per-cfg wall-clock
 is ~4–5s.
 
 Soundness of the partition (the scenario knobs vs the existing
-cfgs): every existing cfg pins `has_orphan_results = FALSE`,
-`is_model_only = FALSE`, `sufficiency_state = SUFF_NA` via
-`DefaultScenarioPins` — so V6..V12 are vacuously true on every
-state those cfgs explore. The scenario cfgs vary exactly one knob
-at a time with the others pinned to defaults, so V6..V12 fire
-non-vacuously where each one's premise matches its target
-scenario. The product space `(envelope, has_orphan_results,
-is_model_only, sufficiency_state)` is therefore covered
+cfgs): every Config-1 and Config-2 cfg pins `has_orphan_results =
+FALSE`, `is_model_only = FALSE`, `sufficiency_state = SUFF_NA` and
+`shown = NothingAmiss` via `DefaultScenarioPins`. The scenario cfgs
+vary exactly one knob at a time with the others pinned to defaults,
+so V6..V17 fire non-vacuously where each one's premise matches its
+target scenario. The product space `(envelope, has_orphan_results,
+is_model_only, sufficiency_state, shown)` is therefore covered
 exhaustively in its INVARIANT-RELEVANT subspace:
 
   - envelope dimension exhaustively covered by the existing
     Config-1 sub-split + Config-2 (every `key_source` × bundle ×
     pins combination);
-  - scenario dimension covered by the four scenario cfgs (each
+  - scenario dimension covered by the five scenario cfgs (each
     scenario value, on a representative envelope).
 
 The scenario cfgs do NOT declare `VIEW AuditView` (their state
@@ -510,42 +515,37 @@ skip sets and to `I9`'s skip set.
 
 ### Customer-DSSE identity-pin scoping
 
-The customer-keyed offline DSSE path gates identity **solely** on the
-auditor's `--expected-customer-key` fingerprint pin (the
-vendor-independence gate, `customer_dsse_verifier.py` step 3). It does
-**not** engage the Sigstore-SAN identity pins (`--expected-ci-identity`
-/ the resolved-issuer pin) nor the `--expected-workspace-key` pin —
-there is no Sigstore bundle to bind a SAN to, and the customer-DSSE
-CLI branch never consults the workspace-key pin. The model_id /
-commit_sha predicate pins ARE enforced, but against the
-customer-signed DSSE predicate, not a Sigstore bundle.
+A run signed with the customer's own key is gated **solely** by the
+auditor's key pin (the vendor-independence gate,
+`customer_dsse_verifier.py` step 3), named as a file
+(`--expected-customer-key`) or as a fingerprint
+(`--expected-workspace-key`): one pin, `pins.workspace_fp` in the model.
+There is no Sigstore bundle to bind a SAN to, so the Sigstore-SAN
+identity pins do not gate it. The model_id / commit_sha predicate pins
+ARE enforced, against the customer-signed DSSE predicate.
 
-`audit.tla` models this with a key_source-aware refinement that is
-**additive** (no behaviour change for sigstore / platform / workspace
-/ orphan / legacy):
+`audit.tla` models this as:
 
 - A `KS_CUSTOMER_DSSE` *terminal dispatch* in the `Audit` operator
-  (placed after the `I2` workspace-pin fail, mirroring the CLI's
-  `customer_dsse_handled` branch): an `--expected-customer-key`
-  fingerprint mismatch ⇒ `FAILED`; a model_id / commit_sha pin not
-  matching the customer-signed predicate ⇒ `FAILED`; otherwise the
-  key_source-independent canonical-hash check decides
+  (mirroring the CLI's `customer_dsse_handled` branch): a signing key
+  other than the pinned one, or no key pinned, ⇒ `FAILED`; a model_id /
+  commit_sha pin not matching the customer-signed predicate ⇒ `FAILED`;
+  otherwise the key_source-independent canonical-hash check decides
   (`VERIFIED` / `FAILED`).
-- The Sigstore-identity pin clauses are scoped out of customer_dsse:
-  `I1` (bundle-binding-pin-is-binding) and `I7`'s predicate-co-pin
-  clause carve out customer_dsse; `I4` (workspace-fp bound) carves it
-  out; the `Audit` operator's SAN-less-co-pin / I1-omission /
-  SAN-match / workspace-fp branches all gain `~IsCustomerDsse(k)`
-  guards. `I7`'s **issuer-explicit-alone** clause stays
-  key_source-unconditional (a bare `--expected-issuer` is a usage
-  error regardless of key_source).
-- Three new invariants positively state the customer_dsse pinned
-  property: **`V5a`** (a customer-key fingerprint-pin mismatch must
-  FAIL), **`V5b`** (a match + a producer-valid customer-signed DSSE
-  row + intact canonical hash + matching predicate pins ⇒ VERIFIED,
-  *even when* a SAN or workspace-fp pin is set), and **`V5c`** (a
-  customer_dsse row's verdict is invariant under the SAN pin — the
-  Sigstore-identity pins provably do not gate it).
+- `I1` (bundle-binding-pin-is-binding) carves out customer_dsse, which
+  carries its own signed statement. `I7`'s predicate-co-pin clause is a
+  usage error only where neither a SAN nor a key is pinned, whatever
+  signed the run; its **issuer-explicit-alone** clause is unconditional.
+- Three invariants state the customer_dsse pinned property: **`V5a`** (no
+  key pinned must FAIL; `I4` is the mismatch), **`V5b`** (the pinned key +
+  a producer-valid customer-signed DSSE row + intact canonical hash +
+  matching predicate pins + shown as signed ⇒ VERIFIED, *even when* a SAN
+  is pinned), and **`V5c`** (a customer_dsse row's verdict is invariant
+  under the SAN pin).
+
+A signature by a customer key over the results alone (`KS_WORKSPACE`)
+names neither the model nor the pipeline, so it could be of any model's
+run: it is `FAILED` whatever is pinned (`V16`).
 
 The `KS_CUSTOMER_DSSE` producer contract from `KeySourceResolver.tla`
 `R12` (the class fires only when no valid Sigstore bundle is present
@@ -562,8 +562,7 @@ or conclusion, so the partition argument and
 
 ## `AuditView` — lossless two-sided Rel3 state-space reduction
 
-The `customer_dsse` modeling added three `WSSig` fields —
-`customer_key_fp_match : BOOLEAN`,
+The `customer_dsse` class has two `WSSig` fields of its own:
 `dsse_predicate_model_id : ModelIds ∪ {NONE}`,
 `dsse_predicate_commit_sha : CommitShas ∪ {NONE}`. On a customer_dsse
 row the auditor's `model_id` / `commit_sha` pins are cross-checked
@@ -574,8 +573,7 @@ cross-product**
 ```
 (dsse_predicate_model_id × pins.model_id)
   × (dsse_predicate_commit_sha × pins.commit_sha)
-  × customer_key_fp_match
-= 3·3 · 3·3 · 2 = 162 raw combinations
+= 3·3 · 3·3 = 81 raw combinations
 ```
 
 multiplied into the rest of the audit space, on top of the already
@@ -592,10 +590,10 @@ both cfgs) is a **key-source-conditional** TLC view:
   it projects the pair `(dsse_predicate_model_id, pins.model_id)` to
   a 3-valued relation token via `Rel3` — `q_none` (pin unset) /
   `match` / `mismatch` — does the same for
-  `(dsse_predicate_commit_sha, pins.commit_sha)`, keeps
-  `customer_key_fp_match` verbatim (a boolean), and keeps **every
-  other observable field of `pkg`/`pins` verbatim**. The 162-way raw
-  product collapses to `2·3·3 = 18` observable classes.
+  `(dsse_predicate_commit_sha, pins.commit_sha)`, and keeps **every
+  other observable field of `pkg`/`pins` verbatim**, the signing key's
+  fingerprint and the key pin among them. The 81-way raw product
+  collapses to `3·3 = 9` observable classes.
 - **On a NON-customer_dsse row with `bundle # ABSENT`** (the
   Sigstore / bundle class, ELSE-then branch): it projects the pair
   `(pkg.bundle.predicate_model_id, pins.model_id)` to a 3-valued
@@ -659,19 +657,19 @@ a stdlib-only structural analysis of `audit.tla`:
 2. For every reference to a collapsed field
    (`dsse_predicate_model_id`, `dsse_predicate_commit_sha`, the
    Sigstore bundle `predicate_model_id` / `predicate_commit_sha`,
-   `customer_key_fp_match`, and the `.model_id` / `.commit_sha`
-   pins) inside any invariant-reachable operator body, classify its
-   immediate syntactic context and **assert** it is an operand of an
-   (in)equality operator (`=`, `#`, `/=`) or — for the boolean —
-   used as a boolean. Arithmetic, ordering (`<`,`>`,`<=`,`>=`),
+   and the `.model_id` / `.commit_sha` pins) inside any
+   invariant-reachable operator body, classify its immediate
+   syntactic context and **assert** it is an operand of an
+   (in)equality operator (`=`, `#`, `/=`). Arithmetic, ordering
+   (`<`,`>`,`<=`,`>=`),
    function application exposing identity, and identity-distinguishing
    set membership all FAIL. Any reference not *positively* provable
    safe FAILS (sound over-approximation: unprovable ⇒ unsafe).
 
 Because every invariant observes the collapsed quantities **only via
-(in)equality / boolean-as-boolean**, each invariant's truth value is
-a function of the 3-valued relation token and the kept boolean —
-i.e. it factors through `AuditView`. The reduction therefore loses
+(in)equality**, each invariant's truth value is a function of the
+3-valued relation tokens and the fields kept verbatim, i.e. it
+factors through `AuditView`. The reduction therefore loses
 no invariant violation: it is **lossless by construction**, and the
 script is the machine-checked proof. The AST analyzer is a sound
 over-approximation (it never passes a reference it cannot prove
@@ -716,14 +714,12 @@ actually terminates in tractable time.
 ### Corroborated by a mutation test
 
 As an independent empirical check that the view does not mask
-regressions: a customer_dsse invariant is deliberately broken (the
-`Audit` terminal-dispatch clause `~customer_key_fp_match ⇒ FAILED`
-weakened so a mismatched customer key no longer fails) and TLC is
-re-run **with the view active**. TLC still reports an invariant
-violation (`V5a_CustomerDssePinMismatchFails` counterexample),
-proving the view did not hide the regression. Reverting the mutation
-restores a clean run. See the final-report record of the
-before/after TLC output.
+regressions: weaken the `Audit` terminal-dispatch clause that compares
+the signing key's fingerprint with the key pin, so that another key no
+longer fails, and re-run TLC **with the view active**
+(`audit_main_cdsse.cfg`). It must report a violation of
+`I4_WorkspaceFpBound` or `V5a_CustomerDsseUnpinnedFails`; reverting the
+mutation restores a clean run.
 
 The two-sided extension adds a proof-side non-vacuity check: a
 structural (`\in`) use of the newly-collapsed

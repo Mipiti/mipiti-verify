@@ -68,7 +68,7 @@ LEMMA RowArtifactLemma ==
         /\ RowArtifact(r, aud).sigBy = r.sigBy
         /\ RowArtifact(r, aud).require = aud.require
         /\ (RowArtifact(r, aud).sigOver = "msg") = (r.over = "own")
-BY DEF RowSpace, Rows, Auditors, RowArtifact, PairedByPin, ArtifactSpace, Artifacts, Kinds
+BY DEF RowSpace, Rows, Auditors, RowArtifact, ArtifactSpace, Artifacts, Kinds
 
 \* The shipped pin checks every row.
 LEMMA CheckedAll == \A p \in Packages : Checked(p) = RowIds
@@ -105,21 +105,25 @@ LEMMA DsseLemma ==
                 p.aud.custKey /\ p.rows[x].dsse = "valid"
 BY DEF Packages, PackageAccept, RowOwn
 
-\* A genuine workspace-signed or DSSE row under the pin passes its own
-\* post-quantum check: the pin pairs it, so its key is anchored.
+LEMMA PinnedKeyLemma ==
+    \A p \in Packages :
+        p.aud.custKey /\ PackageAccept(p) =>
+            \A x \in RowIds : p.rows[x].kind = "cdsse" /\ p.rows[x].dsse = "valid"
+BY DEF Packages, PackageAccept, RowOwn
+
+\* A genuine DSSE row under the pin passes its own post-quantum check: the
+\* pin pairs it, so its key is anchored.
 LEMMA GenuineRowLemma ==
     \A r \in RowSpace, aud \in Auditors :
-        aud.pin /\ r.kind # "keyless" /\ Genuine(r) => Accept(RowArtifact(r, aud))
+        aud.pin /\ r.kind = "cdsse" /\ Genuine(r) => Accept(RowArtifact(r, aud))
 <1> SUFFICES ASSUME NEW r \in RowSpace, NEW aud \in Auditors,
-                    aud.pin, r.kind # "keyless", Genuine(r)
+                    aud.pin, r.kind = "cdsse", Genuine(r)
              PROVE Accept(RowArtifact(r, aud))
   OBVIOUS
 <1> DEFINE a == RowArtifact(r, aud)
-<1>1. r.kind \in {"workspace", "cdsse"}
-  BY DEF RowSpace, Rows, Kinds
 <1>2. /\ a.trusted /\ a.companion = KP /\ a.named = NOKEY
       /\ a.sigBy = KP /\ a.sigOver = "msg" /\ a.kid = KP /\ a.embedded = KP /\ a.algOk
-  BY <1>1 DEF RowArtifact, PairedByPin, Genuine
+  BY DEF RowArtifact, Genuine
 <1>3. Companion(a) = KP /\ Required(a) = KP /\ Kid(a) = KP
   BY <1>2 DEF Companion, Required, Kid
 <1>4. KeyUsed(a) = KP
@@ -132,17 +136,15 @@ LEMMA GenuineRowLemma ==
 
 LEMMA GenuineLemma ==
     \A p \in Packages :
-        /\ p.aud.pin
+        /\ p.aud.pin /\ p.aud.custKey
         /\ \A x \in RowIds :
-              /\ p.rows[x].kind # "keyless"
+              /\ p.rows[x].kind = "cdsse" /\ p.rows[x].dsse = "valid"
               /\ Genuine(p.rows[x])
-              /\ p.rows[x].kind = "cdsse" => p.aud.custKey /\ p.rows[x].dsse = "valid"
         => PackageAccept(p)
-<1> SUFFICES ASSUME NEW p \in Packages, p.aud.pin,
+<1> SUFFICES ASSUME NEW p \in Packages, p.aud.pin, p.aud.custKey,
                     \A x \in RowIds :
-                       /\ p.rows[x].kind # "keyless"
+                       /\ p.rows[x].kind = "cdsse" /\ p.rows[x].dsse = "valid"
                        /\ Genuine(p.rows[x])
-                       /\ p.rows[x].kind = "cdsse" => p.aud.custKey /\ p.rows[x].dsse = "valid"
              PROVE PackageAccept(p)
   OBVIOUS
 <1>1. \A x \in RowIds : p.rows[x] \in RowSpace /\ p.aud \in Auditors
@@ -173,17 +175,18 @@ LEMMA NoMetadataLemma ==
 <1>3. Checked(q) = RowIds /\ Checked(p) = RowIds
   BY DEF Checked
 <1>4. \A y \in RowIds : RowOwn(y, q) = RowOwn(y, p)
-  BY <1>1, <1>2 DEF RowOwn, RowArtifact, PairedByPin
+  BY <1>1, <1>2 DEF RowOwn, RowArtifact
 <1> QED BY <1>1, <1>2, <1>3, <1>4 DEF PackageAccept, PinAccept, PinOK
 
 PackageInv == /\ pkg \in Packages
               /\ PinEveryRow /\ PackageRequireMeansCompanion /\ DsseRowVerified
-              /\ GenuinePinnedAccepted /\ PinReadsNoMetadata
+              /\ PinnedKeyOnEveryRow /\ GenuinePinnedAccepted /\ PinReadsNoMetadata
 
 LEMMA PackageInvHolds == pkg \in Packages => PackageInv
-BY EveryRowLemma, PackageRequireLemma, DsseLemma, GenuineLemma, NoMetadataLemma
+BY EveryRowLemma, PackageRequireLemma, DsseLemma, PinnedKeyLemma, GenuineLemma,
+   NoMetadataLemma
    DEF PackageInv, PinEveryRow, PackageRequireMeansCompanion, DsseRowVerified,
-       GenuinePinnedAccepted, PinReadsNoMetadata
+       PinnedKeyOnEveryRow, GenuinePinnedAccepted, PinReadsNoMetadata
 
 THEOREM PackageSafety == Spec_package => []PackageInv
 <1>1. Init_package => PackageInv
@@ -192,9 +195,9 @@ THEOREM PackageSafety == Spec_package => []PackageInv
   <2> SUFFICES ASSUME PackageInv, [Next]_vars PROVE PackageInv' OBVIOUS
   <2>1. pkg' = pkg BY DEF Next, vars
   <2>2. pkg' \in Packages BY <2>1 DEF PackageInv
-  <2> QED BY <2>2, EveryRowLemma, PackageRequireLemma, DsseLemma, GenuineLemma,
-             NoMetadataLemma
+  <2> QED BY <2>2, EveryRowLemma, PackageRequireLemma, DsseLemma, PinnedKeyLemma,
+             GenuineLemma, NoMetadataLemma
           DEF PackageInv, PinEveryRow, PackageRequireMeansCompanion, DsseRowVerified,
-              GenuinePinnedAccepted, PinReadsNoMetadata
+              PinnedKeyOnEveryRow, GenuinePinnedAccepted, PinReadsNoMetadata
 <1> QED BY <1>1, <1>2, PTL DEF Spec_package
 =============================================================================

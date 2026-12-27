@@ -5,9 +5,10 @@ assertion's file, a scope's files, a glob's matches, a mechanism's file, the
 files the source digest hashes, and the code a model's answers cite. A file
 the rule refuses is never opened, hashed or sent.
 
-1. **Inside the project root.** The path, and what it resolves to through any
-   link, lies under the project root; a file over the reader's size cap is
-   not read.
+1. **Inside its root.** The path, and what it resolves to through any link,
+   lies under the root it is taken from: the repository's root for cited
+   code, else the project root. A file over the reader's size cap is not
+   read.
 2. **Not a secret-bearing file.** :data:`REFUSED` names the files that hold
    credentials by convention (``.env`` and every ``.env*`` beside it, key and
    keystore files, SSH private keys, package-registry and cloud credential
@@ -129,6 +130,39 @@ def _working_copy(top: Path) -> tuple[str, Path] | None:
             if (here / marker).exists():
                 return kind, here
     return None
+
+
+def repository_root(project_root: Path) -> Path:
+    """The working copy holding ``project_root``, else ``project_root``."""
+    top = Path(project_root).resolve()
+    found = _working_copy(top)
+    return found[1] if found else top
+
+
+#: Directories no listing of a repository's files enters.
+_NOT_LISTED = frozenset({".git", ".hg", ".svn", "node_modules"})
+
+
+def repository_files(root: Path) -> list[str]:
+    """The repository's files, by their paths from ``root``: those git tracks,
+    those new and not ignored, and the same of every submodule checked out in
+    it; where git cannot say, every file on the disk."""
+    git = ["git", "-c", f"safe.directory={root}", "-C", str(root), "ls-files", "-z"]
+    tracked = _run([*git, "--stage"])
+    new = _run([*git, "--others", "--exclude-standard"])
+    found: list[str] = []
+    if tracked is not None and new is not None:
+        for entry in tracked.decode("utf-8", "replace").split("\0"):
+            mode, _, path = entry.partition("\t")
+            if mode.startswith("160000 ") and (root / path / ".git").exists():
+                found += [f"{path}/{below}" for below in repository_files(root / path)]
+            elif path:
+                found.append(path)
+        return found + [p for p in new.decode("utf-8", "replace").split("\0") if p]
+    for base, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _NOT_LISTED]
+        found += [(Path(base) / n).relative_to(root).as_posix() for n in names]
+    return found
 
 
 def _view(kind: str, wc: Path, top: Path) -> VcsView | None:
@@ -288,4 +322,5 @@ def cite(project_root: Path, spec: str) -> dict[str, str]:
 
 
 __all__ = ["CITE_MAX_BYTES", "CiteRefused", "OUTSIDE", "REFUSED", "SIZE", "VcsView",
-           "clear_cache", "cite", "digest_lines", "listed", "refusal", "vcs_view"]
+           "clear_cache", "cite", "digest_lines", "listed", "refusal", "repository_files",
+           "repository_root", "vcs_view"]

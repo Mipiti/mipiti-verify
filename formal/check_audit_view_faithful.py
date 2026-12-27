@@ -1,12 +1,11 @@
 """Structural faithfulness proof for the `AuditView` TLC VIEW.
 
-`audit.tla`'s state space exploded after the customer-keyed offline
-DSSE modeling added three `WSSig` fields. `AuditView` (defined in
-`audit.tla`, wired via `VIEW AuditView` in `audit_main.cfg` /
+The customer-keyed offline DSSE rows of `audit.tla` carry two `WSSig`
+fields of their own. `AuditView` (defined in
+`audit.tla`, wired via `VIEW AuditView` in `audit_main_*.cfg` /
 `audit_bind_*.cfg`) collapses the customer_dsse-specific
 cross-product:
 
-  * `customer_key_fp_match`        — BOOLEAN, kept verbatim;
   * `dsse_predicate_model_id`      — projected, with the auditor pin
     `pins.model_id`,   to a 3-valued relation token (customer_dsse
     THEN branch);
@@ -30,13 +29,12 @@ A TLC VIEW is lossless iff every checked invariant *factors through*
 the view — i.e. two states with the same view agree on every
 invariant. That holds, by construction, if every cfg invariant (and
 the `Audit` operator they transitively call) observes the collapsed
-fields **only through (in)equality relations** (`=`, `#`, `/=`) or
-uses the boolean `customer_key_fp_match` as a boolean — never through
+fields **only through (in)equality relations** (`=`, `#`, `/=`),
+never through
 arithmetic, ordering (`<`, `>`, `<=`, `>=`), function application that
 exposes identity, or identity-distinguishing set membership. Any such
 "only via (in)equality" reference is, on a customer_dsse row,
-determined by the 3-valued relation token / the kept boolean — so the
-view preserves it.
+determined by the 3-valued relation token, so the view preserves it.
 
 This script PROVES that property by a structural analysis of
 `audit.tla`:
@@ -49,9 +47,9 @@ This script PROVES that property by a structural analysis of
      field counts).
   3. For every reference to a collapsed field inside any
      invariant-reachable operator body, classify its immediate
-     syntactic context and ASSERT it is an (in)equality comparison
-     (or a boolean-as-boolean use). Anything else — or anything the
-     analysis cannot positively prove safe — FAILS (a sound
+     syntactic context and ASSERT it is an (in)equality comparison.
+     Anything else, or anything the
+     analysis cannot positively prove safe, FAILS (a sound
      over-approximation: unknown ⇒ unsafe).
 
 Exit convention mirrors
@@ -90,11 +88,11 @@ _CFGS = (
     "audit_bind_legacy.cfg",
 )
 
-# Scenario-knob sub-configs (gap #249 / #254 / #258 backfill) do NOT
+# Scenario-knob sub-configs do NOT
 # declare `VIEW AuditView` and therefore don't need the faithfulness
-# proof. Their state spaces (5K-10K distinct states each) are small
+# proof. Their state spaces (5K-50K distinct states each) are small
 # enough that no reduction is necessary. Their INVARIANTS list
-# (ConfigScenarioInvariants) is still subjected to the same
+# (ConfigScenarioInvariants / ConfigShownInvariants) is still subjected to the same
 # (in)equality discipline via the call-graph walk: we treat them as
 # *additional* invariant roots and assert every reachable operator
 # obeys the discipline, but DON'T require they declare the VIEW.
@@ -106,20 +104,20 @@ _SCENARIO_CFGS = (
     "audit_main_orphan_results_allowed.cfg",
     "audit_main_model_only.cfg",
     "audit_main_sufficiency.cfg",
+    "audit_main_shown.cfg",
 )
 
 # ---------------------------------------------------------------------------
 # The collapsed quantities. AuditView replaces these (on customer_dsse
-# states only) with a 3-valued token / a kept boolean; every reachable
+# states only) with a 3-valued token; every reachable
 # invariant must therefore observe them ONLY via (in)equality so its
-# truth value is a function of the token / boolean.
+# truth value is a function of the token.
 #
 #   * The two DSSE predicate WSSig fields (record-field selectors) —
 #     folded into relation tokens on the customer_dsse THEN branch.
 #   * The two Sigstore *bundle* predicate fields — folded into
 #     relation tokens on the non-customer_dsse / bundle-present ELSE
 #     branch (the two-sided collapse extension).
-#   * The boolean fp-match WSSig field.
 #   * The auditor pin fields model_id / commit_sha — these are folded
 #     INTO the relation tokens on BOTH the customer_dsse row (vs the
 #     ws_sig DSSE predicate) and the bundle-present non-customer_dsse
@@ -136,7 +134,6 @@ _DSSE_FIELDS = ("dsse_predicate_model_id", "dsse_predicate_commit_sha")
 # Sigstore bundle predicate fields — collapsed on the ELSE (non-
 # customer_dsse, bundle-present) branch. Same (in)equality discipline.
 _BUNDLE_PREDICATE_FIELDS = ("predicate_model_id", "predicate_commit_sha")
-_BOOL_FIELD = "customer_key_fp_match"
 _PIN_FIELDS = ("model_id", "commit_sha")  # as .model_id / .commit_sha
 
 # Field selectors we treat as "collapsed reference sites". A token of
@@ -144,7 +141,6 @@ _PIN_FIELDS = ("model_id", "commit_sha")  # as .model_id / .commit_sha
 _COLLAPSED_FIELDS = (
     set(_DSSE_FIELDS)
     | set(_BUNDLE_PREDICATE_FIELDS)
-    | {_BOOL_FIELD}
     | set(_PIN_FIELDS)
 )
 
@@ -312,11 +308,9 @@ def _cfg_invariant_roots(cfg_path: str) -> list:
 #
 # We tokenize each reachable operator body and, for each occurrence of
 #   <ident> . <collapsed_field>
-# (and the boolean field used bare), require that the WHOLE primary
+# require that the WHOLE primary
 # expression it participates in is one operand of a `=`, `#`, or `/=`
-# comparison, OR — for the boolean field only — that it appears as a
-# pure boolean operand (negation `~`, conjunction/disjunction operands,
-# an `IF` condition, or the LHS of `=>`).
+# comparison.
 #
 # Anything else is reported. Sound over-approximation: a reference we
 # cannot positively classify as one of the safe shapes FAILS.
@@ -350,12 +344,6 @@ _TOKEN_RE = re.compile(
     """,
     re.VERBOSE,
 )
-
-# A "safe comparison" operator: equality / inequality only.
-_EQ_OPS = {"=", "#", "/=", "<=>"}
-# Operators that are pure-boolean combinators (boolean field may sit
-# directly as their operand).
-_BOOL_CTX_OPS = {"/\\", "\\/", "=>", "<=>"}
 
 
 @dataclass
@@ -420,8 +408,8 @@ def _analyze_operator(op: Operator, clean_src: str) -> list:
                     f"`{base}.{field_name}` is not confined to an "
                     f"(in)equality comparison ({why}). On a "
                     f"customer_dsse row AuditView replaces this "
-                    f"quantity with a 3-valued relation token / kept "
-                    f"boolean; observing its identity here would make "
+                    f"quantity with a 3-valued relation token; "
+                    f"observing its identity here would make "
                     f"the invariant NOT factor through the view — the "
                     f"VIEW would be lossy. Sound over-approximation: "
                     f"unprovable ⇒ unsafe.",
@@ -457,13 +445,9 @@ def _classify_value_context(toks: list, idx: int):
       A. It is a *direct operand* of an (in)equality operator
          `=` / `#` / `/=`: i.e. immediately to the left of such an op,
          or immediately to the right of one, with nothing but the
-         `base.field` selector (optionally `~`-negated for booleans)
+         `base.field` selector
          on that side up to the nearest boundary.
-      B. (Boolean field only) it is used as a boolean: directly under
-         `~`, or a bare operand of `/\\`, `\\/`, `=>`, an `IF`
-         condition, or a record-literal field value `|->` whose RHS is
-         exactly the bare selector (the AuditView projection itself —
-         that is the view definition, not an invariant observation).
+      B. It is an argument of `Rel3(...)`, the projection itself.
 
     Returns (ok, reason_if_not_ok).
     """
@@ -484,9 +468,6 @@ def _classify_value_context(toks: list, idx: int):
     # whole dotted primary.
     nxt = toks[sel_end + 1] if sel_end + 1 < len(toks) else None
     prv = toks[sel_start - 1] if sel_start - 1 >= 0 else None
-
-    field_name = toks[idx].text
-    is_bool_field = field_name == _BOOL_FIELD
 
     # --- Reject hard-unsafe immediate contexts outright -------------
     # Function/operator application exposing identity:  base.field(...)
@@ -523,50 +504,7 @@ def _classify_value_context(toks: list, idx: int):
         (prv.kind == "arrow" and prv.text == "<=>")
     ):
         return (True, "")
-    # selector negated for a boolean equality:  ~base.field = x  is not
-    # how the spec writes it; `~` only legitimately precedes a boolean
-    # field used as a boolean (handled below).
-
-    # --- B. boolean field used as a boolean -------------------------
-    if is_bool_field:
-        # ~ base.field   (negation)
-        if prv is not None and prv.kind == "tilde":
-            return (True, "")
-        # bare operand of a boolean combinator on either side
-        if nxt is not None and nxt.kind == "setops" and nxt.text in (
-            "/\\", "\\/",
-        ):
-            return (True, "")
-        if prv is not None and prv.kind == "setops" and prv.text in (
-            "/\\", "\\/",
-        ):
-            return (True, "")
-        if nxt is not None and nxt.kind == "arrow" and nxt.text == "=>":
-            return (True, "")
-        if prv is not None and prv.kind == "arrow" and prv.text == "=>":
-            return (True, "")
-        # AuditView's own projection: record field value `... |-> sel`
-        # followed by `,` or `]` (the view DEFINITION, not an
-        # invariant observation — but AuditView is not invariant-
-        # reachable anyway; this keeps the check robust if it ever is).
-        if prv is not None and prv.kind == "arrow" and prv.text == "|->":
-            return (True, "")
-        # closing a parenthesized boolean group: ( ... base.field )
-        if (
-            nxt is not None and nxt.kind == "rparen"
-            and prv is not None and prv.kind in ("setops", "tilde", "lparen")
-        ):
-            return (True, "")
-
-    # Record-literal projection `|-> sel` for ANY collapsed field is
-    # the AuditView definition itself (e.g. customer_key_fp_match |->
-    # pkg.ws_sig.customer_key_fp_match, or Rel3(pkg.ws_sig.dsse_..,
-    # pins...)). Those live in AuditView, which is NOT
-    # invariant-reachable, so they are never analyzed here — but if
-    # the call graph ever pulls them in, the projection itself is the
-    # faithful reduction, not an identity observation.
-    if prv is not None and prv.kind == "arrow" and prv.text == "|->":
-        return (True, "")
+    # --- B. argument of the lossless projection ----------------------
     # Argument of Rel3(...) — that IS the lossless projection operator.
     if (
         sel_start - 2 >= 0
@@ -581,8 +519,7 @@ def _classify_value_context(toks: list, idx: int):
     ):
         return (True, "")
 
-    return (False, "reference not provably confined to `=`/`#`/`/=` "
-                    "or a boolean-as-boolean position")
+    return (False, "reference not provably confined to `=`/`#`/`/=`")
 
 
 def _enclosing_call_is_rel3(toks: list, idx: int) -> bool:
@@ -688,7 +625,7 @@ def main() -> int:
     print()
 
     print("F1 — every cfg-invariant-reachable reference to a collapsed "
-          "field\n     is confined to (in)equality / boolean-as-boolean: ",
+          "field\n     is confined to (in)equality: ",
           end="")
     if violations:
         print(f"FAILED ({len(violations)})")
@@ -708,10 +645,9 @@ def main() -> int:
     print("  transitively through Audit and all helpers — observes")
     print("  dsse_predicate_model_id / dsse_predicate_commit_sha /")
     print("  the Sigstore bundle predicate_model_id / predicate_commit_sha /")
-    print("  customer_key_fp_match / the model_id|commit_sha pins ONLY")
-    print("  via =, #, /= (or the boolean used as a boolean). Each")
+    print("  the model_id|commit_sha pins ONLY via =, #, /=. Each")
     print("  invariant therefore FACTORS THROUGH AuditView's 3-valued")
-    print("  relation tokens / kept boolean: two states with the same")
+    print("  relation tokens: two states with the same")
     print("  AuditView agree on every invariant ⇒ the VIEW is lossless")
     print("  by construction. The SAME property certifies the InitBase")
     print("  customer_dsse relation-class canonicalisation (the")

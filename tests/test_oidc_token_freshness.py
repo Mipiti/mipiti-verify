@@ -100,7 +100,7 @@ def _jwt(exp: float) -> str:
     (_jwt(__import__("time").time() + 300), False),
     ("not-a-jwt", False),
     ("", False),
-])
+], ids=["expired", "fresh", "not-a-jwt", "empty"])
 def test_an_expired_token_says_so(token, expect_hint):
     """The validator's one message covers every rejection, so a stale token
     reads as a broken one. The claim is read without verifying anything and

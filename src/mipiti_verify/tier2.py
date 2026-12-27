@@ -289,7 +289,7 @@ class OllamaProvider(Tier2Provider):
         self.model = resolved_model("ollama", model)
         self.url = ollama_url.rstrip("/")
         self._client = httpx.Client(
-            timeout=httpx.Timeout(connect=10.0, read=300.0),
+            timeout=httpx.Timeout(300.0, connect=10.0),
             verify=tls_context(),
         )
 
