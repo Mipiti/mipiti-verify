@@ -183,29 +183,39 @@ SCOPE_MAX_FILE_SIZE = 2 * 1024 * 1024
 # inside both other caps exhausts the machine and the job dies with no
 # verdict at all -- the one outcome a check that must refuse rather than
 # sample cannot produce. A run holds about 40 times the size of the Python it
-# reads, so this bound keeps it under 1.5 GB. Whoever runs the check sets
-# another for the machine it runs on (``scope_limits``).
-SCOPE_LIMIT_MIB = 32
-SCOPE_MAX_TOTAL_SIZE = SCOPE_LIMIT_MIB * 1024 * 1024
-SCOPE_LIMIT_ENV = "MIPITI_SCOPE_LIMIT_MIB"
+# reads, so this bound keeps it under 1.5 GB.
+SCOPE_MAX_TOTAL_SIZE = 32 * 1024 * 1024
 
 
-def scope_limits() -> tuple[int, int, int]:
-    """The files, the bytes in one file and the bytes in all that a scope may
-    hold in this run. Set where the check is run, by ``--scope-limit-mib`` or
-    its environment variable, and by nothing an assertion or the server says.
-    A total above the default raises the other two in proportion; one below
-    leaves them. A scope past any of them is refused, so no setting makes a
-    pass cover less than the scope."""
-    given = os.environ.get(SCOPE_LIMIT_ENV, "").strip()
-    if not given:
-        return SCOPE_MAX_FILES, SCOPE_MAX_FILE_SIZE, SCOPE_MAX_TOTAL_SIZE
-    if not (given.isascii() and given.isdigit() and int(given) > 0):
-        raise ValueError(f"{SCOPE_LIMIT_ENV} must be a whole number of MiB, 1 or more")
-    mib = int(given)
-    more = max(mib, SCOPE_LIMIT_MIB)
-    return (SCOPE_MAX_FILES * more // SCOPE_LIMIT_MIB, SCOPE_MAX_FILE_SIZE * more // SCOPE_LIMIT_MIB,
-            mib * 1024 * 1024)
+@dataclass(frozen=True)
+class ScopeLimit:
+    """One bound on a scope, which whoever runs the check may set for the
+    machine it runs on, by its option or its environment variable. Nothing an
+    assertion or the server says is read as one, and each stands on its own.
+    A scope past a bound is refused, so no setting makes a pass cover less
+    than the scope."""
+
+    option: str
+    env: str
+    default: int    # in units
+    unit: int       # what one of them counts: a file, or the bytes of a MiB
+
+    def value(self) -> int:
+        given = os.environ.get(self.env, "").strip()
+        if not given:
+            return self.default * self.unit
+        if not (given.isascii() and given.isdigit() and int(given) > 0):
+            raise ValueError(f"{self.env} must be a whole number, 1 or more")
+        return int(given) * self.unit
+
+
+_MIB = 1024 * 1024
+LIMIT_FILES = ScopeLimit("--scope-max-files", "MIPITI_SCOPE_MAX_FILES", SCOPE_MAX_FILES, 1)
+LIMIT_FILE_SIZE = ScopeLimit(
+    "--scope-max-file-mib", "MIPITI_SCOPE_MAX_FILE_MIB", SCOPE_MAX_FILE_SIZE // _MIB, _MIB)
+LIMIT_TOTAL_SIZE = ScopeLimit(
+    "--scope-max-total-mib", "MIPITI_SCOPE_MAX_TOTAL_MIB", SCOPE_MAX_TOTAL_SIZE // _MIB, _MIB)
+SCOPE_LIMITS = (LIMIT_FILES, LIMIT_FILE_SIZE, LIMIT_TOTAL_SIZE)
 
 
 _GLOB_CHARS = ("*", "?", "[")
@@ -337,11 +347,9 @@ def resolve_scope_files(
     """
     from ..file_access import listed, vcs_view
 
-    files, size_of_one, size_of_all = scope_limits()
-    max_files = files if max_files is None else max_files
-    max_size = size_of_one if max_size is None else max_size
-    max_total_size = size_of_all if max_total_size is None else max_total_size
-    raising = "or raise --scope-limit-mib where the check is run"
+    max_files = LIMIT_FILES.value() if max_files is None else max_files
+    max_size = LIMIT_FILE_SIZE.value() if max_size is None else max_size
+    max_total_size = LIMIT_TOTAL_SIZE.value() if max_total_size is None else max_total_size
     root = project_root.resolve()
     view = vcs_view(root)
     out: dict[Path, None] = {}
@@ -384,19 +392,22 @@ def resolve_scope_files(
             if size > max_size:
                 raise ValueError(
                     f"File in scope too large to read: {resolved.relative_to(root).as_posix()} "
-                    f"(> {max_size} bytes); narrow the scope, {raising}"
+                    f"(> {max_size} bytes); narrow the scope, or raise "
+                    f"{LIMIT_FILE_SIZE.option} where the check is run"
                 )
             if resolved not in out:
                 total += size
             out[resolved] = None
             if len(out) > max_files:
                 raise ValueError(
-                    f"Scope names more than {max_files} files; narrow it, {raising}"
+                    f"Scope names more than {max_files} files; narrow it, or raise "
+                    f"{LIMIT_FILES.option} where the check is run"
                 )
             if total > max_total_size:
                 raise ValueError(
                     f"Scope names more than {max_total_size} bytes of source "
-                    f"({len(out)} file(s) so far); narrow it, {raising}"
+                    f"({len(out)} file(s) so far); narrow it, or raise "
+                    f"{LIMIT_TOTAL_SIZE.option} where the check is run"
                 )
     return sorted(out)
 

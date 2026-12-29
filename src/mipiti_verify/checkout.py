@@ -32,9 +32,9 @@ def max_source() -> int:
     """The most source text one result's filter compares against. Past it the
     text is withheld rather than sent half checked. No less than a scope may
     hold in this run, so a check that ran is explained."""
-    from .verifiers import scope_limits
+    from .verifiers import LIMIT_TOTAL_SIZE
 
-    return max(MAX_SOURCE, scope_limits()[2])
+    return max(MAX_SOURCE, LIMIT_TOTAL_SIZE.value())
 
 
 def committed_readers(root: Path) -> list[Reader]:

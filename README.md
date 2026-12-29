@@ -631,7 +631,9 @@ Developer keys skip result submission automatically — no `--dry-run` needed.
 | `--test-file-pattern REGEX` | none | Additional repository-relative paths to treat as test files (on top of the layout heuristic), for repositories whose tests live outside the conventional layouts. |
 | `--component ID` | none | Only verify assertions for controls scoped to this component. Use when a model spans multiple repos. Their paths are taken from `--project-root` all the same. |
 | `--concurrency N` | 1 | Max concurrent Tier 2 LLM calls. |
-| `--scope-limit-mib N` | 32 | The most source one assertion's `scope` may hold, in MiB (or `MIPITI_SCOPE_LIMIT_MIB`). Also taken by `check` and `verify`. See [Sound witnesses](#sound-witnesses-sink_default_deny-typed_boundary). |
+| `--scope-max-files N` | 5000 | The most files one assertion's `scope` may hold (or `MIPITI_SCOPE_MAX_FILES`). This and the next two are also taken by `check` and `verify`; see [Sound witnesses](#sound-witnesses-sink_default_deny-typed_boundary). |
+| `--scope-max-file-mib N` | 2 | The largest file a `scope` may hold, in MiB (or `MIPITI_SCOPE_MAX_FILE_MIB`). |
+| `--scope-max-total-mib N` | 32 | The most source one assertion's `scope` may hold in all, in MiB (or `MIPITI_SCOPE_MAX_TOTAL_MIB`). |
 | `--dry-run` | off | Run verifiers but don't submit results. |
 | `--output` | `text` | Output format: `text`, `json`, or `github` (GitHub Actions annotations). |
 | `--tier2-provider` | none | AI provider: `openai`, `anthropic`, or `ollama`. Omit for Tier 1 only. |
@@ -1071,7 +1073,9 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 | `reverify` | No | `true` | Re-verify all assertions, not just pending. Catches regressions. |
 | `dry-run` | No | `false` | Run verifiers but don't submit results |
 | `concurrency` | No | `1` | Max concurrent Tier 2 LLM calls |
-| `scope-limit-mib` | No | `32` | The most source one assertion's `scope` may hold, in MiB |
+| `scope-max-files` | No | `5000` | The most files one assertion's `scope` may hold |
+| `scope-max-file-mib` | No | `2` | The largest file a `scope` may hold, in MiB |
+| `scope-max-total-mib` | No | `32` | The most source one assertion's `scope` may hold in all, in MiB |
 | `base-url` | No | `https://api.mipiti.io` | API base URL |
 | `sigstore-tuf-url` | No | `""` | Custom Sigstore TUF root URL for private deployments (default public `sigstore.dev`) |
 | `sigstore-trust-config` | No | `""` | Path to a pre-downloaded Sigstore ClientTrustConfig JSON for fully air-gapped CI (skips all TUF fetches) |
@@ -1124,7 +1128,7 @@ What makes the verdict worth something is what the check REFUSES:
 
 - A scope that matches nothing, a file it cannot read, a file whose extension names no language, a file the language's parser rejects, and a file in a language this install has no parser for are all failures. A pass never comes from an empty enumeration, and never from a search that saw a name without seeing what was handed to it. Reading a language other than Python needs the parsers: see [Parsers](#parsers) (the GitHub Action image already carries them). The refusal names the remedy.
 - A link anywhere in the region a scope entry searches is a refusal, matched or not: a pattern walk does not descend through a linked directory, and a linked file names content under a path the tree does not own, so an enumeration that met one would be short of what the entry names with nothing to say so. Name the target's own path.
-- A scope whose files come to more than 32 MiB together is a refusal, as is one over 5,000 files or holding a file over 2 MiB. Every file in scope is read and parsed at once, so a scope inside the other caps can still be more than a run can hold; that arrives as "narrow it", never as a killed job. A run holds about 40 times the size of the Python it reads, so whoever runs the check may set the 32 MiB for the machine it runs on, with `--scope-limit-mib` or the action's `scope-limit-mib`; a larger one raises the other two caps in proportion. No assertion can set it, and a scope past it is refused whatever it is, so it never changes what a pass covers.
+- A scope whose files come to more than 32 MiB together is a refusal, as is one over 5,000 files or holding a file over 2 MiB. Every file in scope is read and parsed at once, so a scope inside the other caps can still be more than a run can hold; that arrives as "narrow it", never as a killed job. Whoever runs the check may set each of the three on its own, for the machine it runs on: `--scope-max-total-mib`, `--scope-max-files` and `--scope-max-file-mib`, or the action's inputs of those names. A run holds about 40 times the size of the Python it reads, so the total is the one that decides its memory. No assertion can set them, and a scope past one is refused whatever it is, so they never change what a pass covers.
 - A chain of functions forwarding into a declared sink deeper than 12 hops is a refusal: the sink set had not closed over the scope when the budget ran out, and an unclosed sink set means sites that were never enumerated. Declare the outermost of them in `wrappers`.
 - Every site it could not classify counts as a violation. Reflection, dynamic evaluation, a macro body naming a sink, a shell invocation built from a variable, and a sink handed on as a value are violations too. So is the sink's name written as text (`getattr(v, "verify")`, `v["verify"]`, `:verify`) and a member looked up by a name the source does not show (`getattr(v, name)`, `v[name]`), unless every text the name may be is written in the same file, or what is looked up is only compared, shown as text, read for a member or looped over. In JavaScript and TypeScript a numeric index is recognised where every value given to it is a number, and a lookup in a constant table is accepted where the file writes every value in the table and only reads it.
 - A call is matched by the last name of what it calls, whatever that is called on: `make(x).verify(…)` and `items[i].verify<T>(…)` are calls of `verify`.
