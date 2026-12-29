@@ -170,7 +170,7 @@ Offline batch verification from a JSON file. No API key needed.
 mipiti-verify sites assertion.json --project-root .
 ```
 
-`assertion.json` holds one `sink_default_deny` or `typed_boundary` assertion, its paths written out. The command prints an `allowlist` entry for every call its check flags that no entry excepts yet, and on standard error where each call stands and why it is flagged. It runs on your machine alone, with no API key, and sends nothing. Whoever reviews a call adds the `reason` and `reviewed_by`; an entry without both is refused. The digest in `site` is encrypted with the paths before the assertion leaves your machine.
+`assertion.json` holds one `sink_default_deny` or `typed_boundary` assertion, its paths written out. The command prints an `allowlist` entry for every call its check flags that no entry excepts yet, and on standard error where each call stands and why it is flagged. It runs on your machine alone, with no API key, and sends nothing. Whoever reviews a call adds the `reason` and `reviewed_by`; an entry without both is refused. Then run it again with the entries in the assertion: where one excepts a call that hands on its function's parameter, that function's callers are judged in its place, and those flagged are listed then. The digest in `site` is encrypted with the paths before the assertion leaves your machine.
 
 ### `list` — Show pending assertions
 

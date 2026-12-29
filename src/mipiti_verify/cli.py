@@ -1953,6 +1953,10 @@ def sites(assertion_file: str, project_root: str) -> None:
     and the call's place in it: it stays right wherever that function moves,
     and names nothing once the function is changed, when the call is to be
     reviewed again.
+
+    Run it again with the reviewed entries in the assertion: where one excepts
+    a call that hands on its function's parameter, that function's callers are
+    judged in its place, and those flagged are listed then.
     """
     from pathlib import Path
 

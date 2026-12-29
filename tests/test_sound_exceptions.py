@@ -170,6 +170,16 @@ def test_the_command_prints_what_a_review_completes(tmp_path):
     assert len(json.loads(after.stdout)) == 1 and "take them out" in after.stderr
 
 
+def test_the_callers_of_an_excepted_call_are_listed_next(tmp_path):
+    files = {"src/a.py": "def f(x):\n    run(x)\n\n\ndef g(y):\n    f(y)\n"}
+    first = _reviewed(tmp_path, files)
+    assert [e["callee"] for e in first] == ["run"]
+    second = [e for e, *_ in open_sites(_check(tmp_path, files, first))]
+    assert [e["callee"] for e in second] == ["f"]
+    second[0].update(reason="g is given fixed values", reviewed_by="a.reviewer")
+    assert _check(tmp_path, files, first + second).passed
+
+
 @pytest.mark.parametrize("held", [
     [], {}, "x", {"type": "function_exists", "params": {}}, {"type": "sink_default_deny"},
     {"type": "sink_default_deny", "params": {"scope": ["none"], "sinks": [{"callee": "run"}]}}])
