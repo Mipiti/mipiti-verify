@@ -19,15 +19,18 @@ from mipiti_verify.languages.definitions import get_parser
 from mipiti_verify.verifiers import SCOPE_MAX_TOTAL_SIZE
 from mipiti_verify.verifiers.sound import MODE_TYPED_BOUNDARY, flagged_sites, run_engine
 
+from ._exceptions import at_lines
+
 GOOD = "ok.verify(1, pinned())\n"
 
 
 def _run(root: Path, files: dict, sink: dict | None = None, good: str = GOOD, **over):
     for name, text in {**files, "ok.py": good}.items():
         (root / name).write_text(text, encoding="utf-8")
-    return run_engine({
+    return run_engine(at_lines(root, {
         "scope": [*files, "ok.py"], "sinks": [sink or {"callee": "verify", "positions": [1]}],
-        "boundary_type": "Pinned", "constructors": ["pinned"], "property": "p", **over}, root, MODE_TYPED_BOUNDARY)
+        "boundary_type": "Pinned", "constructors": ["pinned"], "property": "p", **over}, MODE_TYPED_BOUNDARY),
+        root, MODE_TYPED_BOUNDARY)
 
 
 def _in_function(language: str, line: str) -> str:

@@ -164,6 +164,14 @@ mipiti-verify check assertions.json --project-root .
 
 Offline batch verification from a JSON file. No API key needed.
 
+### `sites` — List the flagged calls as exceptions to review
+
+```bash
+mipiti-verify sites assertion.json --project-root .
+```
+
+`assertion.json` holds one `sink_default_deny` or `typed_boundary` assertion, its paths written out. The command prints an `allowlist` entry for every call its check flags that no entry excepts yet, and on standard error where each call stands and why it is flagged. It runs on your machine alone, with no API key, and sends nothing. Whoever reviews a call adds the `reason` and `reviewed_by`; an entry without both is refused. The digest in `site` is encrypted with the paths before the assertion leaves your machine.
+
 ### `list` — Show pending assertions
 
 ```bash
@@ -239,7 +247,7 @@ Two facts a sound witness cannot establish by reading the repository, signed wit
 
 `attest-construction` compiles each probe and records the ones the toolchain REFUSED. A probe builds the boundary type from something that is not a literal; a compiler that rejects it is evidence the type cannot be produced another way, which name-based construction tracking can only assume. A probe that compiles means the type does not constrain what reaches it: the command exits non-zero and writes nothing. A probe the toolchain never answered on (no tool installed, no project file above the source, a command that would not start or ran out of time) is an absent answer, not a refusal: it is reported as such and nothing is signed. A probe is compiled, never run; compiling can run the project's own build scripts, so the command refuses to start beside a Mipiti key and belongs in the job that runs your tests. Use `--build-cmd '<command> {file}'` for a toolchain the built-in checks cannot drive.
 
-`attest-allowlist-review` records the reviewed exceptions and who stands behind them at this commit. The reasons already travel inside the evidence hash; what the repository cannot carry is a signed reviewer. Every entry must name a file, a site, a callee, a reason and a reviewer.
+`attest-allowlist-review` records the reviewed exceptions and who stands behind them at this commit. The reasons already travel inside the evidence hash; what the repository cannot carry is a signed reviewer. Every entry must name a file, a site (as `mipiti-verify sites` prints it), a callee, a reason and a reviewer.
 
 Neither statement changes a verdict. Each replaces "taken on the author's word" with "recorded in a signed statement" in the facts a reader sees.
 
@@ -1135,7 +1143,7 @@ What makes the verdict worth something is what the check REFUSES:
 - A new name given to a sink (an import alias, a rebinding) is a sink itself, in every file where it can be used. So is a function in scope that forwards its parameter into a guarded position at a site a reviewed exception excuses: its callers are then judged in its place. Without an exception the forwarding call fails the run where it is, whatever its callers pass. Both are found by a fixpoint over the scope. Wrappers the check cannot see are declared in `wrappers`.
 - A name is a constant, or a construction, only where nothing else binds it: a parameter, a loop variable, a caught error or a pattern of the same name makes it neither. In Python this is decided per function; in the other languages, per file, so give such a value a name of its own.
 - An argument that may fill a guarded position is guarded: an unpacked list or keyword set, and a keyword whose position the call does not show.
-- An allowlist entry must name a file, a site, a callee, a reason and a reviewer, and must match a site the check actually flagged. A stale entry fails the run, and the allowlist content is inside the evidence hash, so editing it reopens review. An exception excepts a site the run examined, so the list cannot be longer than the sites in scope, and a run whose every flagged site is an exception — with nothing anywhere in the scope admitted by form — has decided nothing mechanically and is a refusal, as vacuous as a scope the declared sinks never occur in.
+- An allowlist entry must name a file, a site, a callee, a reason and a reviewer, and must match a site the check actually flagged. The site is never a line number: it is what [`mipiti-verify sites`](#sites--list-the-flagged-calls-as-exceptions-to-review) prints for the call, the digest of the outermost function around it (the whole statement where there is none), with the line that opens the class or block around that, and the call's place in it. So an entry stays right when code around the function moves, and matches nothing once the function itself is changed, when the call is to be reviewed again. It excepts one call: the same function written twice needs two entries. What an entry does not notice is a change elsewhere that alters what the call is given, such as in a caller or an import, which is what its reason has to answer for. A stale entry fails the run, and the allowlist content is inside the evidence hash, so editing it reopens review. An exception excepts a site the run examined, so the list cannot be longer than the sites in scope, and a run whose every flagged site is an exception — with nothing anywhere in the scope admitted by form — has decided nothing mechanically and is a refusal, as vacuous as a scope the declared sinks never occur in.
 
 `parameter_binding` is decided by what the structure was written with, because an element of a structure reaches the callee as surely as a value at the position does: a structure holding an interpolation, a name that is not a constant, a call or another structure is a violation, and so is one no element could be read from. Whether a callee treats such a value as data or as the statement it runs is a property of the callee, which this check does not read — the same boundary every other form stops at — so a sink that takes bound values in a later argument is declared by naming the statement position in `positions`, which leaves the data positions unguarded.
 

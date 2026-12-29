@@ -472,6 +472,15 @@ jobs:
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> sc_check.cfg
             expect_violation sc_check.cfg SinkCalls.tla "$p" "$m" || exit 1
           done
+          echo "--- TLC: ExceptionPlace (OnlyRead, MovedPasses) ---"
+          tlc -config ExceptionPlace.cfg ExceptionPlace.tla
+          for pair in by_line:OnlyRead by_line:MovedPasses by_callee:OnlyRead takes_all:OnlyRead \
+                      none:WitMoved none:WitTwice none:WitFailed; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' ExceptionPlace.cfg > ep_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> ep_check.cfg
+            expect_violation ep_check.cfg ExceptionPlace.tla "$p" "$m" || exit 1
+          done
         working-directory: formal
 
   audit-tlc:

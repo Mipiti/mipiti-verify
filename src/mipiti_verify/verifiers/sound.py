@@ -42,7 +42,8 @@ unexamined is a refusal and never a caveat on a pass: a file with no
 parser for its language, a link in the region a scope entry searches, a
 scope larger than the run can hold, and a forwarding chain that had not
 closed when the discovery budget ran out. An allowlist excepts a site the
-run flagged; it never excuses a part of the scope the run did not read,
+run flagged, named by the code it was reviewed in and never by a line
+number (``_Places``); it never excuses a part of the scope the run did not read,
 it is bounded by the sites the run examined, and a run whose every
 flagged site is an exception -- with no value anywhere in the scope
 admitted by form -- has decided nothing mechanically and is a refusal
@@ -78,6 +79,8 @@ from . import (
     resolve_scope_files,
     safe_regex_search,
 )
+from ..code_refs import SITE
+from ..file_access import digest_lines
 from ..languages import calls as C
 from ..languages.definitions import hash_of, language_of
 
@@ -322,6 +325,11 @@ class SiteRecord:
     declared: bool = True
     note: str = ""              # escape / construction wording
     category: str = "sink"      # sink | escape | construction | related
+    site: str = ""              # what an exception names it by (``_Places``)
+
+    def named_by(self, entry: dict) -> bool:
+        """Whether an exception is for this site."""
+        return (self.file, self.site) == (entry["file"], entry["site"]) and entry["callee"] in (self.callee, self.path)
 
     @property
     def flagged_args(self) -> list:
@@ -461,21 +469,18 @@ def _engine_params(params: dict, mode: str):
                     problems.append(f"allowlist[{i}] is not an object")
                     continue
                 file_ = str(entry.get("file") or "").strip().replace("\\", "/")
-                site = entry.get("site")
-                try:
-                    line = int(str(site).strip())
-                except (TypeError, ValueError):
-                    line = 0
+                site = str(entry.get("site") or "").strip()
                 callee = str(entry.get("callee") or "").strip().replace("::", ".").replace("->", ".")
                 reason = str(entry.get("reason") or "").strip()
                 reviewer = str(entry.get("reviewed_by") or "").strip()
-                if not file_ or line <= 0 or not callee:
-                    problems.append(f"allowlist[{i}] must name file, site (a line number) and callee")
+                if not file_ or not SITE.fullmatch(site) or not callee:
+                    problems.append(f"allowlist[{i}] must name file, site (what 'mipiti-verify sites' prints "
+                                    f"for the call, not a line number) and callee")
                     continue
                 if not reason or not reviewer:
-                    problems.append(f"allowlist[{i}] ({file_}:{line} {callee}) has no reason or no reviewed_by")
+                    problems.append(f"allowlist[{i}] ({file_} {callee}) has no reason or no reviewed_by")
                     continue
-                allowlist.append({"file": file_, "site": line, "callee": callee,
+                allowlist.append({"file": file_, "site": site, "callee": callee,
                                   "reason": reason, "reviewed_by": reviewer})
     wrappers_raw = params.get("wrappers")
     wrappers: list = []
@@ -489,6 +494,53 @@ def _engine_params(params: dict, mode: str):
     return EngineSpec(mode=mode, scope=[s.strip() for s in scope], sinks=sinks, safe_forms=safe_forms,
                       allowlist=allowlist, wrappers=wrappers, boundary_type=boundary_type,
                       constructors=constructors), ""
+
+
+# ---------------------------------------------------------------------------
+# What an exception names a site by
+# ---------------------------------------------------------------------------
+
+class _Places:
+    """The name an exception gives a site: the digest of the code it was
+    reviewed in, and where in that code the site starts and ends.
+
+    That code is the outermost function around the site, since any function
+    around it may bind a name the site reads, or the whole top-level
+    statement where no function is; and with it the first line of whatever is
+    around that (a class, a namespace, a condition), since the same text in
+    another class is another call. So an exception stays with its site wherever
+    the code is moved, and names nothing once that code is changed
+    (``formal/ExceptionPlace.tla``)."""
+
+    def _hold(self, content: str) -> None:
+        self.lines = content.split("\n")
+        self._digests: dict = {}
+
+    def _place(self, node) -> tuple:
+        """``(first row, last row, the rows that open what is around it)``."""
+        raise NotImplementedError
+
+    def _span(self, node) -> tuple:
+        """``(row, column, row, column)`` where a node starts and ends."""
+        raise NotImplementedError
+
+    def _site(self, node) -> str:
+        first, last, around = place = self._place(node)
+        if place not in self._digests:
+            self._digests[place] = digest_lines(
+                [*(self.lines[row] for row in around), "\0", *self.lines[first:last + 1]])
+        row, column, end_row, end_column = self._span(node)
+        return f"{self._digests[place]}@{row - first + 1}.{column}-{end_row - first + 1}.{end_column}"
+
+    def _is_excused(self, node, callee: str, path: str, excused: set) -> bool:
+        """Whether one of ``excused``, as ``(site, callee)``, is this call."""
+        named = [site for site, name in excused if name in (callee, path)]
+        return bool(named) and self._site(node) in named
+
+    def _record(self, node, kind: str, callee: str, path: str, **more) -> SiteRecord:
+        # What has no name of its own is still something an exception can name.
+        return SiteRecord(self.rel, self._span(node)[0] + 1, kind, callee or path or "(unnamed)", path,
+                          site=self._site(node), **more)
 
 
 # ---------------------------------------------------------------------------
@@ -540,18 +592,33 @@ def _py_is_literal(node) -> bool:
 _PY_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 
 
-class _PythonBackend:
+class _PythonBackend(_Places):
     parser = PARSER_AST
 
     def __init__(self, rel: str, content: str, features: frozenset) -> None:
         self.rel = rel
         self.features = features
+        # Rows as ``ast`` counts them, which ends one at a lone carriage return.
+        self._hold(content.replace("\r\n", "\n").replace("\r", "\n"))
         self.tree = ast.parse(content)
         self.parents: dict = {}
         for parent in ast.walk(self.tree):
             for child in ast.iter_child_nodes(parent):
                 self.parents[child] = parent
         self._index()
+
+    def _span(self, node) -> tuple:
+        return node.lineno - 1, node.col_offset, node.end_lineno - 1, node.end_col_offset
+
+    def _place(self, node) -> tuple:
+        chain = [node]
+        while not isinstance(self.parents[chain[-1]], ast.Module):
+            chain.append(self.parents[chain[-1]])
+        at = max((i for i, n in enumerate(chain) if isinstance(n, _PY_FUNCTIONS)), default=len(chain) - 1)
+        whole = chain[at]
+        first = min([whole.lineno, *(d.lineno for d in getattr(whole, "decorator_list", ()))]) - 1
+        opened = {n.lineno - 1 for n in chain[at + 1:] if hasattr(n, "lineno")}
+        return first, whole.end_lineno - 1, tuple(sorted(row for row in opened if row < first))
 
     def _index(self) -> None:
         """What every round over the scope asks of the file, read once."""
@@ -835,7 +902,7 @@ class _PythonBackend:
                 leaf, path = _py_leaf(node.func), _py_path(node.func)
                 spec = self._sink_of(node, sinks)
                 if spec is not None:
-                    site = SiteRecord(self.rel, node.lineno, spec.kind, leaf, path, declared=spec.declared)
+                    site = self._record(node, spec.kind, leaf, path, declared=spec.declared)
                     for (index, name, expr), guarded in self._guarded_arguments(spec, node):
                         if name == _UNPACKED_KEYWORDS:
                             form = C.Form(C.FORM_VIOLATION, "unpacked keyword arguments", "")
@@ -847,7 +914,7 @@ class _PythonBackend:
                     if isinstance(node.func, ast.Attribute) and not isinstance(node.func.value, ast.Name):
                         report.receiver_unknown += 1
                 elif boundary and (leaf in boundary.get("constructors", set()) or path in boundary.get("constructors", set())):
-                    site = SiteRecord(self.rel, node.lineno, C.KIND_CONSTRUCTOR, leaf, path,
+                    site = self._record(node, C.KIND_CONSTRUCTOR, leaf, path,
                                       category="construction", note=f"construction of {boundary['type']}")
                     for index, name, expr in self._arguments(node):
                         form = self._classify(expr, {})
@@ -867,7 +934,7 @@ class _PythonBackend:
                     spec = _match_sink(sinks, leaf, path, (C.KIND_ASSIGN,))
                     if spec is None:
                         continue
-                    site = SiteRecord(self.rel, node.lineno, C.KIND_ASSIGN, leaf, path, declared=spec.declared)
+                    site = self._record(node, C.KIND_ASSIGN, leaf, path, declared=spec.declared)
                     form = self._classify(value, boundary)
                     site.args.append(ArgRecord(0, "", spec.guards(0, ""), form.form, form.reason,
                                                form.boundary, aggregate=form.aggregate, elements=form.elements))
@@ -897,8 +964,8 @@ class _PythonBackend:
                     continue        # a class or a module, read for a member of its own
                 if isinstance(node, ast.Attribute) and isinstance(parent, ast.Call) and parent.func is node:
                     continue
-                report.escapes.append(SiteRecord(
-                    self.rel, node.lineno, "escape", _py_leaf(node), _py_path(node), category="escape",
+                report.escapes.append(self._record(
+                    node, "escape", _py_leaf(node), _py_path(node), category="escape",
                     note="sink escapes as a value",
                     args=[ArgRecord(0, "", True, C.FORM_VIOLATION, "sink escapes as a value")]))
             if leaves:
@@ -940,7 +1007,7 @@ class _PythonBackend:
                 receiver = path.rsplit(".", 1)[0] if "." in path else ""
                 if receiver and any(receiver == r or receiver.endswith("." + r) or r.endswith("." + receiver)
                                     for r in receivers):
-                    out.append(SiteRecord(self.rel, node.lineno, C.KIND_CALL, leaf, path, category="related",
+                    out.append(self._record(node, C.KIND_CALL, leaf, path, category="related",
                                           note="call into a sink's receiver (undeclared)"))
         return out
 
@@ -966,8 +1033,8 @@ class _PythonBackend:
             if target is None or not _py_is_literal(target[2]):
                 form = self._classify(target[2], {}) if target is not None else C.Form(C.FORM_VIOLATION, "no argument", "")
                 if form.form not in (C.FORM_LITERAL, C.FORM_NAMED_CONSTANT):
-                    report.escapes.append(SiteRecord(
-                        self.rel, node.lineno, "escape", leaf, path, category="escape",
+                    report.escapes.append(self._record(
+                        node, "escape", leaf, path, category="escape",
                         note=f"{path or leaf} with a non-literal name ({form.reason})",
                         args=[ArgRecord(index, "", True, C.FORM_VIOLATION, form.reason)]))
             return
@@ -977,14 +1044,14 @@ class _PythonBackend:
                 first = node.args[0] if node.args else None
                 form = self._classify(first, {}) if first is not None else C.Form(C.FORM_VIOLATION, "no command", "")
                 if form.form not in (C.FORM_LITERAL, C.FORM_NAMED_CONSTANT, C.FORM_LITERAL_CONCAT):
-                    report.escapes.append(SiteRecord(
-                        self.rel, node.lineno, "escape", leaf, path, category="escape",
+                    report.escapes.append(self._record(
+                        node, "escape", leaf, path, category="escape",
                         note=f"{path or leaf} with shell=True and a non-literal command ({form.reason})",
                         args=[ArgRecord(0, "", True, C.FORM_VIOLATION, form.reason)]))
 
     def wrappers(self, sinks: dict, excused: set) -> dict:
         """Functions that forward a parameter into a guarded position of a
-        sink at a site a reviewed exception excuses, as ``(line, callee)``:
+        sink at a site a reviewed exception excuses, as ``(site, callee)``:
         each is a sink itself, every position guarded. A site no exception
         excuses fails the run where it is, whatever its callers pass."""
         if FEATURE_WRAPPERS in self.features or not excused:
@@ -995,7 +1062,7 @@ class _PythonBackend:
             if function in sinks or function in found:
                 continue
             for inner in calls:
-                if not {(inner.lineno, _py_leaf(inner.func)), (inner.lineno, _py_path(inner.func))} & excused:
+                if not self._is_excused(inner, _py_leaf(inner.func), _py_path(inner.func), excused):
                     continue
                 spec = self._sink_of(inner, sinks) if _py_leaf(inner.func) in leaves else None
                 if spec is None:
@@ -1124,7 +1191,7 @@ class _PythonBackend:
         return isinstance(parent, (ast.Compare, ast.FormattedValue, ast.Expr))
 
     def _flag(self, report: FileReport, node, leaf: str, path: str, note: str) -> None:
-        report.escapes.append(SiteRecord(self.rel, node.lineno, "escape", leaf, path, category="escape", note=note,
+        report.escapes.append(self._record(node, "escape", leaf, path, category="escape", note=note,
                                          args=[ArgRecord(0, "", True, C.FORM_VIOLATION, note)]))
 
 
@@ -1132,11 +1199,13 @@ class _PythonBackend:
 # tree-sitter backend
 # ---------------------------------------------------------------------------
 
-class _TreeSitterBackend:
+class _TreeSitterBackend(_Places):
     parser = PARSER_TREE_SITTER
 
-    def __init__(self, rel: str, language: str, root, table: C.CallTable, features: frozenset) -> None:
+    def __init__(self, rel: str, language: str, content: str, root, table: C.CallTable, features: frozenset) -> None:
         self.rel = rel
+        self._hold(content)
+        self.functions = C.function_types(language)
         self.language = language
         self.root = root
         self.table = table
@@ -1145,6 +1214,24 @@ class _TreeSitterBackend:
         self.counts = C.binding_counts(root, table)
         self.renamings: Optional[list] = None
         self.lookups: dict = {}
+
+    def _span(self, node) -> tuple:
+        return (*node.start_point, *node.end_point)
+
+    def _place(self, node) -> tuple:
+        chain = [node]
+        while chain[-1].parent is not None and chain[-1].parent.id != self.root.id:
+            chain.append(chain[-1].parent)
+        at = max((i for i, n in enumerate(chain) if n.type in self.functions), default=len(chain) - 1)
+        first, last = chain[at].start_point[0], chain[at].end_point[0]
+        # The body of a class, or the part of a package that holds its members,
+        # may start at the first of them, which opens nothing.
+        opened = set()
+        for n in chain[at + 1:]:
+            body = C.field(n.parent, "body") if n.parent is not None else None
+            if not (body is not None and body.id == n.id or n.type.endswith("_part")):
+                opened.add(n.start_point[0])
+        return first, last, tuple(sorted(row for row in opened if row < first))
 
     def aliases(self, leaves: set) -> dict:
         if FEATURE_ALIASES in self.features:
@@ -1213,7 +1300,7 @@ class _TreeSitterBackend:
                     (C.KIND_MACRO,) if nt in t.macros else (C.KIND_CALL, C.KIND_CONSTRUCTOR, C.KIND_MACRO)
                 spec = _match_sink(sinks, leaf, path, kinds, t.folds)
                 if spec is not None:
-                    site = SiteRecord(self.rel, C.line_of(node), spec.kind, leaf, path, declared=spec.declared)
+                    site = self._record(node, spec.kind, leaf, path, declared=spec.declared)
                     for arg, guarded in self._guarded_arguments(spec, C.arguments_of(node, t)):
                         form = self._argument_form(arg, boundary)
                         site.args.append(ArgRecord(arg.index, arg.name, guarded, form.form, form.reason,
@@ -1225,7 +1312,7 @@ class _TreeSitterBackend:
                         report.receiver_unknown += 1
                     continue
                 if boundary and (leaf in boundary.get("constructors", set()) or path in boundary.get("constructors", set())):
-                    site = SiteRecord(self.rel, C.line_of(node), C.KIND_CONSTRUCTOR, leaf, path,
+                    site = self._record(node, C.KIND_CONSTRUCTOR, leaf, path,
                                       category="construction", note=f"construction of {boundary['type']}")
                     for arg in C.arguments_of(node, t):
                         form = self._argument_form(arg, {})
@@ -1246,7 +1333,7 @@ class _TreeSitterBackend:
                     spec = _match_sink(sinks, leaf, path, (C.KIND_ASSIGN,), t.folds)
                     if spec is None:
                         continue
-                    site = SiteRecord(self.rel, C.line_of(node), C.KIND_ASSIGN, leaf, path, declared=spec.declared)
+                    site = self._record(node, C.KIND_ASSIGN, leaf, path, declared=spec.declared)
                     for index, value in enumerate(values):
                         form = C.classify_value(value, t, self.constants, boundary)
                         site.args.append(ArgRecord(index, "", spec.guards(index, ""), form.form, form.reason,
@@ -1261,7 +1348,7 @@ class _TreeSitterBackend:
                 spec = _match_sink(sinks, leaf, path, (C.KIND_INSTANTIATE,), t.folds)
                 if spec is None:
                     continue
-                site = SiteRecord(self.rel, C.line_of(node), C.KIND_INSTANTIATE, leaf, path, declared=spec.declared)
+                site = self._record(node, C.KIND_INSTANTIATE, leaf, path, declared=spec.declared)
                 for arg, guarded in self._guarded_arguments(spec, args):
                     form = self._argument_form(arg, boundary)
                     site.args.append(ArgRecord(arg.index, arg.name, guarded, form.form, form.reason,
@@ -1273,8 +1360,8 @@ class _TreeSitterBackend:
                 body_text = C.text(body) if body is not None else ""
                 for leaf in sorted(leaves):
                     if safe_regex_search(rf"\b{re2.escape(leaf)}\b", body_text):
-                        report.escapes.append(SiteRecord(
-                            self.rel, C.line_of(node), "escape", leaf, C.text(name).strip() if name else "",
+                        report.escapes.append(self._record(
+                            node, "escape", leaf, C.text(name).strip() if name else "",
                             category="escape", note=f"macro body names sink '{leaf}'",
                             args=[ArgRecord(0, "", True, C.FORM_VIOLATION, f"macro body names sink '{leaf}'")]))
                         break
@@ -1311,8 +1398,8 @@ class _TreeSitterBackend:
     def _escape(self, node, callee, leaf: str, path: str, report: FileReport) -> None:
         t = self.table
         if callee is not None and callee.type in t.variable_callee:
-            report.escapes.append(SiteRecord(
-                self.rel, C.line_of(node), "escape", leaf, path, category="escape",
+            report.escapes.append(self._record(
+                node, "escape", leaf, path, category="escape",
                 note="call through a variable (dynamic dispatch)",
                 args=[ArgRecord(0, "", True, C.FORM_VIOLATION, "call through a variable")]))
             return
@@ -1331,8 +1418,8 @@ class _TreeSitterBackend:
         else:
             form = self._argument_form(target, {})
         if form.form not in (C.FORM_LITERAL, C.FORM_NAMED_CONSTANT):
-            report.escapes.append(SiteRecord(
-                self.rel, C.line_of(node), "escape", leaf, path, category="escape",
+            report.escapes.append(self._record(
+                node, "escape", leaf, path, category="escape",
                 note=f"{path or leaf} with a non-literal argument ({form.reason})",
                 args=[ArgRecord(index, "", True, C.FORM_VIOLATION, form.reason)]))
 
@@ -1389,8 +1476,8 @@ class _TreeSitterBackend:
                 pair = C.assignment_of(parent, t)
                 if pair is not None and pair[0].id == n.id:
                     continue
-            report.escapes.append(SiteRecord(
-                self.rel, C.line_of(n), "escape", name, name, category="escape",
+            report.escapes.append(self._record(
+                n, "escape", name, name, category="escape",
                 note="sink escapes as a value",
                 args=[ArgRecord(0, "", True, C.FORM_VIOLATION, "sink escapes as a value")]))
 
@@ -1414,7 +1501,7 @@ class _TreeSitterBackend:
             self._flag(report, n, C.text(n), "a name is written with a letter's code")
 
     def _flag(self, report: FileReport, node, leaf: str, note: str) -> None:
-        report.escapes.append(SiteRecord(self.rel, C.line_of(node), "escape", leaf, leaf, category="escape", note=note,
+        report.escapes.append(self._record(node, "escape", leaf, leaf, category="escape", note=note,
                                          args=[ArgRecord(0, "", True, C.FORM_VIOLATION, note)]))
 
     def _related(self, sinks: dict) -> list:
@@ -1432,7 +1519,7 @@ class _TreeSitterBackend:
                     continue
                 receiver = path.rsplit(".", 1)[0]
                 if any(receiver == r or receiver.endswith("." + r) or r.endswith("." + receiver) for r in receivers):
-                    out.append(SiteRecord(self.rel, C.line_of(node), C.KIND_CALL, leaf, path, category="related",
+                    out.append(self._record(node, C.KIND_CALL, leaf, path, category="related",
                                           note="call into a sink's receiver (undeclared)"))
         return out
 
@@ -1442,33 +1529,35 @@ class _TreeSitterBackend:
         if FEATURE_WRAPPERS in self.features or not excused:
             return {}
         t = self.table
-        lines = {line for line, _callee in excused}
         found: dict = {}
         for node, name, params in C.definition_nodes(self.root, self.language):
             if not name or not params or name in sinks:
                 continue
             for inner in C.walk(node):
-                if inner.id == node.id or C.line_of(inner) not in lines:
+                if inner.id == node.id:
                     continue
+
+                def excepted(leaf: str, path: str, kinds: tuple):
+                    return _match_sink(sinks, leaf, path, kinds, t.folds) \
+                        if self._is_excused(inner, leaf, path, excused) else None
+
                 spec = None
                 args: list = []
                 if inner.type in t.calls or inner.type in t.constructors or inner.type in t.macros:
                     callee = C.callee_of(inner, t)
-                    spec = _match_sink(sinks, C.leaf_name(callee, t), C.called_path(inner, callee, t),
-                                       (C.KIND_CALL, C.KIND_CONSTRUCTOR, C.KIND_MACRO), t.folds)
+                    spec = excepted(C.leaf_name(callee, t), C.called_path(inner, callee, t),
+                                    (C.KIND_CALL, C.KIND_CONSTRUCTOR, C.KIND_MACRO))
                     args = C.arguments_of(inner, t) if spec else []
                 elif inner.type in t.assignments and FEATURE_ASSIGN_SINKS not in self.features:
                     pair = C.assignment_of(inner, t)
                     if pair is not None:
-                        spec = next((s for target in C.stored_targets(pair[0]) for s in [_match_sink(
-                            sinks, C.leaf_name(target, t), C.path_name(target, t),
-                            (C.KIND_ASSIGN,), t.folds)] if s is not None), None)
+                        spec = next((s for target in C.stored_targets(pair[0]) for s in [excepted(
+                            C.leaf_name(target, t), C.path_name(target, t), (C.KIND_ASSIGN,))] if s is not None), None)
                         args = [C.Argument(i, "", v) for i, v in enumerate(pair[1])] if spec else []
                 elif inner.type in t.instantiations:
                     pair = C.instantiation_of(inner, t)
                     if pair is not None:
-                        spec = _match_sink(sinks, C.leaf_name(pair[0], t), C.path_name(pair[0], t),
-                                           (C.KIND_INSTANTIATE,), t.folds)
+                        spec = excepted(C.leaf_name(pair[0], t), C.path_name(pair[0], t), (C.KIND_INSTANTIATE,))
                         args = pair[1] if spec else []
                 if spec is None:
                     continue
@@ -1542,7 +1631,7 @@ def _parse_backend(rel: str, language: str, content: str, features: frozenset):
         except Exception as e:  # noqa: BLE001 - a parser crash is "unparsed"
             return None, f"unparsed: {rel} ({type(e).__name__})"
         if not tree.root_node.has_error:
-            return _TreeSitterBackend(rel, language, tree.root_node, C.table_for(grammar) or table, features), ""
+            return _TreeSitterBackend(rel, language, content, tree.root_node, C.table_for(grammar) or table, features), ""
     if tried:
         return None, f"unparsed: {rel} (the {language} grammar reports syntax errors)"
     return None, (
@@ -1602,7 +1691,7 @@ def _signed_notes(project_root: Path, spec: EngineSpec) -> dict:
             if kind != KIND_ALLOWLIST_REVIEW:
                 continue
             covered = {
-                (str(t.get("file") or ""), int(t.get("site") or 0), str(t.get("callee") or ""))
+                (str(t.get("file") or ""), str(t.get("site") or ""), str(t.get("callee") or ""))
                 for t in (predicate.get("tests") or []) if isinstance(t, dict)
             }
             if wanted <= covered:
@@ -1843,21 +1932,26 @@ class SinkEngine:
                     flagged.append(site)
         stale: list = []
         allowlisted_sites = 0
+        taken: set = set()
         for entry in spec.allowlist:
             if entry["file"] not in scope_files:
-                stale.append(f"{entry['file']}:{entry['site']} {entry['callee']} (file not in scope)")
+                stale.append(f"{entry['file']} {entry['callee']} (file not in scope)")
                 continue
-            matched = False
-            for site in flagged:
-                if site.file == entry["file"] and site.line == entry["site"] and \
-                        entry["callee"] in (site.callee, site.path):
-                    for a in site.args:
-                        if a.guarded and a.form in (C.FORM_VIOLATION, C.FORM_UNCLASSIFIABLE) and not a.allowlisted:
-                            a.allowlisted = f"{entry['reason']} (reviewed by {entry['reviewed_by']})"
-                    matched = True
+            # The same code written twice is two calls, which one name fits:
+            # an entry excepts the first of them no entry before it took.
+            named = [s for s in flagged if s.named_by(entry) and (s.file, s.line, s.site) not in taken]
+            if named:
+                first = min(s.line for s in named)
+                taken.add((entry["file"], first, entry["site"]))
+                for site in named:
+                    if site.line != first:
+                        continue
+                    for a in site.flagged_args:
+                        a.allowlisted = f"{entry['reason']} (reviewed by {entry['reviewed_by']})"
                     allowlisted_sites += 1
-            if not matched:
-                stale.append(f"{entry['file']}:{entry['site']} {entry['callee']} (matches no flagged site)")
+            else:
+                stale.append(f"{entry['file']} {entry['callee']} (matches no flagged site: the call, or the "
+                             f"function it stands in, is not as it was reviewed)")
 
         # Counts.
         violations: list = []
@@ -2037,6 +2131,23 @@ class SinkEngine:
         return _within_details_bound("\n".join(lines + listing))
 
 
+def open_sites(report: EngineReport) -> list:
+    """``(the entry that would except it, its line, why it is flagged)`` for
+    every site that fails the run, in the order of the code. The entry's
+    reason and reviewer are left empty, and an entry without them is refused:
+    they are what the review adds."""
+    out: dict = {}
+    for fr in report.files:
+        for site in sorted([*fr.sites, *fr.escapes, *fr.constructions], key=lambda s: s.line):
+            why = [a.reason for a in site.flagged_args if not a.allowlisted]
+            if site.category == "related" or not why:
+                continue
+            named = {"file": site.file, "site": site.site, "callee": site.path or site.callee,
+                     "reason": "", "reviewed_by": ""}
+            out.setdefault((site.file, site.line, site.site), (named, site.line, site.note or why[0]))
+    return list(out.values())
+
+
 def flagged_sites(report: EngineReport) -> set:
     """``{"<file>:<line>"}`` for every site the run counts against the
     witness: a guarded argument of an unsafe or unreadable form, an escape,
@@ -2140,7 +2251,9 @@ def render_inventory(report: EngineReport, *, limit_chars: int = 14000) -> str:
         lines.append("")
         lines.append("allowlisted sites and their reviewed reasons:")
         for e in spec.allowlist:
-            lines.append(f"  {e['file']}:{e['site']} {e['callee']}: {e['reason']} (reviewed by {e['reviewed_by']})")
+            at = sorted({s.line for s in [*sites, *escapes, *constructions] if s.named_by(e)})
+            lines.append(f"  {e['file']}:{','.join(map(str, at)) or '(no site)'} {e['callee']}: "
+                         f"{e['reason']} (reviewed by {e['reviewed_by']})")
     text = "\n".join(lines)
     if len(text) > limit_chars:
         text = text[:limit_chars] + "\n... (inventory truncated; the counts below cover the whole scope)"

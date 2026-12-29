@@ -932,6 +932,19 @@ def instantiation_of(node, table: CallTable):
 _CONSTRUCTOR_NAMES = frozenset({"constructor", "__construct", "initialize"})
 
 
+#: A function written as a value, under each name a grammar has for one.
+_FUNCTION_VALUES = frozenset({"lambda_literal", "lambda_expression", "func_literal", "closure_expression"})
+
+
+def function_types(language: str) -> frozenset:
+    """The node types of a function of any sort."""
+    grammar = _TS_GRAMMARS.get(language)
+    if grammar is None:
+        return frozenset()
+    kinds = grammar.functions | grammar.methods | grammar.value_functions | _FUNCTION_VALUES | {"init_declaration"}
+    return kinds | {"class_constructor_declaration"} if language in ("verilog", "systemverilog") else kinds
+
+
 def definition_nodes(root, language: str) -> Iterator:
     """Every function / task / procedure definition node in a tree, with
     the name it declares and its parameter names (over-approximate: every
@@ -942,17 +955,12 @@ def definition_nodes(root, language: str) -> Iterator:
     table = _TS_TABLES.get(language)
     if grammar is None or table is None:
         return
-    kinds = set(grammar.functions) | set(grammar.methods)
-    if language in ("verilog", "systemverilog"):
-        kinds.add("class_constructor_declaration")
-    kinds |= set(grammar.value_functions) | {"lambda_literal", "lambda_expression", "func_literal",
-                                             "closure_expression", "init_declaration"}
+    kinds = function_types(language)
     for node in walk(root):
         if node.type not in kinds:
             continue
         holder = node.parent
-        if node.type not in grammar.value_functions and node.type not in (
-                "lambda_literal", "lambda_expression", "func_literal", "closure_expression"):
+        if node.type not in grammar.value_functions and node.type not in _FUNCTION_VALUES:
             name = _node_name(node, language)
             if name in _CONSTRUCTOR_NAMES or node.type == "init_declaration":
                 # Called by constructing its class, so known by the class's name.

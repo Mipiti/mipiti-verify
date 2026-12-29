@@ -36,6 +36,8 @@ from mipiti_verify.verifiers import (
     resolve_scope_files,
 )
 
+from ._exceptions import NOWHERE, at_lines
+
 SAFE_SQL = "SELECT * FROM users WHERE id = ?"
 
 
@@ -262,7 +264,8 @@ class TestScope:
                     "reason": "every caller is judged", "reviewed_by": "a.reviewer"}
                    for n, line in enumerate(lines, 1) if line.startswith("    ")]
         excused[0]["callee"] = "execute"
-        result = get_verifier("sink_default_deny").verify(_params(allowlist=excused), project)
+        result = get_verifier("sink_default_deny").verify(
+            at_lines(project, _params(allowlist=excused)), project)
         assert not result.passed
         assert "did not close over this scope" in result.details, result.details
 
@@ -283,8 +286,10 @@ class TestParams:
         ({"sinks": [{"callee": "x", "kind": "invented"}]}, "is not one of"),
         ({"safe_forms": []}, "'safe_forms' must be a non-empty subset"),
         ({"safe_forms": ["anything_goes"]}, "outside the vocabulary"),
-        ({"allowlist": [{"file": "a.py", "site": "1", "callee": "execute"}]},
+        ({"allowlist": [{"file": "a.py", "site": NOWHERE, "callee": "execute"}]},
          "has no reason or no reviewed_by"),
+        ({"allowlist": [{"file": "a.py", "site": "42", "callee": "execute", "reason": "r",
+                         "reviewed_by": "a.reviewer"}]}, "not a line number"),
         ({"allowlist": [{"file": "", "site": "0", "callee": ""}]},
          "must name file, site"),
         ({"wrappers": [{"callee": "x"}]}, "'wrappers' must be a list of callee names"),
@@ -363,7 +368,7 @@ class TestEvidenceHash:
     def test_editing_the_allowlist_changes_the_hash(self, project):
         before = self._hash(project)
         after = self._hash(project, allowlist=[
-            {"file": "src/db.py", "site": "2", "callee": "execute",
+            {"file": "src/db.py", "site": NOWHERE, "callee": "execute",
              "reason": "reviewed", "reviewed_by": "a.reviewer"}])
         assert after != before
 
@@ -420,12 +425,12 @@ class TestUnreadableSites:
 
         _write(project, "src/app.go",
                'package a\n\nfunc Run(db *DB) {\n\tdb.execute("SELECT 1")\n}\n')
+        params = at_lines(project, _params(scope=["src/app.go"], allowlist=[
+            {"file": "src/app.go", "site": "4", "callee": "execute",
+             "reason": "read by hand in review", "reviewed_by": "a.reviewer"}]))
+        assert params["allowlist"][0]["site"] != NOWHERE
         monkeypatch.setattr(D, "_get_parser", lambda language: None)
-        result = get_verifier("sink_default_deny").verify(
-            _params(scope=["src/app.go"], allowlist=[
-                {"file": "src/app.go", "site": "4", "callee": "execute",
-                 "reason": "read by hand in review", "reviewed_by": "a.reviewer"}]),
-            project)
+        result = get_verifier("sink_default_deny").verify(params, project)
         assert not result.passed, result.details
 
     def test_a_refusal_names_no_absolute_path(self, project):
@@ -472,7 +477,7 @@ class TestUnreadableSites:
     def test_a_stale_exception_fails_the_run(self, project):
         result = get_verifier("sink_default_deny").verify(
             _params(allowlist=[
-                {"file": "src/db.py", "site": "99", "callee": "execute",
+                {"file": "src/db.py", "site": NOWHERE, "callee": "execute",
                  "reason": "reviewed", "reviewed_by": "a.reviewer"}]),
             project)
         assert not result.passed and "matches no flagged site" in result.details
@@ -616,7 +621,7 @@ class TestReviewExceptions:
                "def one(conn, u):\n    conn.execute(\"SELECT \" + u)\n\n\n"
                "def two(conn, u):\n    conn.execute(\"SELECT \" + u)\n")
         result = get_verifier("sink_default_deny").verify(
-            _params(allowlist=[self._entry(2), self._entry(6)]), project)
+            at_lines(project, _params(allowlist=[self._entry(2), self._entry(6)])), project)
         assert not result.passed, result.details
         assert "establishes nothing over this scope" in result.details
         assert result.facts["allowlisted"] == 2 and result.facts["safe_by_form"] == {}
@@ -626,14 +631,15 @@ class TestReviewExceptions:
                "def one(conn, u):\n    conn.execute(\"SELECT \" + u)\n\n\n"
                f"def two(conn):\n    conn.execute({SAFE_SQL!r})\n")
         result = get_verifier("sink_default_deny").verify(
-            _params(allowlist=[self._entry(2)]), project)
+            at_lines(project, _params(allowlist=[self._entry(2)])), project)
         assert result.passed, result.details
         assert result.facts["allowlisted"] == 1
 
     def test_more_exceptions_than_sites_examined_is_refused(self, project):
         _write(project, "src/db.py", "def one(conn, u):\n    conn.execute(\"SELECT \" + u)\n")
         result = get_verifier("sink_default_deny").verify(
-            _params(allowlist=[self._entry(2), self._entry(2, callee="conn.execute")]), project)
+            at_lines(project, _params(
+                allowlist=[self._entry(2), self._entry(2, callee="conn.execute")])), project)
         assert not result.passed, result.details
         assert "cannot be longer than the sites in scope" in result.details
 
@@ -830,9 +836,10 @@ class TestSignedResiduals:
         _write(project, "src/db.py",
                "def go(conn, name):\n    conn.execute(name)\n\n\n"
                f"def fixed(conn):\n    conn.execute({SAFE_SQL!r})\n")
-        entry = {"file": "src/db.py", "site": "2", "callee": "execute",
-                 "reason": "the caller passes a value from a closed enum",
-                 "reviewed_by": "a.reviewer"}
+        entry, = at_lines(project, _params(allowlist=[
+            {"file": "src/db.py", "site": "2", "callee": "execute",
+             "reason": "the caller passes a value from a closed enum",
+             "reviewed_by": "a.reviewer"}]))["allowlist"]
         (project / "allowlist.json").write_text(json.dumps([entry]), encoding="utf-8")
         out = CliRunner().invoke(main, [
             "attest-allowlist-review", "--allowlist", str(project / "allowlist.json"),
@@ -844,14 +851,15 @@ class TestSignedResiduals:
         assert result.passed, result.details
         assert "an allowlist review statement" in result.details
 
-    def test_an_entry_with_no_reviewer_is_refused(self, project):
+    @pytest.mark.parametrize("over", [{"site": NOWHERE}, {"site": "2", "reviewed_by": "a.reviewer"}])
+    def test_an_entry_with_no_reviewer_or_naming_a_line_is_refused(self, project, over):
         from click.testing import CliRunner
 
         from mipiti_verify.cli import main
 
         (project / "allowlist.json").write_text(
-            json.dumps([{"file": "src/db.py", "site": "2", "callee": "execute",
-                         "reason": "reviewed"}]), encoding="utf-8")
+            json.dumps([{"file": "src/db.py", "callee": "execute",
+                         "reason": "reviewed", **over}]), encoding="utf-8")
         out = CliRunner().invoke(main, [
             "attest-allowlist-review", "--allowlist", str(project / "allowlist.json"),
             "--project-root", str(project), "--commit", "e" * 40,
@@ -943,7 +951,7 @@ class TestEnumerationCountsOnTheRow:
         entry = {"file": "src/db.py", "site": "2", "callee": "execute",
                  "reason": "the caller passes a value from a closed enum",
                  "reviewed_by": "a.reviewer"}
-        row = _sound_row(project, _params(allowlist=[entry]))
+        row = _sound_row(project, at_lines(project, _params(allowlist=[entry])))
         assert row["result"] == "pass"
         assert row["sites"] == 2 and row["allowlisted"] == 1
 

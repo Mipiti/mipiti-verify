@@ -1322,6 +1322,7 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
     from pathlib import Path as _Path
 
     from .attestation import build_statement
+    from .code_refs import SITE
 
     root = _Path(project_root).resolve()
     resolved_commit = _resolved_commit(commit, root)
@@ -1343,17 +1344,14 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
         callee = str(item.get("callee") or "").strip()
         reason = str(item.get("reason") or "").strip()
         reviewer = str(item.get("reviewed_by") or "").strip()
-        try:
-            site = int(str(item.get("site") or "").strip())
-        except (TypeError, ValueError):
-            site = 0
-        if not (file_ and callee and reason and reviewer and site > 0):
+        site = str(item.get("site") or "").strip()
+        if not (file_ and callee and reason and reviewer and SITE.fullmatch(site)):
             click.echo(
-                f"Error: allowlist[{i}] must name file, site (a line number), callee, "
-                f"reason and reviewed_by.", err=True)
+                f"Error: allowlist[{i}] must name file, site (what 'mipiti-verify sites' prints "
+                f"for the call, not a line number), callee, reason and reviewed_by.", err=True)
             raise SystemExit(1)
         entries.append({
-            "name": f"{file_}:{site} {callee}",
+            "name": f"{file_} {callee} {site}",
             "file": file_, "site": site, "callee": callee,
             "reason": reason, "reviewed_by": reviewer, "status": "passed",
         })
@@ -1935,6 +1933,49 @@ def verify(
 
     if not result.passed:
         sys.exit(1)
+
+
+@main.command()
+@click.argument("assertion_file", type=click.Path(exists=True, dir_okay=False))
+@click.option("--project-root", type=click.Path(exists=True), default=".", help="Project root directory")
+@scope_limit_options
+def sites(assertion_file: str, project_root: str) -> None:
+    """List the sites that fail a sound witness, as exceptions to review.
+
+    ASSERTION_FILE is a JSON file holding one sink_default_deny or
+    typed_boundary assertion, with its paths written out. Prints a JSON array
+    of allowlist entries, one for each site its check flags that no entry
+    excepts, and on standard error where each stands and why it is flagged.
+    Runs here alone: no API key is needed and nothing is sent.
+
+    An entry comes without a reason and a reviewer, and is refused until it
+    has both. Its ``site`` is the digest of the function the call stands in
+    and the call's place in it: it stays right wherever that function moves,
+    and names nothing once the function is changed, when the call is to be
+    reviewed again.
+    """
+    from pathlib import Path
+
+    from .verifiers.sound import SCOPE_TYPES, open_sites, run_engine
+
+    try:
+        held = json.loads(Path(assertion_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise click.ClickException(f"could not read the assertion: {e}")
+    if isinstance(held, list) and len(held) == 1:
+        held = held[0]
+    if not isinstance(held, dict) or held.get("type") not in SCOPE_TYPES or not isinstance(held.get("params"), dict):
+        raise click.ClickException(f"the file must hold one assertion of type {' or '.join(sorted(SCOPE_TYPES))}")
+    report = run_engine(held["params"], Path(project_root).resolve(), held["type"])
+    if not report.files:
+        raise click.ClickException("; ".join(report.problems))
+    found = open_sites(report)
+    for entry, line, why in found:
+        click.echo(f"{entry['file']}:{line} {entry['callee']}: {why}", err=True)
+    if report.facts["stale_allowlist"]:
+        click.echo(f"{report.facts['stale_allowlist']} entry(ies) of the allowlist match no site as the code "
+                   "stands; take them out.", err=True)
+    click.echo(json.dumps([entry for entry, _line, _why in found], indent=2, ensure_ascii=False))
 
 
 @main.command()

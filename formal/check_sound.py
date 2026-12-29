@@ -703,10 +703,25 @@ def _materialise(files: dict) -> Path:
     return root
 
 
+def _at_lines(root: Path, params: dict, mode: str) -> dict:
+    """The params with each exception, which a case writes by the line of its
+    call, naming the call the way the engine reads one. A line that holds no
+    such call names nothing."""
+    entries = params.get("allowlist")
+    if not entries:
+        return params
+    looked = {**params, "sinks": [*params["sinks"], *(_sink(e["callee"]) for e in entries)], "allowlist": []}
+    found = [s for f in SinkEngine(root, _engine_params(looked, mode)[0]).run().files
+             for s in (*f.sites, *f.escapes, *f.constructions)]
+    return {**params, "allowlist": [{**e, "site": next(
+        (s.site for s in found if s.file == e["file"] and s.line == int(e["site"])
+         and e["callee"] in (s.callee, s.path)), "0" * 64 + "@1.0-1.1")} for e in entries]}
+
+
 def _run(case: Case, features: frozenset):
     root = _materialise(case.files)
     try:
-        spec, problem = _engine_params(case.params, case.mode)
+        spec, problem = _engine_params(_at_lines(root, case.params, case.mode), case.mode)
         if spec is None:
             return None, problem
         report = SinkEngine(root, spec, features=features).run()

@@ -104,6 +104,15 @@ def test_a_citation_is_one_token():
             KEYS.seal_cite(bad)
 
 
+SITE = "cd" * 32 + "@7.1-9.4"
+
+
+@pytest.mark.parametrize("site", ["42", "0", 42, SITE[:64], SITE + " x", SITE.upper(), SITE.replace("@7", "@0")])
+def test_an_exception_that_does_not_name_a_call_by_its_code_is_refused(site):
+    with pytest.raises(RefError, match="not a line number"):
+        KEYS.seal_params("typed_boundary", {"allowlist": [{"file": "a.py", "site": site}]})
+
+
 #: One assertion per shape a parameter can name a place in, and what must not
 #: be readable once sealed.
 PARAMS = [
@@ -120,9 +129,9 @@ PARAMS = [
     ("import_present", {"file": "web/a.ts", "module": "../lib/session"}, ["web", "session"]),
     ("import_present", {"file": "web/a.ts", "module": " ./lib/session"}, ["web", "session"]),
     ("sink_default_deny", {"scope": ["src/db/**/*.py", "src/q.py"], "sinks": [{"callee": "run"}],
-                           "allowlist": [{"file": "src/db/admin.py", "site": "42",
+                           "allowlist": [{"file": "src/db/admin.py", "site": SITE,
                                           "callee": "run", "reason": "fixed",
-                                          "reviewed_by": "a"}]}, ["src", "admin", "42"]),
+                                          "reviewed_by": "a"}]}, ["src", "admin", SITE[:64]]),
     ("sink_default_deny", {"scope": "src"}, ["src"]),
     # The whole repository.
     ("sink_default_deny", {"scope": ["."]}, []),
@@ -140,7 +149,7 @@ def test_a_scope_over_the_whole_repository_is_one_reference(written):
     ("sink_default_deny", {"scope": ["src", ""]}), ("sink_default_deny", {"scope": [" "]}),
     ("file_exists", {"file": "."}), ("file_exists", {"file": "./"}),
     ("test_attested", {"test": "t", "mechanism": "./::check"}),
-    ("sink_default_deny", {"scope": ["src"], "allowlist": [{"file": ".", "site": "3"}]})])
+    ("sink_default_deny", {"scope": ["src"], "allowlist": [{"file": ".", "site": SITE}]})])
 def test_a_place_that_names_no_file_is_refused_and_not_dropped(type_, params):
     with pytest.raises(RefError, match="names no file"):
         KEYS.seal_params(type_, params)
