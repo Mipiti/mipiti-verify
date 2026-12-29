@@ -185,20 +185,6 @@ SCOPE_MAX_FILE_SIZE = 2 * 1024 * 1024
 # sample cannot produce. A run holds about 40 times the size of the Python it
 # reads, so this bound keeps it under 1.5 GB.
 SCOPE_MAX_TOTAL_SIZE = 32 * 1024 * 1024
-# The total where a check parses one file at a time and keeps the trees of a
-# few of them (``library_trace``); those few are held to the bound above.
-SCOPE_MAX_READ_SIZE = 64 * 1024 * 1024
-
-
-def names_a_library(params: dict) -> bool:
-    """Whether an assertion's sinks name the library they belong to."""
-    sinks = params.get("sinks")
-    return isinstance(sinks, list) and any(isinstance(s, dict) and s.get("library") for s in sinks)
-
-
-def scope_total_size(params: dict) -> int:
-    """The bound on how much source one assertion's scope may name."""
-    return SCOPE_MAX_READ_SIZE if names_a_library(params) else SCOPE_MAX_TOTAL_SIZE
 
 _GLOB_CHARS = ("*", "?", "[")
 

@@ -148,8 +148,7 @@ class Checkout:
     def sources(self, params: dict[str, Any], root: Path) -> list[tuple[str, bool]]:
         """The texts of the files ``params`` (opened) names, for the filter.
         A file the file-access rule refuses was never read by the check."""
-        from .verifiers import PathTraversalError, names_a_library, resolve_scope_files
-        from .verifiers.sound import MODE_TYPED_BOUNDARY, files_quoted
+        from .verifiers import PathTraversalError, resolve_scope_files
 
         names = [str(params[f]) for f in ("file", "scope_file", "manifest") if params.get(f)]
         mechanism = str(params.get("mechanism") or "")
@@ -159,11 +158,7 @@ class Checkout:
         entries = [scope] if isinstance(scope, str) else scope
         paths = [root / n for n in names if refusal(root, n) is None]
         try:
-            if names_a_library(params):
-                # Read whole, one file at a time; a result says something of
-                # these files alone, so no other's text can be in it.
-                paths += files_quoted(params, root, MODE_TYPED_BOUNDARY)
-            elif isinstance(entries, list) and entries:
+            if isinstance(entries, list) and entries:
                 paths += resolve_scope_files(root, [str(e) for e in entries])
         except (PathTraversalError, ValueError, OSError):
             pass  # The check itself refused the scope, so it read none of it.

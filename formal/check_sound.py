@@ -31,12 +31,10 @@ construction -- and the checker asserts:
       of them has moved the decision from the value to the position, and
       this checker fails.
 
-and then self-validates: each of the engine's eight enumeration features
+and then self-validates: each of the engine's four enumeration features
 (alias tracking, wrapper discovery, escape hatches, stores to a named
-target and, for a sink that names its library, rebindings, names taken
-from other files, places the object is handed on, and names computed when
-the program runs) is switched off in turn, and the harness FAILS unless the
-mutant loses a site S1 requires. A property no mutant can break is a property
+target) is switched off in turn, and the harness FAILS unless the mutant
+loses a site S1 requires. A property no mutant can break is a property
 that was never being checked.
 
 Usage:
@@ -55,12 +53,6 @@ from typing import List, Tuple
 _ROOT = Path(os.path.dirname(os.path.abspath(__file__))).parent
 sys.path.insert(0, str(_ROOT / "src"))
 
-from mipiti_verify.verifiers.library_trace import (  # noqa: E402
-    FEATURE_COMPUTED,
-    FEATURE_EXPORTS,
-    FEATURE_PLACES,
-    FEATURE_REBINDINGS,
-)
 from mipiti_verify.verifiers.sound import (  # noqa: E402
     FEATURE_ALIASES,
     FEATURE_ASSIGN_SINKS,
@@ -695,54 +687,6 @@ def _cases() -> List[Case]:
             expect="pass", language="vhdl",
         ),
     ]
-
-    # A sink that names its library: only calls on what the library gave.
-    safe = ("from siglib import Verifier\ndef check(raw, config):\n"
-            "    cert = config.pinned()\n    return Verifier().verify(raw, cert=cert)\n")
-    params = {"scope": ["src"], "sinks": [_sink("verify", library="siglib", access=["Verifier"],
-                                                no_access=["BadSignature"], positions=["cert"])],
-              "boundary_type": "Pinned", "constructors": ["pinned"],
-              "property": "Signatures are checked against the pinned certificate."}
-
-    by_index = {**params, "sinks": [{**params["sinks"][0], "positions": [1]}]}
-
-    def library(label, files, params=params, **kw):
-        return Case(f"python, by library: {label}", {"src/safe.py": safe, **files}, params,
-                    mode=MODE_TYPED_BOUNDARY, **kw)
-
-    cases += [
-        library("the pinned certificate, beside another object's method of the same name",
-                {"src/b.py": "def f(password):\n    hasher.verify(password)\n    return hasher.verify\n"},
-                expect="pass"),
-        library("another certificate", {"src/b.py": "import siglib as s\ndef f(raw, c):\n"
-                                                    "    return s.Verifier().verify(raw, cert=c)\n"},
-                unsafe={"src/b.py:3"}),
-        library("the object kept under another name",
-                {"src/b.py": "from siglib import Verifier\nV = Verifier\ndef f(raw, c):\n"
-                             "    v = V()\n    return v.verify(raw, cert=c)\n"},
-                unsafe={"src/b.py:5"}, needs=(FEATURE_REBINDINGS,)),
-        library("taken from another file of the scope under another name",
-                {"src/a.py": "from siglib import Verifier as Checker\n",
-                 "src/b.py": "from .a import Checker\ndef f(raw, c):\n    return Checker().verify(raw, cert=c)\n"},
-                unsafe={"src/b.py:3"}, needs=(FEATURE_EXPORTS,)),
-        library("handed to code the run does not follow",
-                {"src/b.py": "from siglib import Verifier\ndef f():\n    return Verifier()\n"},
-                unsafe={"src/b.py:3"}, needs=(FEATURE_PLACES,)),
-        library("imported by a name computed when it runs",
-                {"src/b.py": "import importlib\ndef f(raw, c, name, kind):\n"
-                             "    return getattr(importlib.import_module(name), kind)().verify(raw, cert=c)\n"},
-                unsafe={"src/b.py:3"}, needs=(FEATURE_COMPUTED,)),
-        library("a name of the library the declaration leaves out",
-                {"src/b.py": "import siglib\ndef f(raw, c):\n    return siglib.quick(raw, c)\n"},
-                unsafe={"src/b.py:3"}),
-        library("called on its class, the object first, so a declared index is one place further",
-                {"src/b.py": "from siglib import Verifier\ndef f(one, c, config):\n"
-                             "    pin = config.pinned()\n    return Verifier.verify(one, pin, c)\n"},
-                params=by_index, unsafe={"src/b.py:4"}),
-        library("a file outside the scope that uses it, imported by the scope",
-                {"src/b.py": "import lib.help\n", "lib/help.py": "import siglib\n"},
-                refusal="add it to the scope"),
-    ]
     return cases
 
 
@@ -816,8 +760,7 @@ def check_self_validation(cases: List[Case]) -> Tuple[int, List[str]]:
     """Each enumeration feature, switched off, must lose a site S1 requires."""
     violations: List[str] = []
     checked = 0
-    features = (FEATURE_ALIASES, FEATURE_WRAPPERS, FEATURE_ESCAPES, FEATURE_ASSIGN_SINKS,
-                FEATURE_REBINDINGS, FEATURE_EXPORTS, FEATURE_PLACES, FEATURE_COMPUTED)
+    features = (FEATURE_ALIASES, FEATURE_WRAPPERS, FEATURE_ESCAPES, FEATURE_ASSIGN_SINKS)
     caught: dict = {f: 0 for f in features}
     for feature in features:
         for case in cases:

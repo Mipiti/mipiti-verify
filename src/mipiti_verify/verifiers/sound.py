@@ -70,8 +70,6 @@ from typing import Optional
 import re2
 
 from . import (
-    SCOPE_MAX_READ_SIZE,
-    SCOPE_MAX_TOTAL_SIZE,
     SOUNDNESS_BY_CONSTRUCTION,
     SOUNDNESS_OVER_APPROXIMATION,
     PathTraversalError,
@@ -82,7 +80,6 @@ from . import (
 )
 from ..languages import calls as C
 from ..languages.definitions import hash_of, language_of
-from .library_trace import LibrarySink, LibraryTrace
 
 MODE_DEFAULT_DENY = "sink_default_deny"
 MODE_TYPED_BOUNDARY = "typed_boundary"
@@ -224,16 +221,6 @@ class SinkSpec:
     positions: Optional[tuple] = None   # None = every position is guarded
     declared: bool = True       # False for a discovered wrapper or alias
     origin: str = "declared"    # declared | wrapper | alias | declared_wrapper
-    # The library the callee belongs to, the names of it that give access to
-    # the callee, and those that do not. Only the calls made on what that
-    # library gave are this sink's (``library_trace``).
-    library: str = ""
-    access: tuple = ()
-    no_access: tuple = ()
-
-    @property
-    def key(self) -> str:
-        return f"{self.library}:{self.callee}" if self.library else self.callee
 
     @property
     def leaf(self) -> str:
@@ -300,7 +287,7 @@ def _callable_names(sinks: dict) -> set:
     name and the leaf that name ends in."""
     out: set = set()
     for name, spec in sinks.items():
-        if spec.kind in CALLABLE_KINDS and not spec.library:
+        if spec.kind in CALLABLE_KINDS:
             out.add(name)
             out.add(spec.leaf)
     return {n for n in out if n}
@@ -369,10 +356,6 @@ class EngineSpec:
     boundary_type: str = ""
     constructors: tuple = ()
 
-    @property
-    def by_library(self) -> bool:
-        return any(s.library for s in self.sinks)
-
 
 @dataclass
 class EngineReport:
@@ -383,7 +366,6 @@ class EngineReport:
     files: list
     problems: list
     spec: Optional[EngineSpec] = None
-    quoted: tuple = ()      # by library: the only files anything here says something of
 
 
 def baseline_facts() -> dict:
@@ -404,39 +386,6 @@ def baseline_facts() -> dict:
 # ---------------------------------------------------------------------------
 # Params
 # ---------------------------------------------------------------------------
-
-def _library_params(item: dict, callee: str, kind: str, mode: str) -> tuple:
-    """``(SinkSpec fields, problem)`` for the part of a sink that names its
-    library: ``library``, ``access`` and ``no_access``."""
-    library = item.get("library")
-    lists = {}
-    for name in ("access", "no_access"):
-        value = item.get(name)
-        if value is None:
-            continue
-        if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
-            return {}, f"{name} must be a list of names"
-        lists[name] = tuple(dict.fromkeys(v.strip() for v in value))
-    if library is None:
-        return {}, f"{sorted(lists)[0]} is read only beside library" if lists else ""
-    if mode != MODE_TYPED_BOUNDARY:
-        return {}, f"library is read by {MODE_TYPED_BOUNDARY} alone"
-    if not isinstance(library, str) or not library.strip().isidentifier():
-        return {}, "library must be the one name the library is imported by (siglib, not siglib.core)"
-    if kind not in (C.KIND_CALL, C.KIND_CONSTRUCTOR):
-        return {}, f"library is read for the kinds {C.KIND_CALL} and {C.KIND_CONSTRUCTOR} alone"
-    if not callee.isidentifier():
-        return {}, "callee must be the method's own name, without a path, where library is named"
-    names = lists.get("access", ()) + lists.get("no_access", ())
-    if not lists.get("access"):
-        return {}, "access must list the names of the library that lead to the callee"
-    if not all(n.isidentifier() and not (n.startswith("__") and n.endswith("__")) for n in names):
-        return {}, "access and no_access must be plain names of the library"
-    if len(set(names)) != len(names) or callee in lists.get("no_access", ()):
-        return {}, "a name either gives access to the callee or does not"
-    return {"library": library.strip(), "access": lists["access"],
-            "no_access": lists.get("no_access", ())}, ""
-
 
 def _engine_params(params: dict, mode: str):
     """``(EngineSpec, problem)``: the validated params, or the reason they
@@ -474,14 +423,7 @@ def _engine_params(params: dict, mode: str):
                     continue
                 pos = tuple(p if isinstance(p, int) else p.strip() for p in positions)
             callee = str(item["callee"]).strip().replace("::", ".").replace("->", ".")
-            library, wrong = _library_params(item, callee, kind, mode)
-            if wrong:
-                problems.append(f"sinks[{i}] {wrong}")
-                continue
-            sinks.append(SinkSpec(callee=callee, kind=kind, positions=pos, **library))
-        if any(s.library for s in sinks) and not all(s.library for s in sinks):
-            problems.append("either every sink names its library or none does: a sink matched by name "
-                            "alone is another check, submitted on its own")
+            sinks.append(SinkSpec(callee=callee, kind=kind, positions=pos))
     safe_forms: tuple = ()
     boundary_type = ""
     constructors: tuple = ()
@@ -938,7 +880,7 @@ class _PythonBackend:
                         alias_sources.add(id(value))
         # A sink named as a value rather than called escapes the check.
         if FEATURE_ESCAPES not in self.features:
-            leaves = {s.leaf for s in sinks.values() if s.kind in CALLABLE_KINDS and not s.library}
+            leaves = {s.leaf for s in sinks.values() if s.kind in CALLABLE_KINDS}
             constructed = {s.leaf for s in sinks.values() if s.kind == C.KIND_CONSTRUCTOR}
             modules = {a.asname or a.name for n in self.nodes if isinstance(n, ast.Import) for a in n.names
                        if (a.asname or "." not in a.name) and self.bindings.get(a.asname or a.name, 0) <= 1}
@@ -1055,7 +997,7 @@ class _PythonBackend:
             for inner in calls:
                 if not {(inner.lineno, _py_leaf(inner.func)), (inner.lineno, _py_path(inner.func))} & excused:
                     continue
-                spec = self._sink_of(inner, sinks) if self._may_be_sink(inner, leaves) else None
+                spec = self._sink_of(inner, sinks) if _py_leaf(inner.func) in leaves else None
                 if spec is None:
                     continue
                 if any(guarded and any(isinstance(n, ast.Name) and n.id in params for n in ast.walk(expr))
@@ -1063,9 +1005,6 @@ class _PythonBackend:
                     found[function] = SinkSpec(function, C.KIND_CALL, None, declared=False, origin="wrapper")
                     break
         return found
-
-    def _may_be_sink(self, call, leaves: set) -> bool:
-        return _py_leaf(call.func) in leaves
 
     def _names_in_text(self, leaves: set, report: FileReport) -> None:
         """A sink's name written as text can be looked up wherever the text
@@ -1187,53 +1126,6 @@ class _PythonBackend:
     def _flag(self, report: FileReport, node, leaf: str, path: str, note: str) -> None:
         report.escapes.append(SiteRecord(self.rel, node.lineno, "escape", leaf, path, category="escape", note=note,
                                          args=[ArgRecord(0, "", True, C.FORM_VIOLATION, note)]))
-
-
-class _LibraryBackend(_PythonBackend):
-    """A Python file read for sinks that name their library: a call is one of
-    theirs where ``library_trace`` found it to be, whatever it is named."""
-
-    def __init__(self, rel: str, trace, features: frozenset) -> None:
-        self.rel = rel
-        self.features = features
-        self.tree, self.parents = trace.tree(rel)
-        self._index()
-        self.trace = trace
-        self.found = {s.key: trace.traces.get((s.key, rel)) for s in trace.sinks}
-        self.site_of = {id(call): key for key, one in self.found.items() if one for call in one.sites}
-        self.unbound = {id(call) for one in self.found.values() if one for call in one.unbound}
-
-    def _sink_of(self, call, sinks: dict) -> Optional[SinkSpec]:
-        key = self.site_of.get(id(call))
-        if key is not None:
-            return sinks[key]
-        return super()._sink_of(call, {n: s for n, s in sinks.items() if not s.library})
-
-    def _may_be_sink(self, call, leaves: set) -> bool:
-        return id(call) in self.site_of or super()._may_be_sink(call, leaves)
-
-    def _guarded_arguments(self, spec: SinkSpec, call) -> list:
-        """A method called on its class takes the object first, so an argument
-        written one place after a declared index may be its value too, and so
-        may a keyword where nothing is written there."""
-        if id(call) in self.unbound and spec.positions is not None:
-            after = tuple(p + 1 for p in spec.positions if isinstance(p, int))
-            spec = replace(spec, positions=spec.positions + after)
-        return super()._guarded_arguments(spec, call)
-
-    def _escape(self, node, leaf: str, path: str, report: FileReport) -> None:
-        """What reaches a name the source does not show is ``library_trace``'s
-        to report, for every file of the scope."""
-
-    def _sink_references(self, sinks: dict) -> int:
-        return sum(len(one.sites) + len(one.imported_at) for one in self.found.values() if one)
-
-    def _related(self, sinks: dict) -> list:
-        """The other calls on what the library gave, for the reviewer: one
-        that has the sink's effect is a sink the declaration leaves out."""
-        return [SiteRecord(self.rel, call.lineno, C.KIND_CALL, _py_leaf(call.func), _py_path(call.func),
-                           category="related", note="call on what the library gave (undeclared)")
-                for one in self.found.values() if one for call in one.related]
 
 
 # ---------------------------------------------------------------------------
@@ -1658,37 +1550,6 @@ def _parse_backend(rel: str, language: str, content: str, features: frozenset):
         f"or narrow the scope to the languages this install reads)")
 
 
-def _library_assumptions(spec: EngineSpec, facts: dict, trace: LibraryTrace) -> dict:
-    """What a pass over sinks that name their library rests on."""
-    libraries = "; ".join(
-        f"{s.library}.{s.callee} through {', '.join(s.access)}"
-        + (f", never through {', '.join(s.no_access)}" if s.no_access else "") for s in spec.sinks)
-    return {
-        "sink_identification": (
-            f"sound modulo the declared libraries: {libraries}; every import of them in the scope is "
-            f"followed to every name it is bound to, any other place it goes is a violation, and so "
-            f"is every import or evaluation of a name the source does not show"),
-        "name_based_dispatch": (
-            "a wrapper and a constructor are matched by name on any receiver; the sink itself is matched "
-            "by what it is called on"),
-        "wrapper_closure": (
-            f"wrappers discovered by fixpoint within the scope; {len(trace.joined)} repository file(s) outside "
-            f"it are joined to it by imports, and none of them uses a library named here"),
-        "outside_the_reading": (
-            "code that is not this repository's Python (compiled code, another package that uses the "
-            "library or loads a module by its name), a file outside the scope that the scope does not "
-            "import and that reaches the library by a computed name alone, and the interpreter's own ways "
-            "to walk frames and objects"),
-    }
-
-
-def files_quoted(params: dict, project_root: Path, mode: str) -> list:
-    """The files a run over sinks that name their library says something of:
-    whatever text of the repository a result holds is theirs."""
-    root = project_root.resolve()
-    return [root / rel for rel in run_engine(params, project_root, mode).quoted]
-
-
 def _signed_notes(project_root: Path, spec: EngineSpec) -> dict:
     """What signed statements in the checkout say about this witness's
     residuals, as assumption lines.
@@ -1785,9 +1646,7 @@ class SinkEngine:
         """``(files, problem)``: the files in scope with their language and
         content, or the reason the scope cannot be read."""
         try:
-            paths = resolve_scope_files(
-                self.root, self.spec.scope,
-                max_total_size=SCOPE_MAX_READ_SIZE if self.spec.by_library else SCOPE_MAX_TOTAL_SIZE)
+            paths = resolve_scope_files(self.root, self.spec.scope)
         except PathTraversalError as e:
             return [], f"scope refused: {e}"
         except ValueError as e:
@@ -1802,9 +1661,6 @@ class SinkEngine:
             language = language_of(rel)
             if not language:
                 return [], f"unclassifiable file in scope: {rel} (no language for its extension; make the scope exact)"
-            if self.spec.by_library and language != "python":
-                return [], (f"a sink that names its library is followed in Python alone, and {rel} is "
-                            f"{language}; make the scope exact")
             try:
                 content = p.read_text(encoding="utf-8", errors="replace")
             except OSError as e:
@@ -1820,12 +1676,7 @@ class SinkEngine:
         if problem:
             return EngineReport(False, _within_details_bound(f"{spec.mode} FAIL: {problem}"),
                                 facts, "", [], [problem], spec)
-        trace = None
-        if spec.by_library:
-            trace = LibraryTrace(self.root, files, [
-                LibrarySink(s.key, s.library, s.callee, frozenset(s.access), frozenset(s.no_access))
-                for s in spec.sinks], self.features)
-        evidence_hash = self._evidence_hash(files, trace)
+        evidence_hash = self._evidence_hash(files)
         signed = _signed_notes(self.root, spec)
         # The scope is read on every call, so the report is always a
         # statement about the files as they are now. Parsing them again to
@@ -1839,25 +1690,19 @@ class SinkEngine:
         if cached is not None:
             return cached
         backends: list = []
-        if trace is not None:
-            facts["parser_by_file"] = {rel: PARSER_AST for rel, _language, _content in files}
-            if trace.problem:
-                return EngineReport(False, _within_details_bound(f"{spec.mode} FAIL: {trace.problem}"),
-                                    facts, evidence_hash, [], [trace.problem], spec, trace.quoted)
-        else:
-            for rel, language, content in files:
-                backend, err = _parse_backend(rel, language, content, self.features)
-                if err:
-                    facts["parser_by_file"][rel] = "none"
-                    return EngineReport(False, _within_details_bound(f"{spec.mode} FAIL: {err}"),
-                                        facts, evidence_hash, [], [err], spec)
-                backends.append(backend)
-                facts["parser_by_file"][rel] = backend.parser
+        for rel, language, content in files:
+            backend, err = _parse_backend(rel, language, content, self.features)
+            if err:
+                facts["parser_by_file"][rel] = "none"
+                return EngineReport(False, _within_details_bound(f"{spec.mode} FAIL: {err}"),
+                                    facts, evidence_hash, [], [err], spec)
+            backends.append(backend)
+            facts["parser_by_file"][rel] = backend.parser
         facts["files"] = len(files)
 
         # Sinks: declared, declared wrappers, then discovered wrappers to a
         # fixed point across the scope; aliases are per file.
-        sinks: dict = {s.key: s for s in spec.sinks}
+        sinks: dict = {s.callee: s for s in spec.sinks}
         for w in spec.wrappers:
             if w not in sinks:
                 sinks[w] = SinkSpec(w, C.KIND_CALL, None, declared=True, origin="declared_wrapper")
@@ -1871,14 +1716,6 @@ class SinkEngine:
         settled = False
         for _round in range(_MAX_WRAPPER_ROUNDS):
             grew = False
-            if trace is not None:
-                # The files a judged call, a construction or a wrapper can be
-                # in: every other file names none of them.
-                backends = self._library_backends(trace, backends, {
-                    n.rsplit(".", 1)[-1] for n in [*spec.constructors, *spec.wrappers, *discovered]})
-                if trace.problem:
-                    return EngineReport(False, _within_details_bound(f"{spec.mode} FAIL: {trace.problem}"),
-                                        facts, evidence_hash, [], [trace.problem], spec, trace.quoted)
             for backend in backends:
                 per_file = dict(sinks)
                 for alias, (_leaf, shared) in backend.aliases(_callable_names(per_file)).items():
@@ -1907,18 +1744,17 @@ class SinkEngine:
             return EngineReport(False, _within_details_bound(f"{spec.mode} FAIL: {problem}"),
                                 facts, evidence_hash, [], [problem], spec)
         facts["wrappers_discovered"] = len(discovered)
-        if trace is None:
-            # A function that looks names up may be shared under another name.
-            shared_lookups: dict = {}
-            grew = True
-            while grew:
-                grew = False
-                for backend in backends:
-                    known = shared_lookups.setdefault(backend.parser, {})
-                    for name, leaf in backend.renamed_lookups(known).items():
-                        if name not in known:
-                            known[name] = leaf
-                            grew = True
+        # A function that looks names up may be shared under another name.
+        shared_lookups: dict = {}
+        grew = True
+        while grew:
+            grew = False
+            for backend in backends:
+                known = shared_lookups.setdefault(backend.parser, {})
+                for name, leaf in backend.renamed_lookups(known).items():
+                    if name not in known:
+                        known[name] = leaf
+                        grew = True
 
         reports: list = []
         for backend in backends:
@@ -1930,8 +1766,6 @@ class SinkEngine:
             report.aliases = {alias: leaf for alias, (leaf, _shared) in aliases.items()}
             report.wrappers = {n: w for n, w in discovered.items()}
             reports.append(report)
-        if trace is not None:
-            self._library_escapes(trace, reports)
 
         # Classification under the declared vocabulary.
         safe = set(spec.safe_forms) if spec.mode == MODE_DEFAULT_DENY else set()
@@ -2113,13 +1947,6 @@ class SinkEngine:
                     for parser in (PARSER_AST, PARSER_TREE_SITTER)),
             },
         })
-        if trace is not None:
-            facts["libraries"] = [
-                {"library": s.library, "callee": s.callee, "access": sorted(s.access),
-                 "no_access": sorted(s.no_access), "imported_at": trace.importing(s.key)}
-                for s in spec.sinks]
-            facts["files_outside_scope_read"] = len(trace.joined)
-            facts["assumptions"].update(_library_assumptions(spec, facts, trace))
         facts["assumptions"].update(signed)
         problems: list = []
         if sites_total == 0 and references == 0:
@@ -2149,39 +1976,11 @@ class SinkEngine:
                 f"sites in scope")
         passed = not violations and not unclassifiable and not stale and not problems
         details = self._render(passed, facts, violations, unclassifiable, stale, problems)
-        report = EngineReport(passed, details, facts, evidence_hash, reports, problems, spec,
-                              tuple(sorted(r.file for r in reports)))
+        report = EngineReport(passed, details, facts, evidence_hash, reports, problems, spec)
         _remember(cache_key, report)
         return report
 
-    def _library_backends(self, trace: LibraryTrace, backends: list, names: set) -> list:
-        """A backend for each file that holds what a library gave or names a
-        constructor or a wrapper, those built already kept."""
-        built = {b.rel: b for b in backends}
-        for rel in sorted(trace.files_holding() | trace.files_naming(names)):
-            if rel not in built:
-                if trace.tree(rel) is None:
-                    break    # past the bound on trees held: trace.problem says so
-                built[rel] = _LibraryBackend(rel, trace, self.features)
-        return [built[rel] for rel in sorted(built)]
-
-    @staticmethod
-    def _library_escapes(trace: LibraryTrace, reports: list) -> None:
-        """Every place the object leaves the names the run follows, or a name
-        is reached the source does not show, in any file of the scope."""
-        by_file = {r.file: r for r in reports}
-        for rel, found in trace.findings().items():
-            report = by_file.get(rel)
-            if report is None:
-                report = by_file[rel] = FileReport(rel, "python", PARSER_AST)
-                reports.append(report)
-            for one in found:
-                report.escapes.append(SiteRecord(
-                    rel, one.line, "escape", one.name, one.path, category="escape", note=one.note,
-                    args=[ArgRecord(0, "", True, C.FORM_VIOLATION, one.note)]))
-        reports.sort(key=lambda r: r.file)
-
-    def _evidence_hash(self, files: list, trace: Optional[LibraryTrace] = None) -> str:
+    def _evidence_hash(self, files: list) -> str:
         spec = self.spec
         payload = {
             "files": [[rel, hash_of(content)] for rel, _lang, content in files],
@@ -2193,11 +1992,6 @@ class SinkEngine:
             "boundary_type": spec.boundary_type,
             "constructors": list(spec.constructors),
         }
-        if trace is not None:
-            # The declaration of each library, and the files outside the scope
-            # the verdict also rests on.
-            payload["libraries"] = sorted([s.key, sorted(s.access), sorted(s.no_access)] for s in spec.sinks)
-            payload["joined"] = [[rel, s.content_hash or s.unparsed] for rel, s in trace.joined.items()]
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
@@ -2297,11 +2091,6 @@ def render_inventory(report: EngineReport, *, limit_chars: int = 14000) -> str:
     lines.append("declared sinks: " + ", ".join(
         f"{s.callee} ({s.kind}; positions: {'all' if s.positions is None else list(s.positions)})"
         for s in spec.sinks))
-    for s in spec.sinks:
-        if s.library:
-            lines.append(
-                f"library of {s.callee}: {s.library}; names that lead to it: {', '.join(s.access)}; names declared "
-                f"not to: {', '.join(s.no_access) or 'none'} (any other name taken from {s.library} is a violation)")
     if spec.wrappers:
         lines.append("declared wrappers: " + ", ".join(spec.wrappers))
     if report.facts.get("wrappers_found"):
