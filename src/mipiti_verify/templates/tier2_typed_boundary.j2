@@ -40,7 +40,15 @@ inventory shown.
      module or receiver that returns the type is a gap.
   3. Every allowlisted site's reason is a real reason a reviewer could
      stand behind for that site.
-  4. Nothing you say contradicts the facts block. It is an input, not a
+  4. Where a sink names its library, the calls listed are those made on
+     what that library gave, and any name taken from the library outside
+     both lists already failed the run. What is left to you is whether the
+     lists are right: every name of that library that leads to the call is
+     among the names that lead to it, none of those declared not to can
+     make the call or an equal one, and another call listed as undeclared
+     on what the library gave does not do the same thing. Where no sink
+     names a library, this does not apply.
+  5. Nothing you say contradicts the facts block. It is an input, not a
      question. The residual it names — construction is tracked by name —
      is yours to judge as adequacy: say NO if a name-based match is
      obviously the wrong call here (a same-named constructor of an

@@ -462,6 +462,18 @@ jobs:
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> pl_check.cfg
             expect_violation pl_check.cfg ParserLoad.tla "$p" "$m" || exit 1
           done
+          echo "--- TLC: LibraryTrace (PassedCallsAreGood) ---"
+          tlc -config LibraryTrace.cfg LibraryTrace.tla
+          for pair in outside_unread:PassedCallsAreGood callers_unread:PassedCallsAreGood \
+                      needed_unread:PassedCallsAreGood alias_unfollowed:PassedCallsAreGood \
+                      hand_unflagged:PassedCallsAreGood hidden_unflagged:PassedCallsAreGood \
+                      outside_unflagged:PassedCallsAreGood stops_early:PassedCallsAreGood \
+                      none:WitCalled none:WitFar none:WitFailed; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' LibraryTrace.cfg > lt_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> lt_check.cfg
+            expect_violation lt_check.cfg LibraryTrace.tla "$p" "$m" || exit 1
+          done
         working-directory: formal
 
   audit-tlc:

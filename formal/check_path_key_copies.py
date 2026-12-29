@@ -30,6 +30,9 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+# No keychain of whoever runs this is read.
+os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.fail.Keyring"
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
@@ -56,7 +59,9 @@ class Party:
         self.machines, self.names = tuple(machines), (*machines, CI)
         self.env = {m: {machine_keys.MACHINE.env_key: base64.b64encode(os.urandom(64)).decode()}
                     for m in machines}
-        self.env[CI] = {machine_keys.CI_ENV_KEY: machine_keys.new_ci_key()[0]}
+        # A directory that holds no key: whoever runs this may have one.
+        self.env[CI] = {machine_keys.CI_ENV_KEY: machine_keys.new_ci_key()[0],
+                        "XDG_CONFIG_HOME": os.path.join(os.path.dirname(__file__), "no-such-directory")}
         self.private = {n: machine_keys.load_unlocking_key(e) for n, e in self.env.items()}
         self.public = {n: p.public_key().public_bytes_raw() for n, p in self.private.items()}
 

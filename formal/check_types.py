@@ -54,6 +54,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import inspect
+import json
 import os
 import sys
 from pathlib import Path
@@ -610,6 +611,13 @@ def check_t8(catalogue) -> Tuple[int, List[str]]:
         kinds = dict(getattr(param, "key_enums", ()) or ()).get("kind", ()) if param else ()
         if tuple(kinds) != tuple(catalogue.SINK_KINDS):
             violations.append(f"T8 the published 'sinks' param of {name!r} does not offer the sink kinds")
+        # What the catalogue shows a caller to write is what the reader takes.
+        count += 1
+        shown = _params(sinks=json.loads(param.example), boundary_type="Safe", constructors=["Safe.of"]) if param else {}
+        spec, problem = _engine_params(shown, name)
+        if spec is None:
+            violations.append(f"T8 the verifier's params reader refuses the published 'sinks' example of {name!r} "
+                              f"({problem})")
     return count, violations
 
 

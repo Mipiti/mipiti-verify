@@ -2446,7 +2446,7 @@ def _digest_files(project_root: Path, assertions: list[dict[str, Any]]) -> set[s
     resolved contributes its entries verbatim, so an unresolvable scope is
     still recorded rather than silently dropped.
     """
-    from .verifiers import PathTraversalError, resolve_scope_files
+    from .verifiers import PathTraversalError, resolve_scope_files, scope_total_size
 
     files: set[str] = set()
     root = project_root.resolve()
@@ -2463,7 +2463,8 @@ def _digest_files(project_root: Path, assertions: list[dict[str, Any]]) -> set[s
         entries = [str(e) for e in scope if isinstance(e, str) and e.strip()]
         try:
             files.update(p.relative_to(root).as_posix()
-                         for p in resolve_scope_files(project_root, entries))
+                         for p in resolve_scope_files(project_root, entries,
+                                                      max_total_size=scope_total_size(params)))
         except (PathTraversalError, ValueError, OSError):
             files.update(entries)
     return files
