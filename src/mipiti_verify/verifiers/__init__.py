@@ -697,5 +697,5 @@ def _load_all() -> None:
     global _ALL_LOADED
     if _ALL_LOADED:
         return
-    from . import file_based, code_structure, config, dependencies, tests, semantic, rtl, sound  # noqa: F401
+    from . import file_based, code_structure, config, dependencies, tests, semantic, rtl, sound, gate  # noqa: F401
     _ALL_LOADED = True
