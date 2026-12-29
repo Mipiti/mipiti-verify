@@ -233,7 +233,7 @@ class _ParserOff:
     """Context: the optional parser extra is unimportable."""
 
     def __enter__(self):
-        self._patch = patch.dict(sys.modules, {"tree_sitter_language_pack": None})
+        self._patch = patch.dict(sys.modules, {"tree_sitter": None})
         self._patch.__enter__()
         D._get_parser.cache_clear()
         return self
@@ -917,7 +917,7 @@ def main() -> int:
         return 1
     if unestablished:
         print(f"ADAPTER PROPERTIES VERIFIED EXCEPT {len(unestablished)} parser-arm checks "
-              f"NOT ESTABLISHED (tree-sitter-language-pack not installed)")
+              f"NOT ESTABLISHED (the parsers are not installed)")
         print(f"{'=' * 70}")
         return 0
     print("ALL ADAPTER PROPERTIES VERIFIED")

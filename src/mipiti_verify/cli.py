@@ -1934,6 +1934,52 @@ def cite(spans: tuple[str, ...], project_root: str) -> None:
     click.echo(json.dumps(out))
 
 
+@main.group(name="parsers")
+def parsers_group() -> None:
+    """The parsers that read languages other than Python.
+
+    They are files this release names by hash. ``install`` puts them on this
+    machine, once per release; every other command only reads them from
+    there, checking each file's hash, and never fetches one. The GitHub
+    Action and the published container image already hold them.
+    """
+
+
+@parsers_group.command(name="install")
+@click.option("--dir", "directory", type=click.Path(file_okay=False), default=None,
+              help="Where to put them (default: MIPITI_PARSERS_DIR, else the user's cache directory). "
+                   "Set MIPITI_PARSERS_DIR to the same directory for the runs that read them.")
+@click.option("--archive", type=click.Path(exists=True, dir_okay=False), default=None,
+              help="Install from this copy of the pinned archive instead of fetching it.")
+def parsers_install(directory: str | None, archive: str | None) -> None:
+    """Install this platform's parsers, each checked by hash."""
+    from pathlib import Path
+
+    from .languages import parsers
+
+    try:
+        placed = parsers.install(Path(directory) if directory else None,
+                                 Path(archive) if archive else None)
+    except parsers.InstallError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    click.echo(f"{len(parsers.languages())} parsers installed in {placed}")
+
+
+@parsers_group.command(name="check")
+def parsers_check() -> None:
+    """Load every parser from its installed file; fail if one does not load."""
+    from .languages import parsers
+
+    found = parsers.check()
+    for language, problem in found.items():
+        click.echo(f"{language}: {problem or 'ok'}")
+    if not found:
+        click.echo(f"Error: this release pins no parsers for {parsers.platform_name()}", err=True)
+    if not found or any(found.values()):
+        sys.exit(1)
+
+
 def _seen_label(component: str) -> str:
     """A component as the seen check prints it: ``*`` is the whole
     repository (no component names it), ``""`` the files that exclude others

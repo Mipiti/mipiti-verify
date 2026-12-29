@@ -365,7 +365,7 @@ def _lines(src: str, start: int, end: int) -> str:
 @pytest.fixture
 def no_tree_sitter(monkeypatch):
     """Make the optional extra unimportable for the test."""
-    monkeypatch.setitem(sys.modules, "tree_sitter_language_pack", None)
+    monkeypatch.setitem(sys.modules, "tree_sitter", None)
     D._get_parser.cache_clear()
     yield
     D._get_parser.cache_clear()
@@ -375,7 +375,7 @@ def no_tree_sitter(monkeypatch):
 def tree_sitter():
     D._get_parser.cache_clear()
     if not D.tree_sitter_available("javascript"):
-        pytest.skip("tree-sitter-language-pack not installed")
+        pytest.skip("the parsers are not installed")
     yield
     D._get_parser.cache_clear()
 

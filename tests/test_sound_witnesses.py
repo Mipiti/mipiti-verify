@@ -386,10 +386,14 @@ class TestUnreadableSites:
 
         _write(project, "src/app.go",
                'package a\n\nfunc Run(db *DB) {\n\tdb.execute("SELECT 1")\n}\n')
-        monkeypatch.setattr(D, "_get_parser", lambda language: None)
-        result = get_verifier("sink_default_deny").verify(
-            _params(scope=["src/app.go"]), project)
-        assert "'ast' extra" in result.details, result.details
+        monkeypatch.setenv("MIPITI_PARSERS_DIR", str(project / "none-installed"))
+        D._get_parser.cache_clear()
+        try:
+            result = get_verifier("sink_default_deny").verify(
+                _params(scope=["src/app.go"]), project)
+        finally:
+            D._get_parser.cache_clear()
+        assert "mipiti-verify parsers install" in result.details, result.details
 
     def test_a_call_a_name_search_would_miss_cannot_reach_a_pass(self, project, monkeypatch):
         """Without a parser the arguments at a site are unread AND the sites

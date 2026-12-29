@@ -6,10 +6,10 @@ what found it (``parser``). The strategies, strongest first:
 
 1. Python's ``ast`` for Python sources -- authoritative: a name the parser
    does not define is absent.
-2. tree-sitter, through the optional ``tree-sitter-language-pack`` extra
-   (``mipiti-verify[ast]``), for every other language with a grammar here.
-   A hit isolates exactly the named definition, inside its owner for a
-   ``Class.method`` name.
+2. tree-sitter, through the optional extra ``mipiti-verify[ast]`` and the
+   grammars ``mipiti-verify parsers install`` installs (``parsers``), for
+   every other language with a grammar here. A hit isolates exactly the
+   named definition, inside its owner for a ``Class.method`` name.
 3. For Verilog, SystemVerilog and VHDL without a parser, a keyword-pair
    scanner (``module … endmodule``, ``label: process … end process``, …).
    A match is also exact: the name was read at the block's own start.
@@ -27,8 +27,11 @@ from __future__ import annotations
 import ast
 import hashlib
 import re
+import sys
 from functools import lru_cache
 from typing import NamedTuple, Optional
+
+from . import parsers
 
 # Scope of a located span.
 SCOPE_SYMBOL = "symbol"   # exactly the named definition
@@ -324,21 +327,31 @@ _TS_GRAMMARS: dict[str, _Grammar] = {
     ),
 }
 
-_TS_LANGUAGE_TAG = {"csharp": "csharp"}  # grammar tag differing from our name (none today)
-
 
 @lru_cache(maxsize=None)
 def _get_parser(language: str):
     """A tree-sitter parser for ``language``, or ``None`` when the optional
-    extra is not installed or has no grammar for it."""
+    extra or the grammar is not installed (``parser_problem`` says which).
+    An install that has the extra and not the grammar is told once."""
     try:
-        from tree_sitter_language_pack import get_parser
-    except Exception:  # noqa: BLE001 - absence of the extra, whatever its form
+        return parsers.load(language)
+    except parsers.ExtraMissing:
         return None
+    except parsers.ParserUnavailable as e:
+        if language in parsers.languages():
+            print(f"mipiti-verify: {e}", file=sys.stderr)
+        return None
+
+
+def parser_problem(language: str) -> str:
+    """Why ``language`` has no parser here, or empty where it has one."""
+    if _get_parser(language) is not None:
+        return ""
     try:
-        return get_parser(_TS_LANGUAGE_TAG.get(language, language))
-    except Exception:  # noqa: BLE001
-        return None
+        parsers.load(language)
+    except parsers.ParserUnavailable as e:
+        return str(e)
+    return "the parser was installed while this run was reading"
 
 
 def tree_sitter_available(language: str) -> bool:

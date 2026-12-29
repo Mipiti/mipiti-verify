@@ -11,6 +11,17 @@ pip install mipiti-verify[anthropic] # Anthropic only
 pip install mipiti-verify           # Tier 1 only (no AI provider)
 ```
 
+### Parsers
+
+Python is read with Python's own parser. Every other language is read with a tree-sitter parser from the extra `mipiti-verify[ast]` (part of `[all]`). Install the parsers once per release, after the package:
+
+```bash
+mipiti-verify parsers install   # this platform's parsers, each checked by hash
+mipiti-verify parsers check     # loads each one; fails if any does not load
+```
+
+The package names each parser, and the archive it comes from, by SHA-256. `install` is the one command that fetches them; every other command reads the installed files, checks each one's hash again before loading it, and never fetches one. A parser that is absent or differs is not used, and the run says which and why. They go in your cache directory, or where `MIPITI_PARSERS_DIR` says; `--archive <file>` installs from a copy of the archive, for a machine with no network. The GitHub Action and the published container image already hold them.
+
 ## Commands
 
 ### `run` — Verify assertions against a model
@@ -738,6 +749,8 @@ What that costs: a key is a secret its job holds, where keyless signing holds no
 
 Private or air-gapped deployments can also redirect signing itself at their own Sigstore instance via `sigstore-tuf-url` on the `run` command.
 
+Reading code uses no network: the parsers are in the action's image, and a run of an installed package reads them from where [`parsers install`](#parsers) put them.
+
 ### Test-result attestations (`test_attested`)
 
 A `test_attested` assertion is checked against a statement your CI signed about a test run your own workflow performed. `mipiti-verify attest-tests --junit <report>` (or the action's `junit-report` input) turns a JUnit report into an in-toto Statement with `predicateType` `https://mipiti.io/attestations/test-result/v1`, signs it, and writes it to `.mipiti/attestations/` in the checkout (or to the directory `MIPITI_ATTESTATION_DIR` names; the action sets that itself when the checkout is not writable by the container's user). Verification reads it and executes nothing.
@@ -772,7 +785,7 @@ The proofs are language-agnostic; only one question is language-specific: which 
 | HDL without the extra | keyword-pair scanner: `module … endmodule`, `function … endfunction`, `task … endtask`, `class … endclass`, `property … endproperty`, `sequence … endsequence`, `begin … end` (nested), `label: always …` / `always … begin : label`, `label: assert …;`, `entity … end`, `architecture … end`, `label: process … end process`, `function … end`; comments and strings skipped | the same HDL kinds |
 | Anything else, or no extra installed | a `{ … }` block with nesting, else an indentation block, starting at the first line that looks like the definition | `function`, `class`, `Class.method` |
 
-In an HDL, `function` means any subprogram (a task or procedure too), since a test is nominated by name rather than by the keyword that declared it; `task` and `procedure` are strict. `definition_scope` is `symbol` when a parser or the keyword scanner isolated exactly the named definition (a `Class.method` name resolves inside its class); `block` when the line heuristic cut a block starting at the first match of the name, which cannot tell two same-named definitions apart, so a method name duplicated across classes in one file resolves to the first; `file` when nothing could be isolated and the hash covers the whole file. Every scope is sound for the pin: any change to the hashed text, or a move of the name, changes the hash. `parser` is `ast`, `tree-sitter`, `keyword` or `lines` (absent for `file`). The extra downloads each grammar into a local cache on first use; where it is not installed or a grammar is unavailable the fallbacks apply and the attestation records that.
+In an HDL, `function` means any subprogram (a task or procedure too), since a test is nominated by name rather than by the keyword that declared it; `task` and `procedure` are strict. `definition_scope` is `symbol` when a parser or the keyword scanner isolated exactly the named definition (a `Class.method` name resolves inside its class); `block` when the line heuristic cut a block starting at the first match of the name, which cannot tell two same-named definitions apart, so a method name duplicated across classes in one file resolves to the first; `file` when nothing could be isolated and the hash covers the whole file. Every scope is sound for the pin: any change to the hashed text, or a move of the name, changes the hash. `parser` is `ast`, `tree-sitter`, `keyword` or `lines` (absent for `file`). Where the extra or its parsers are not installed (see [Parsers](#parsers)) the fallbacks apply and the attestation records that.
 
 Coverage formats accepted by `--coverage`: coverage.py JSON (`coverage json`; with `--show-contexts` lines are attributed to tests), LCOV (`.info` / `.lcov`, including what `verilator_coverage --write-info` writes), Cobertura XML and JaCoCo XML. The format is detected from the content. Reach is a claim about one test, so only a report that attributes lines to a test yields `reached`; an aggregate report is recorded as `suite_reached` (informational) and reach stays unknown. To attest reach in a language whose coverage tool has no per-test contexts, run each nominated test alone and write its report into one directory as `<test id>.<ext>` with `::` spelled `__` (for example `tests.test_guard__test_a.info`, or `test_a.info`); pass that directory to `--coverage` and each file is read as that test's own run.
 
@@ -1107,7 +1120,7 @@ A verdict of either type reports, beside the pass or fail, how many sites of the
 
 What makes the verdict worth something is what the check REFUSES:
 
-- A scope that matches nothing, a file it cannot read, a file whose extension names no language, a file the language's parser rejects, and a file in a language this install has no parser for are all failures. A pass never comes from an empty enumeration, and never from a search that saw a name without seeing what was handed to it. Reading a language other than Python needs the parsers: install `mipiti-verify[ast]` (the GitHub Action image already carries them). The refusal names the remedy.
+- A scope that matches nothing, a file it cannot read, a file whose extension names no language, a file the language's parser rejects, and a file in a language this install has no parser for are all failures. A pass never comes from an empty enumeration, and never from a search that saw a name without seeing what was handed to it. Reading a language other than Python needs the parsers: see [Parsers](#parsers) (the GitHub Action image already carries them). The refusal names the remedy.
 - A link anywhere in the region a scope entry searches is a refusal, matched or not: a pattern walk does not descend through a linked directory, and a linked file names content under a path the tree does not own, so an enumeration that met one would be short of what the entry names with nothing to say so. Name the target's own path.
 - A scope whose files come to more than 16 MiB together is a refusal, as is one over 5,000 files or holding a file over 2 MiB. Every file in scope is read and parsed at once, so a scope inside the other caps can still be more than a run can hold; that arrives as "narrow it", never as a killed job.
 - A chain of functions forwarding into a declared sink deeper than 12 hops is a refusal: the sink set had not closed over the scope when the budget ran out, and an unclosed sink set means sites that were never enumerated. Declare the outermost of them in `wrappers`.
@@ -1150,6 +1163,8 @@ python lock-deps.py
 ```
 
 This produces `requirements.lock` and `requirements-all.lock` with SHA-256 hashes. Commit them alongside `pyproject.toml` changes.
+
+The parsers are pinned in `src/mipiti_verify/languages/parsers.json`. `python scripts/pin_parsers.py <version>` rewrites it for one release of the grammar archives; compare each archive's SHA-256 it prints with the digest the release page shows before committing.
 
 ## License
 

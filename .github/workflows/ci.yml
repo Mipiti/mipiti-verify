@@ -172,12 +172,15 @@ jobs:
       - name: Install parsers for the definition locators
         # The formal checkers over definition location (formal/check_adapters.py,
         # A2/A5 parser arms) and the type checker's catalogue properties need the
-        # optional parser pack and the assertion catalogue; both hash-pinned via
-        # requirements-all.lock / requirements-dev.lock.
+        # optional parser binding and the assertion catalogue; both hash-pinned
+        # via requirements-all.lock / requirements-dev.lock.
         run: pip install --require-hashes -r requirements-all.lock
 
       - name: Install package and dev extras
         run: pip install --no-deps -e . && pip install --require-hashes -r requirements-dev.lock
+
+      - name: Install the grammars languages/parsers.json names, by hash
+        run: mipiti-verify parsers install && mipiti-verify parsers check
 
       # The HDL toolchains, and only those. Every other language a source
       # mutation checks is checked with the tool that also runs that
@@ -216,6 +219,14 @@ jobs:
         env:
           MIPITI_TEST_REQUIRE_TOOLCHAINS: "iverilog vvp verilator ghdl go cc javac"
         run: python -m pytest -v --ignore=tests/test_spec_invariants.py
+
+      - name: The action image reads every language with the network off
+        # The image as the release builds it, holding every parser a run
+        # loads. Run as the action runs it, with no network at all.
+        if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.docs_only != 'true' }}
+        run: |
+          docker build --quiet --tag mipiti-verify:pr .
+          docker run --rm --network none --entrypoint mipiti-verify mipiti-verify:pr parsers check
 
       - name: Log in to GHCR
         if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.docs_only != 'true' }}
@@ -440,6 +451,16 @@ jobs:
             sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' OneMachineKey.cfg > mk_check.cfg
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> mk_check.cfg
             expect_violation mk_check.cfg OneMachineKey.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: ParserLoad (OnlyPinnedOpened, OnlyPinnedLoaded, RunsFetchNothing, AbsenceIsSaid) ---"
+          tlc -config ParserLoad.cfg ParserLoad.tla
+          for pair in archive_unchecked:OnlyPinnedOpened file_unchecked:OnlyPinnedLoaded \
+                      run_fetches:RunsFetchNothing absence_unsaid:AbsenceIsSaid \
+                      none:WitLoaded none:WitSaid none:WitInstalled; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' ParserLoad.cfg > pl_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> pl_check.cfg
+            expect_violation pl_check.cfg ParserLoad.tla "$p" "$m" || exit 1
           done
         working-directory: formal
 

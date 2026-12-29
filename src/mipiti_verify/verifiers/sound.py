@@ -1143,7 +1143,7 @@ def _parse_backend(rel: str, language: str, content: str, features: frozenset):
         return None, (
             f"unparsed: {rel} (this build reads no call grammar for {language}; "
             f"narrow the scope to the languages it reads)")
-    from ..languages.definitions import get_parser
+    from ..languages.definitions import get_parser, parser_problem
 
     tried = 0
     for grammar in _GRAMMAR_FALLBACKS.get(language, (language,)):
@@ -1160,9 +1160,8 @@ def _parse_backend(rel: str, language: str, content: str, features: frozenset):
     if tried:
         return None, f"unparsed: {rel} (the {language} grammar reports syntax errors)"
     return None, (
-        f"unparsed: {rel} (no {language} parser is installed, so the arguments at its sites "
-        f"cannot be read; install the 'ast' extra of this package, or narrow the scope to "
-        f"the languages this install reads)")
+        f"unparsed: {rel} (the arguments at its sites cannot be read: {parser_problem(language)}; "
+        f"or narrow the scope to the languages this install reads)")
 
 
 def _signed_notes(project_root: Path, spec: EngineSpec) -> dict:

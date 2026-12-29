@@ -14,6 +14,12 @@ RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements-all.lock
 COPY . /action
 RUN pip install --no-cache-dir --no-deps "/action[all]"
 
+# The parsers for languages other than Python, each checked against the hash
+# the package names. A run reads them from here and fetches nothing; the
+# directory belongs to root, so a run cannot change them either.
+ENV MIPITI_PARSERS_DIR=/opt/mipiti/parsers
+RUN mipiti-verify parsers install && mipiti-verify parsers check
+
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
