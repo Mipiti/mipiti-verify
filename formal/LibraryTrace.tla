@@ -12,6 +12,14 @@
 (*           written, but where it goes is not a name                      *)
 (*   hidden  a name computed when it runs (a dynamic import, evaluated     *)
 (*           code): neither end can be read                                *)
+(*   open    a name taken from the library by a file that opens all of it  *)
+(*           (an include, a wildcard import): the file shows the name and  *)
+(*           that it opens the library, not that the name is from there    *)
+(* ``shown`` is what the text shows of each name: "apart", its file does   *)
+(* not open the library; "own", the repository declares the name, or the   *)
+(* declaration lists it as giving no access; "listed", the declaration     *)
+(* lists it as giving access; "unlisted", none of these. A name the        *)
+(* repository declares is the repository's, which is the language's rule.  *)
 (* A statement lies in a file: a read in the receiver's, a hand in the     *)
 (* giver's, a hidden one in either. ``scope`` is the holders in the        *)
 (* scope's files, the rest are in other files of the repository. ``good``  *)
@@ -38,12 +46,13 @@ CONSTANTS
     Holders,    \* names in the repository's files
     Lib,        \* the library itself
     MaxEdges,   \* statements in a program (a bound for TLC alone)
+    NameKinds,  \* what a name's text may show of it (all four, or fewer for TLC)
     Mutant      \* "none", or the guard a mutant drops
 
-Kinds == {"read", "hand", "hidden"}
+Kinds == {"read", "hand", "hidden", "open"}
 
 VARIABLES
-    edges, scope, good,     \* the program
+    edges, scope, good, shown,      \* the program
     linked,     \* files outside the scope found joined to it by imports
     needed,     \* those of them the scope runs: it imports them, or they are
                 \* imported by one it does
@@ -52,7 +61,8 @@ VARIABLES
     at,         \* holders the object has reached, running
     made        \* holders a call on it was made at
 
-vars == <<edges, scope, good, linked, needed, traced, phase, at, made>>
+program == <<edges, scope, good, shown>>
+vars == <<program, linked, needed, traced, phase, at, made>>
 
 M(name) == Mutant = name
 
@@ -62,6 +72,10 @@ WellPlaced(e) ==
     /\ e.kind = "read" => e.loc = e.to
     /\ e.kind = "hand" => e.from # Lib /\ e.loc = e.from
     /\ e.kind = "hidden" => e.loc \in {e.from, e.to}
+    /\ e.kind = "open" => e.from = Lib /\ e.loc = e.to
+
+\* What an opened library gives a name is not shown as anything else.
+OpenShown == \A e \in edges: e.kind = "open" => shown[e.to] \in {"listed", "unlisted"}
 
 Outside == Holders \ scope
 Seen == scope \cup linked
@@ -70,6 +84,7 @@ Runs == scope \cup needed
 TypeOK ==
     /\ edges \subseteq Edge /\ \A e \in edges: WellPlaced(e)
     /\ scope \subseteq Holders /\ good \subseteq Holders
+    /\ shown \in [Holders -> NameKinds] /\ OpenShown
     /\ linked \subseteq Outside /\ needed \subseteq linked /\ traced \subseteq Holders
     /\ phase \in {"scan", "passed", "failed"}
     /\ at \subseteq Holders \cup {Lib} /\ made \subseteq Holders
@@ -81,6 +96,7 @@ Programs ==
 Init ==
     /\ edges \in Programs
     /\ scope \in SUBSET Holders /\ good \in SUBSET Holders
+    /\ shown \in [Holders -> NameKinds] /\ OpenShown
     /\ linked = {} /\ needed = {} /\ traced = {} /\ phase = "scan" /\ at = {Lib} /\ made = {}
 
 (* Reading the program. *)
@@ -95,7 +111,7 @@ Joins(e) ==
 Link(e) ==
     /\ phase = "scan" /\ Joins(e)
     /\ linked' = linked \cup ({e.from, e.to} \cap Outside)
-    /\ UNCHANGED <<edges, scope, good, needed, traced, phase, at, made>>
+    /\ UNCHANGED <<program, needed, traced, phase, at, made>>
 
 \* The file a statement is in imports the other's.
 Imports(e) == e.kind # "hidden" /\ e.from # Lib /\ e.loc \in Runs
@@ -103,7 +119,7 @@ Imports(e) == e.kind # "hidden" /\ e.from # Lib /\ e.loc \in Runs
 Need(e) ==
     /\ phase = "scan" /\ Imports(e) /\ {e.from, e.to} \cap Outside \subseteq linked
     /\ needed' = needed \cup ({e.from, e.to} \cap Outside)
-    /\ UNCHANGED <<edges, scope, good, linked, traced, phase, at, made>>
+    /\ UNCHANGED <<program, linked, traced, phase, at, made>>
 
 Follows(e) ==
     /\ e.kind = "read" /\ e.loc \in Seen
@@ -112,9 +128,18 @@ Follows(e) ==
 Trace(e) ==
     /\ phase = "scan" /\ Follows(e)
     /\ traced' = traced \cup {e.to}
-    /\ UNCHANGED <<edges, scope, good, linked, needed, phase, at, made>>
+    /\ UNCHANGED <<program, linked, needed, phase, at, made>>
+
+\* A listed name in a file that opens the library is taken to be its.
+Listed(h) == h \in Seen /\ shown[h] = "listed" /\ ~M("open_untraced")
+
+TraceListed(h) ==
+    /\ phase = "scan" /\ Listed(h)
+    /\ traced' = traced \cup {h}
+    /\ UNCHANGED <<program, linked, needed, phase, at, made>>
 
 Closed ==
+    /\ \A h \in Holders: Listed(h) => h \in traced
     /\ \A e \in edges: Joins(e) => {e.from, e.to} \cap Outside \subseteq linked
     /\ \A e \in edges: Imports(e) => {e.from, e.to} \cap Outside \subseteq needed
                                      \/ M("needed_unread")
@@ -124,13 +149,14 @@ Clean ==
     /\ \A e \in edges: e.kind = "hand" /\ e.loc \in Seen =>
            e.from \notin traced \/ M("hand_unflagged")
     /\ \A e \in edges: e.kind = "hidden" => e.loc \notin Runs \/ M("hidden_unflagged")
+    /\ \A h \in Seen: shown[h] # "unlisted" \/ M("unlisted_unflagged")
     /\ traced \subseteq scope \/ M("outside_unflagged")
     /\ traced \cap scope \subseteq good
 
 Decide ==
     /\ phase = "scan" /\ (Closed \/ M("stops_early"))
     /\ phase' = IF Clean THEN "passed" ELSE "failed"
-    /\ UNCHANGED <<edges, scope, good, linked, needed, traced, at, made>>
+    /\ UNCHANGED <<program, linked, needed, traced, at, made>>
 
 (* The program running. *)
 
@@ -147,17 +173,17 @@ Move(e) ==
     /\ phase = "passed" /\ e.from \in at
     /\ e.kind = "hidden" => e.loc \in Ran    \* the stated remainder
     /\ at' = at \cup {e.to}
-    /\ UNCHANGED <<edges, scope, good, linked, needed, traced, phase, made>>
+    /\ UNCHANGED <<program, linked, needed, traced, phase, made>>
 
 Call(h) ==
     /\ phase = "passed" /\ h \in at
     /\ made' = made \cup {h}
-    /\ UNCHANGED <<edges, scope, good, linked, needed, traced, phase, at>>
+    /\ UNCHANGED <<program, linked, needed, traced, phase, at>>
 
 Next ==
     \/ \E e \in edges: Link(e) \/ Need(e) \/ Trace(e) \/ Move(e)
     \/ Decide
-    \/ \E h \in Holders: Call(h)
+    \/ \E h \in Holders: Call(h) \/ TraceListed(h)
 
 Spec == Init /\ [][Next]_vars
 
@@ -176,4 +202,5 @@ Symmetric == Permutations(Holders)
 WitCalled == made = {}
 WitFar == ~(\E e \in edges: e.from \in at /\ e.from # Lib /\ e.to \in made /\ e.from # e.to)
 WitFailed == phase # "failed"
+WitOpened == ~(\E e \in edges: e.kind = "open" /\ e.to \in made)
 =============================================================================

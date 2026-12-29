@@ -474,6 +474,15 @@ jobs:
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> lt_check.cfg
             expect_violation lt_check.cfg LibraryTrace.tla "$p" "$m" || exit 1
           done
+          echo "--- TLC: LibraryTrace, files that open the library (PassedCallsAreGood) ---"
+          tlc -config LibraryTraceOpen.cfg LibraryTrace.tla
+          for pair in open_untraced:PassedCallsAreGood unlisted_unflagged:PassedCallsAreGood \
+                      none:WitOpened; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' LibraryTraceOpen.cfg > lt_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> lt_check.cfg
+            expect_violation lt_check.cfg LibraryTrace.tla "$p" "$m" || exit 1
+          done
         working-directory: formal
 
   audit-tlc:

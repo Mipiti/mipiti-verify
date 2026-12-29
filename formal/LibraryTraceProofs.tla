@@ -2,7 +2,8 @@
 \* Proof of LibraryTrace.tla's PassedCallsAreGood for any set of holders, any
 \* program of any number of statements, any scope and runs of any length,
 \* checked by TLAPS (tlapm). TLC checks it for programs of three statements
-\* over three holders. Only the shipped guards are proved (Mutant = "none");
+\* over three holders (LibraryTrace.cfg), and of two with files that open the
+\* library (LibraryTraceOpen.cfg). Only the shipped guards are proved (Mutant = "none");
 \* the mutants are the model checker's.
 
 EXTENDS LibraryTrace, TLAPS
@@ -22,7 +23,7 @@ NotRunning == phase # "passed" => at = {Lib} /\ made = {}
 
 Inv == TypeOK /\ Passed /\ NotRunning
 
-USE Shipped DEF M
+USE Shipped DEF M, program, Listed, OpenShown
 
 LEMMA InitInv == Init => Inv
 <1>1. ASSUME NEW s \in Programs PROVE s \subseteq Edge /\ \A e \in s: WellPlaced(e)
@@ -54,7 +55,7 @@ LEMMA MoveStep ==
     ASSUME Inv, NEW e \in edges, Move(e)
     PROVE  Inv'
 <1>1. /\ phase = "passed" /\ e.from \in at /\ at' = at \cup {e.to}
-      /\ UNCHANGED <<edges, scope, good, linked, needed, traced, phase, made>>
+      /\ UNCHANGED <<program, linked, needed, traced, phase, made>>
     BY DEF Move
 <1>2. /\ Closed /\ Clean /\ \A h \in at: h \in Seen => h \in traced
       /\ made \subseteq at \cap Holders
@@ -81,7 +82,11 @@ LEMMA MoveStep ==
     <2>3. CASE e.kind = "hidden"
         <3>1. e.loc \in Runs BY <2>3, <1>2, RanIsRuns DEF Move, Inv
         <3> QED BY <3>1, <2>3, <1>2 DEF Clean
-    <2> QED BY <2>1, <2>2, <2>3, <1>3 DEF Kinds
+    <2>4. CASE e.kind = "open"
+        <3>1. shown[e.to] \in {"listed", "unlisted"} BY <2>4 DEF Inv, TypeOK
+        <3>2. shown[e.to] # "unlisted" BY <1>4, <1>2 DEF Clean
+        <3> QED BY <3>1, <3>2, <1>4, <1>3, <1>2 DEF Closed
+    <2> QED BY <2>1, <2>2, <2>3, <2>4, <1>3 DEF Kinds
 <1>5. \A h \in at': h \in Seen' => h \in traced' BY <1>1, <1>2, <1>4 DEF Seen
 <1>6. Closed' /\ Clean' BY <1>1, <1>2 DEF Closed, Clean, Joins, Imports, Follows, Seen, Runs, Outside
 <1> QED BY <1>1, <1>2, <1>3, <1>5, <1>6 DEF Inv, TypeOK, Passed, NotRunning, Outside
@@ -101,10 +106,12 @@ LEMMA NextInv == Inv /\ [Next]_vars => Inv'
 <1>5. CASE Decide BY <1>5, DecideStep
 <1>6. ASSUME NEW h \in Holders, Call(h) PROVE Inv'
     <2>1. phase = "passed" /\ h \in at /\ made' = made \cup {h}
-          /\ UNCHANGED <<edges, scope, good, linked, needed, traced, phase, at>>
+          /\ UNCHANGED <<program, linked, needed, traced, phase, at>>
         BY <1>6 DEF Call
     <2> QED BY <2>1 DEF Inv, TypeOK, Passed, NotRunning, Closed, Clean, Joins, Imports, Follows, Seen, Runs, Outside
-<1> QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF Next
+<1>8. ASSUME NEW h \in Holders, TraceListed(h) PROVE Inv'
+    BY <1>8 DEF TraceListed, Inv, TypeOK, Passed, NotRunning, Outside
+<1> QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF Next
 
 LEMMA InvSuffices == Inv => PassedCallsAreGood
 <1> SUFFICES ASSUME Inv, NEW h \in made, Near(h) PROVE h \in good
