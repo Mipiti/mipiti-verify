@@ -407,6 +407,92 @@ def _cases() -> List[Case]:
         ),
     ]
 
+    safe_sql = {"boundary_type": "SafeSql", "constructors": ["SafeSql.literal"],
+                "property": "The driver accepts only SafeSql."}
+    cases += [
+        Case(
+            "python: a parameter of the same name as a constant",
+            {"src/a.py": "Q = \"SELECT 1\"\n\ndef go(conn, Q):\n    conn.execute(Q)\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal", "named_constant"],
+             "property": "Every statement is a constant."},
+            unsafe={"src/a.py:4"},
+        ),
+        Case(
+            "python: a caught error of the same name as a constant",
+            {"src/a.py": "Q = \"SELECT 1\"\n\ndef go(conn):\n    try:\n        conn.commit()\n"
+                         "    except ValueError as Q:\n        conn.execute(Q)\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal", "named_constant"],
+             "property": "Every statement is a constant."},
+            unsafe={"src/a.py:7"},
+        ),
+        Case(
+            "typed_boundary: a parameter of the same name as a construction",
+            {"src/a.py": "def fixed(conn):\n    ok = SafeSql.literal(\"SELECT 1\")\n    conn.execute(ok)\n\n"
+                         "def go(conn, ok):\n    conn.execute(ok)\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, **safe_sql},
+            mode=MODE_TYPED_BOUNDARY, unsafe={"src/a.py:6"},
+        ),
+        Case(
+            "typed_boundary: a constructed value changed before it is passed",
+            {"src/a.py": "def go(conn, raw):\n    ok = SafeSql.literal(\"SELECT 1\")\n    ok.text = raw\n"
+                         "    conn.execute(ok)\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, **safe_sql},
+            mode=MODE_TYPED_BOUNDARY, unsafe={"src/a.py:4"},
+        ),
+        Case(
+            "python: unpacked arguments before the guarded index",
+            {"src/a.py": "def go(conn, rest):\n    conn.run(*rest, \"SELECT 1\")\n"},
+            {"scope": ["src/a.py"], "sinks": [_sink("run", positions=[1])], "safe_forms": ["literal"],
+             "property": "The statement is a literal."},
+            unsafe={"src/a.py:2"},
+        ),
+        Case(
+            "python: a guarded index filled by a keyword",
+            {"src/a.py": "def go(conn, raw):\n    conn.execute(params=\"x\", sql=raw)\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "The statement is a literal."},
+            unsafe={"src/a.py:2"},
+        ),
+        Case(
+            "python: a guarded keyword passed by its place",
+            {"src/a.py": "def go(conn, raw):\n    conn.execute(raw, mode=\"r\")\n"},
+            {"scope": ["src/a.py"], "sinks": [_sink("execute", positions=["sql", "mode"])],
+             "safe_forms": ["literal"], "property": "The statement is a literal."},
+            unsafe={"src/a.py:2"},
+        ),
+        Case(
+            "javascript: a parameter of the same name as a constant",
+            {"src/a.js": "const Q = \"SELECT 1\";\nfunction go(db, Q) {\n  db.query(Q);\n}\n"},
+            {"scope": ["src/a.js"], "sinks": [_sink("query", positions=[0])],
+             "safe_forms": ["literal", "named_constant"], "property": "Every statement is a constant."},
+            unsafe={"src/a.js:3"}, language="javascript",
+        ),
+        Case(
+            "javascript: unpacked arguments before the guarded index",
+            {"src/a.js": "function go(db, rest) {\n  db.query(...rest, \"SELECT 1\");\n}\n"},
+            {"scope": ["src/a.js"], "sinks": [_sink("query", positions=[1])],
+             "safe_forms": ["literal"], "property": "The statement is a literal."},
+            unsafe={"src/a.js:2"}, language="javascript",
+        ),
+        Case(
+            "go: a parameter of the same name as a constant",
+            {"src/a.go": "package a\n\nconst Q = \"SELECT 1\"\n\nfunc Run(db *DB, Q string) {\n\tdb.Query(Q)\n}\n"},
+            {"scope": ["src/a.go"], "sinks": [_sink("Query", positions=[0])],
+             "safe_forms": ["literal", "named_constant"], "property": "Every statement is a constant."},
+            unsafe={"src/a.go:6"}, language="go",
+        ),
+        Case(
+            "systemverilog: a port of the same name as another module's constant",
+            {"rtl/a.sv": "module a;\n  localparam KEY = 8'h00;\nendmodule\n"
+                         "module b (input logic clk, input logic [7:0] KEY);\n  logic [7:0] cfg_reg;\n"
+                         "  always_ff @(posedge clk) begin\n    cfg_reg <= KEY;\n  end\nendmodule\n"},
+            {"scope": ["rtl/a.sv"], "sinks": [_sink("cfg_reg", kind="assign")],
+             "safe_forms": ["literal", "named_constant"],
+             "property": "The configuration register takes only constants."},
+            unsafe={"rtl/a.sv:7"}, language="systemverilog",
+        ),
+    ]
+
     cases += [
         Case(
             "javascript: a template literal with a substitution",

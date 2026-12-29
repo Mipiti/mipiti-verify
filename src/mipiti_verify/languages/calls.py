@@ -515,6 +515,19 @@ class Argument(NamedTuple):
     index: int           # 0-based position among the site's arguments
     name: str            # keyword / port name, "" for a positional argument
     node: object         # the value node
+    spread: bool = False  # unpacked: it fills this position and any after it
+
+
+# An argument that stands for any number of them.
+_SPREADS = frozenset({"spread_element", "spread_expression", "splat_argument", "hash_splat_argument",
+                      "variadic_unpacking", "variadic_argument", "parameter_pack_expansion"})
+
+
+def _is_spread(node) -> bool:
+    if node.type in _SPREADS:
+        return True
+    kids = named_children(node)
+    return len(kids) == 1 and kids[0].type in _SPREADS and node.type in _WRAPPERS
 
 
 def _unwrap(node, table: CallTable):
@@ -588,7 +601,9 @@ def arguments_of(node, table: CallTable) -> list:
                 if len(kids) >= 2:
                     name = text(kids[0]).strip()
                     value = kids[-1]
-            out.append(Argument(index, name, _unwrap(value, table)))
+            if child.type == "hash_splat_argument":
+                name = "**"
+            out.append(Argument(index, name, _unwrap(value, table), _is_spread(child)))
             index += 1
     return out
 
@@ -864,24 +879,122 @@ def _is_top_level(node) -> bool:
     return True
 
 
+# Nodes every name in which is bound by the node: a parameter, a caught
+# error, a pattern a value is taken apart by. A name bound by one of these is
+# another value than a constant of the same name, wherever it is read.
+_BINDERS = frozenset({
+    "parameter", "formal_parameter", "closure_parameters", "lambda_parameters", "lambda_parameter",
+    "implicit_parameter", "catch_formal_parameter", "catch_declaration", "exception_variable",
+    "structured_binding_declarator", "left_assignment_list", "multi_variable_declaration",
+    "declaration_expression", "class_parameter", "identifier_list",
+    "list_of_port_identifiers", "list_of_genvar_identifiers", "static_variable_declaration",
+    "global_declaration"})
+# The same, where only the named field of the node is bound.
+_BINDER_FIELDS = {
+    "arrow_function": ("parameter",), "lambda_expression": ("parameters",),
+    "catch_clause": ("parameter", "name"), "instanceof_expression": ("name",),
+    "for_in_statement": ("left",), "foreach_statement": ("left",), "range_clause": ("left",),
+    "enhanced_for_statement": ("name",), "for_range_loop": ("declarator",),
+    "for_expression": ("pattern",), "for": ("pattern",), "for_statement": ("item",),
+    "let_condition": ("pattern",), "let_declaration": ("pattern",), "match_arm": ("pattern",),
+    "type_switch_statement": ("alias",), "if_statement": ("bound_identifier",),
+    "guard_statement": ("bound_identifier",), "while_statement": ("bound_identifier",),
+    "catch_block": ("error",), "short_var_declaration": ("left",), "assignment_statement": ("left",),
+    "var_spec": ("name",), "const_spec": ("name",), "assignment_expression": ("left",),
+    "init_declarator": ("declarator",), "declaration": ("declarator",),
+    "variable_declarator": ("name",), "property_declaration": ("name",), "resource": ("name",),
+    "operator_assignment": ("left",), "augmented_assignment_expression": ("left",),
+    "receive_statement": ("left",), "from_clause": ("name",), "ansi_port_declaration": ("port_name",),
+    "variable_decl_assignment": ("name",), "parameter_specification": ("name",)}
+# The same, where the names are the node's own children of these types.
+_BINDER_CHILDREN = {
+    "variable_declaration": ("simple_identifier",), "catch_block": ("simple_identifier",),
+    "foreach_statement": ("variable_name", "pair", "by_ref", "list_literal"),
+    "variable_decl_assignment": ("simple_identifier",), "net_decl_assignment": ("simple_identifier",),
+    "genvar_initialization": ("simple_identifier",)}
+# Inside a binder, what is read rather than bound: a type, a default, a size.
+_READ_FIELDS = ("type", "value", "default_value", "size", "returns", "return_type", "right",
+                "arguments", "index", "indices", "object", "operand", "argument")
+_READ_TYPES = frozenset({
+    "subtype_indication", "type_annotation", "user_type", "data_type", "data_type_or_implicit",
+    "packed_dimension", "unpacked_dimension", "variable_dimension", "default_expression", "expression",
+    "constant_expression", "class_type", "type_list", "catch_type", "indexing_suffix", "call_suffix",
+    "bracketed_argument_list", "subscript_argument_list", "select", "select1", "bit_select",
+    "constant_select", "constant_select1", "constant_bit_select"})
+# An element of a value: the value is what a store changes, never its index.
+_INDEXED = frozenset({"subscript_expression", "index_expression", "array_access", "ambiguous_name",
+                      "element_access_expression", "element_reference"})
+# A member of a value: a store changes the member and the value holding it.
+_MEMBER = frozenset({"member_expression", "member_access_expression", "field_access",
+                     "field_expression", "selector_expression"})
+
+
+def _bound_in(node, table: CallTable) -> Iterator:
+    """The identifier nodes a binder binds: every one in it that is not part
+    of a type, a default value, a size or an index."""
+    if node.type in table.identifiers and not any(c.is_named for c in node.children) \
+            or node.type in ("shorthand_property_identifier_pattern", "hash_key_symbol"):
+        yield node
+        return
+    if node.type in _INDEXED or node.type in _MEMBER:
+        for child in named_children(node)[:1 if node.type in _INDEXED else None]:
+            yield from _bound_in(child, table)
+        return
+    read = {found.id for name in _READ_FIELDS for found in [field(node, name)] if found is not None}
+    default = False
+    for child in node.children:
+        if child.type in ("=", ","):
+            default = child.type == "="
+        elif child.is_named and not default and child.id not in read and child.type not in _READ_TYPES:
+            yield from _bound_in(child, table)
+
+
+def _binders(node, table: CallTable) -> Iterator:
+    kind = node.type
+    if kind in _BINDERS or kind in table.parameters or (
+            kind.endswith("_pattern") and kind not in table.literals) or kind == "pattern":
+        yield node
+    for name in _BINDER_FIELDS.get(kind, ()):
+        for index, child in enumerate(node.children):
+            if child.is_named and node.field_name_for_child(index) == name:
+                yield child
+    kinds = _BINDER_CHILDREN.get(kind, ())
+    if kinds:
+        # A foreach reads its first child, the collection, and binds the rest.
+        kids = named_children(node)
+        for child in kids[1:] if kind == "foreach_statement" else kids:
+            if child.type in kinds:
+                yield child
+
+
 def binding_counts(root, table: CallTable) -> dict:
-    """How many times each name is bound (declared or assigned) in a tree,
-    so a constant is one bound exactly once."""
-    counts: dict = {}
+    """How many times each name is bound in a tree (declared, assigned, a
+    parameter, a loop's or a pattern's name, a caught error), so a constant is
+    one bound exactly once."""
+    bound: dict = {}
+
+    def add(name: str, node) -> None:
+        if name:
+            bound.setdefault(name, set()).add((node.start_byte, node.end_byte))
+
     for node in walk(root):
-        if node.type in table.declarations or node.type in table.constants:
+        found = None
+        if node.type in table.assignments:
+            stored = assignment_of(node, table)
+            for ident in _bound_in(stored[0], table) if stored is not None else ():
+                add(text(ident).strip(), ident)
+        elif node.type in table.declarations or node.type in table.constants:
             found = declaration_of(node, table)
-            if found is not None:
-                name = leaf_name(found[0], table)
-                if name:
-                    counts[name] = counts.get(name, 0) + 1
-        elif node.type in table.assignments:
-            found = assignment_of(node, table)
-            if found is not None:
-                name = leaf_name(found[0], table)
-                if name:
-                    counts[name] = counts.get(name, 0) + 1
-    return counts
+        if found is not None:
+            last = found[0]
+            for n in walk(found[0]):
+                if n.type in table.identifiers and not any(c.is_named for c in n.children):
+                    last = n
+            add(leaf_name(found[0], table), last)
+        for binder in _binders(node, table):
+            for ident in _bound_in(binder, table):
+                add(text(ident).strip(), ident)
+    return {name: len(places) for name, places in bound.items()}
 
 
 def constant_bindings(root, table: CallTable, classify) -> dict:

@@ -221,6 +221,48 @@ class SinkSpec:
         return index in self.positions or (name != "" and name in self.positions)
 
 
+# Keyword arguments unpacked from a mapping: they may carry any name.
+_UNPACKED_KEYWORDS = "**"
+
+# Languages whose argument labels keep the declared order, so a labelled
+# argument is also at its index.
+_ORDERED_LABELS = frozenset({"swift"})
+
+
+def _guarded(spec: SinkSpec, args: list, *, ordered_labels: bool = False) -> list:
+    """Which arguments of one site are guarded, for ``args`` in order as
+    ``(index, name, unpacked)``.
+
+    An argument is guarded where it may be the value of a declared position.
+    A declared index is filled by the argument written at it, or by any
+    argument from an unpacked one on, whose length is not known. A declared
+    index nothing written there fills may be filled by a keyword, and a
+    declared name no keyword gives may be filled by an argument written at an
+    index the declaration does not name: which one is a fact about the
+    callee, so each of them is guarded.
+    """
+    if spec.positions is None:
+        return [True] * len(args)
+    indexes = {p for p in spec.positions if isinstance(p, int)}
+    names = {p for p in spec.positions if not isinstance(p, int)}
+    placed = {i for i, name, spread in args if (name == "" or ordered_labels) and not spread}
+    first_spread = min((i for i, name, spread in args if spread and name == ""), default=None)
+    index_open = any(p not in placed or (first_spread is not None and p >= first_spread) for p in indexes)
+    name_open = bool(names - {name for _i, name, _s in args})
+    out: list = []
+    for index, name, _spread in args:
+        shifted = first_spread is not None and index >= first_spread and any(p >= index for p in indexes)
+        if name == _UNPACKED_KEYWORDS:
+            out.append(index_open or name_open)
+        elif name and not ordered_labels:
+            out.append(name in names or index_open)
+        elif name:
+            out.append(name in names or index in indexes or shifted)
+        else:
+            out.append(index in indexes or shifted or name_open)
+    return out
+
+
 # The sink kinds whose declared name denotes something CALLED. A store to a
 # named target and an instantiated module are named again at every read of
 # them, so the two rules that read a bare occurrence of a sink's name --
@@ -493,17 +535,44 @@ class _PythonBackend:
 
     # -- bindings ---------------------------------------------------------
     def _binding_counts(self) -> dict:
+        """How many times each name is bound anywhere in the file, by any form
+        Python binds a name with. A name bound twice is no constant and no
+        single construction: where it is read, it may be either value."""
         counts: dict = {}
+        self.last_star_import = 0
         for node in ast.walk(self.tree):
+            names: list = []
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                counts[node.id] = counts.get(node.id, 0) + 1
+                names = [node.id]
+            elif isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, ast.Store):
+                # A store into a value changes the value the name holds.
+                base = node.value
+                while isinstance(base, (ast.Attribute, ast.Subscript)):
+                    base = base.value
+                names = [base.id] if isinstance(base, ast.Name) else []
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                counts[node.name] = counts.get(node.name, 0) + 1
+                names = [node.name]
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                for alias in node.names:
-                    name = (alias.asname or alias.name).split(".")[0]
+                names = [(alias.asname or alias.name).split(".")[0] for alias in node.names]
+                if "*" in names:
+                    self.last_star_import = max(self.last_star_import, node.lineno)
+            elif isinstance(node, ast.arg):
+                names = [node.arg]
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+                names = [node.name]
+            elif isinstance(node, ast.MatchMapping):
+                names = [node.rest]
+            elif type(node).__name__ in ("TypeVar", "ParamSpec", "TypeVarTuple"):
+                names = [node.name]
+            for name in names:
+                if name:
                     counts[name] = counts.get(name, 0) + 1
         return counts
+
+    def _bound_once(self, name: str, node) -> bool:
+        """Whether ``node`` is the one binding of ``name``. A later
+        ``import *`` may bind it again under a name this file does not show."""
+        return self.bindings.get(name, 0) == 1 and node.lineno > self.last_star_import
 
     def _scope_level(self, node) -> bool:
         parent = self.parents.get(node)
@@ -527,7 +596,7 @@ class _PythonBackend:
             if not targets or value is None or not self._scope_level(node):
                 continue
             name = targets[0].id
-            if self.bindings.get(name, 0) != 1:
+            if not self._bound_once(name, node):
                 continue
             if _py_is_literal(value):
                 out[name] = C.Form(C.FORM_NAMED_CONSTANT, f"'{name}' is bound once to a literal", "")
@@ -636,7 +705,7 @@ class _PythonBackend:
                     and isinstance(node.value, ast.Call):
                 name = node.targets[0].id
                 leaf, path = _py_leaf(node.value.func), _py_path(node.value.func)
-                if (leaf in ctors or path in ctors) and self.bindings.get(name, 0) == 1:
+                if (leaf in ctors or path in ctors) and self._bound_once(name, node):
                     bound[name] = True
         return bound
 
@@ -646,8 +715,13 @@ class _PythonBackend:
             args.append((i, "", a))
         base = len(call.args)
         for j, kw in enumerate(call.keywords):
-            args.append((base + j, kw.arg or "**", kw.value))
+            args.append((base + j, kw.arg or _UNPACKED_KEYWORDS, kw.value))
         return args
+
+    def _guarded_arguments(self, spec: SinkSpec, call) -> list:
+        """Each argument of a call beside whether ``spec`` guards it."""
+        args = self._arguments(call)
+        return list(zip(args, _guarded(spec, [(i, n, isinstance(e, ast.Starred)) for i, n, e in args])))
 
     def analyse(self, sinks: dict, boundary: dict) -> FileReport:
         report = FileReport(self.rel, "python", self.parser)
@@ -663,9 +737,8 @@ class _PythonBackend:
                 spec = _match_sink(sinks, leaf, path, (C.KIND_CALL, C.KIND_CONSTRUCTOR, C.KIND_MACRO))
                 if spec is not None:
                     site = SiteRecord(self.rel, node.lineno, spec.kind, leaf, path, declared=spec.declared)
-                    for index, name, expr in self._arguments(node):
-                        guarded = spec.guards(index, name)
-                        if name == "**":
+                    for (index, name, expr), guarded in self._guarded_arguments(spec, node):
+                        if name == _UNPACKED_KEYWORDS:
                             form = C.Form(C.FORM_VIOLATION, "unpacked keyword arguments", "")
                         else:
                             form = self._classify(expr, boundary)
@@ -812,8 +885,8 @@ class _PythonBackend:
                                    (C.KIND_CALL, C.KIND_CONSTRUCTOR, C.KIND_MACRO))
                 if spec is None:
                     continue
-                for index, name, expr in self._arguments(inner):
-                    if spec.guards(index, name) and any(
+                for (_index, _name, expr), guarded in self._guarded_arguments(spec, inner):
+                    if guarded and any(
                             isinstance(n, ast.Name) and n.id in params for n in ast.walk(expr)):
                         found[node.name] = SinkSpec(node.name, C.KIND_CALL, None, declared=False, origin="wrapper")
                         break
@@ -897,11 +970,10 @@ class _TreeSitterBackend:
                 spec = _match_sink(sinks, leaf, path, kinds)
                 if spec is not None:
                     site = SiteRecord(self.rel, C.line_of(node), spec.kind, leaf, path, declared=spec.declared)
-                    for arg in C.arguments_of(node, t):
-                        form = C.classify_value(arg.node, t, self.constants, boundary)
-                        site.args.append(ArgRecord(arg.index, arg.name, spec.guards(arg.index, arg.name),
-                                                   form.form, form.reason, form.boundary,
-                                                   aggregate=form.aggregate, elements=form.elements))
+                    for arg, guarded in self._guarded_arguments(spec, C.arguments_of(node, t)):
+                        form = self._argument_form(arg, boundary)
+                        site.args.append(ArgRecord(arg.index, arg.name, guarded, form.form, form.reason,
+                                                   form.boundary, aggregate=form.aggregate, elements=form.elements))
                     report.sites.append(site)
                     if callee is not None and C.named_children(callee) and not all(
                             n.type in t.identifiers for n in C.walk(callee)
@@ -912,7 +984,7 @@ class _TreeSitterBackend:
                     site = SiteRecord(self.rel, C.line_of(node), C.KIND_CONSTRUCTOR, leaf, path,
                                       category="construction", note=f"construction of {boundary['type']}")
                     for arg in C.arguments_of(node, t):
-                        form = C.classify_value(arg.node, t, self.constants, {})
+                        form = self._argument_form(arg, {})
                         if form.form not in (C.FORM_LITERAL, C.FORM_NAMED_CONSTANT, C.FORM_LITERAL_CONCAT):
                             form = C.Form(C.FORM_VIOLATION, f"construction from a non-literal ({form.reason})", "")
                         site.args.append(ArgRecord(arg.index, arg.name, True, form.form, form.reason))
@@ -945,11 +1017,10 @@ class _TreeSitterBackend:
                 if spec is None:
                     continue
                 site = SiteRecord(self.rel, C.line_of(node), C.KIND_INSTANTIATE, leaf, path, declared=spec.declared)
-                for arg in args:
-                    form = C.classify_value(arg.node, t, self.constants, boundary)
-                    site.args.append(ArgRecord(arg.index, arg.name, spec.guards(arg.index, arg.name),
-                                               form.form, form.reason, form.boundary,
-                                               aggregate=form.aggregate, elements=form.elements))
+                for arg, guarded in self._guarded_arguments(spec, args):
+                    form = self._argument_form(arg, boundary)
+                    site.args.append(ArgRecord(arg.index, arg.name, guarded, form.form, form.reason,
+                                               form.boundary, aggregate=form.aggregate, elements=form.elements))
                 report.sites.append(site)
             elif nt in t.macro_definitions and FEATURE_ESCAPES not in self.features:
                 name = C.field(node, "name")
@@ -980,6 +1051,17 @@ class _TreeSitterBackend:
                 {c.rsplit(".", 1)[-1] for c in boundary.get("constructors", set())})
         report.sites.extend(self._related(sinks))
         return report
+
+    def _guarded_arguments(self, spec: SinkSpec, args: list) -> list:
+        """Each argument beside whether ``spec`` guards it."""
+        flags = _guarded(spec, [(a.index, a.name, a.spread) for a in args],
+                         ordered_labels=self.language in _ORDERED_LABELS)
+        return list(zip(args, flags))
+
+    def _argument_form(self, arg, boundary: dict) -> C.Form:
+        if arg.spread:
+            return C.Form(C.FORM_VIOLATION, "unpacked arguments", "")
+        return C.classify_value(arg.node, self.table, self.constants, boundary)
 
     def _escape(self, node, callee, leaf: str, path: str, report: FileReport) -> None:
         t = self.table
@@ -1095,7 +1177,8 @@ class _TreeSitterBackend:
                         args = pair[1] if spec else []
                 if spec is None:
                     continue
-                if any(spec.guards(a.index, a.name) and C.mentions(a.node, params, t) for a in args):
+                if any(guarded and C.mentions(a.node, params, t)
+                       for a, guarded in self._guarded_arguments(spec, args)):
                     found[name] = SinkSpec(name, C.KIND_CALL, None, declared=False, origin="wrapper")
                     break
         return found
