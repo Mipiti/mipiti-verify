@@ -77,6 +77,7 @@ FEATURE_REBINDINGS = "library_rebindings"
 FEATURE_EXPORTS = "library_exports"
 FEATURE_PLACES = "library_places"
 FEATURE_COMPUTED = "library_computed"
+FEATURE_HANDED = "library_handed"
 
 # Names that import or run what the source does not show. ``compile``,
 # ``eval`` and ``exec`` count as bare names only: ``re.compile`` is another
@@ -126,6 +127,7 @@ class Summary:
     star: bool = False
     computed: tuple = ()                 # Findings: names the source does not show
     unparsed: str = ""
+    functions: frozenset = frozenset()   # names of the functions and classes defined
 
 
 def _leaf(node) -> str:
@@ -272,7 +274,8 @@ def _summarise(content: str, content_hash: str) -> Summary:
             if path:
                 imports.append(Imported(0, path, False))
     return Summary(content_hash, tuple(dict.fromkeys(imports)), frozenset(taken), frozenset(names), star,
-                   tuple(_computed(nodes)))
+                   tuple(_computed(nodes)), functions=frozenset(
+                       n.name for n in nodes if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))))
 
 
 # Summaries of files read in this process, by content: a run evaluates one
@@ -323,8 +326,10 @@ class _Reader:
     """Reads one tree for one sink, given what other files export."""
 
     def __init__(self, tree, parents: dict, sink: LibrarySink, exports: dict, carried: set,
-                 carrier_paths: set, star: bool, features: frozenset) -> None:
+                 carrier_paths: set, star: bool, features: frozenset, functions: frozenset = frozenset()) -> None:
         self.features = features
+        self.functions = functions      # every function and class the scope defines, by name
+        self.given: set = set()         # values handed to the library, as written
         self.tree, self.parents, self.sink = tree, parents, sink
         self.exports, self.carried, self.carrier_paths, self.star = exports, carried, carrier_paths, star
         self.out = FileTrace()
@@ -474,6 +479,42 @@ class _Reader:
             return self.exports[name]
         return CARRIER if (name,) in self.carrier_paths or name in self.carried else None
 
+    # -- what the library is given ---------------------------------------------
+    def _hand(self, call) -> bool:
+        """The library may call a function it is given with its own object,
+        and may put the object in any other value. Whether a name was new."""
+        grew = False
+        for given in [*call.args, *(k.value for k in call.keywords)]:
+            for node in ast.walk(given):
+                if isinstance(node, ast.Lambda):
+                    a = node.args
+                    for arg in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]:
+                        if arg is not None:
+                            grew |= self._bind(arg.arg, ACCESS, arg)
+                elif isinstance(node, (ast.Name, ast.Attribute)):
+                    parent = self.parents.get(node)
+                    if isinstance(parent, ast.Attribute) or (isinstance(parent, ast.Call) and parent.func is node):
+                        continue
+                    if _leaf(node) in self.functions:
+                        self._escape(node, _leaf(node), dotted(node),
+                                     f"a function is handed to {self.sink.library}, which may call it with its object")
+                    elif dotted(node) not in self.given:
+                        self.given.add(dotted(node))
+                        grew = True
+        return grew
+
+    def _on_a_given_value(self, call) -> bool:
+        """The sink's name called on a value the library was given, or on
+        anything read out of one."""
+        node = call.func
+        if not isinstance(node, ast.Attribute) or node.attr != self.sink.callee:
+            return False
+        while isinstance(node, (ast.Attribute, ast.Subscript, ast.Call, ast.Await)):
+            node = node.func if isinstance(node, ast.Call) else node.value
+            if isinstance(node, (ast.Name, ast.Attribute)) and dotted(node) in self.given:
+                return True
+        return False
+
     # -- the pass -------------------------------------------------------------
     def read(self) -> FileTrace:
         self.globals = {n for node in ast.walk(self.tree) if isinstance(node, ast.Global) for n in node.names}
@@ -481,6 +522,7 @@ class _Reader:
         imports = [n for n in nodes if isinstance(n, (ast.Import, ast.ImportFrom))]
         rebindings = [n for n in nodes if isinstance(n, (ast.Assign, ast.AnnAssign, ast.withitem))
                       and FEATURE_REBINDINGS not in self.features]
+        calls = [n for n in nodes if isinstance(n, ast.Call)]
         # Names first, to a fixed point: a rebinding may be written above
         # what it rebinds. Each round binds a new name or ends, and a name's
         # kind only ever widens, so the rounds are bounded by the names.
@@ -497,6 +539,10 @@ class _Reader:
                     continue
                 for target in targets:
                     grew |= self._bind(target.id, kind, target)
+            if FEATURE_HANDED not in self.features:
+                for node in calls:
+                    if self.kind(node.func) in _HELD:
+                        grew |= self._hand(node)
         self.kinds = {}
         for node in nodes:
             if isinstance(node, (ast.Name, ast.Attribute, ast.Call, ast.Await, ast.Subscript)):
@@ -509,6 +555,8 @@ class _Reader:
                         self.out.sites.append(node)
                         if called == UNBOUND:
                             self.out.unbound.append(node)
+                    elif called is None and self._on_a_given_value(node):
+                        self.out.sites.append(node)
                     elif called in _HELD and _leaf(node.func) not in self.sink.access:
                         self.out.related.append(node)
         if self.out.held:
@@ -596,8 +644,9 @@ class LibraryTrace:
         self.quoted: tuple = ()         # the files a refusal says something of
         self.contents = {rel: content for rel, _language, content in files}
         self.summaries = {rel: summary_of(content) for rel, content in self.contents.items()}
+        self.functions = frozenset().union(*(s.functions for s in self.summaries.values()))
         self.trees: dict = {}
-        self.traces: dict = {}          # (sink key, rel) -> FileTrace
+        self.traces: dict = {}         # (sink key, rel) -> FileTrace
         self.exports: dict = {s.key: {} for s in sinks}
         self.problem = next((f"unparsed: {rel} ({s.unparsed})" for rel, s in self.summaries.items()
                              if s.unparsed), "")
@@ -729,7 +778,8 @@ class LibraryTrace:
                 held = self.tree(rel)
                 if held is None:
                     return
-                trace = _Reader(*held, sink, exports, carried, paths, summary.star, self.features).read()
+                trace = _Reader(*held, sink, exports, carried, paths, summary.star, self.features,
+                                self.functions).read()
                 self.traces[(sink.key, rel)] = trace
                 for name, kind in trace.exported.items() if FEATURE_EXPORTS not in self.features else ():
                     if kind == CARRIER:
