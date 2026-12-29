@@ -11,8 +11,12 @@
 (* holding anything it cannot follow, so where it does not refuse it has   *)
 (* seen every step.                                                        *)
 (*                                                                         *)
-(* At a guarded place the function gives its result, or does something the *)
-(* assertion did not name as done before the check. The reader collects    *)
+(* A place may end the call with a value. It is a refusal where that value *)
+(* is an error, or the one the assertion states; the reader takes it for   *)
+(* one only where it has read the value. At a guarded place the function   *)
+(* ends with anything else, or does something the assertion did not name   *)
+(* as done before the check, such as a store its caller can see. The       *)
+(* reader collects                                                         *)
 (* the places that can be reached with no check of the declared value      *)
 (* passed, and accepts the function when it can collect no more and none   *)
 (* of them is guarded. Then the function runs, for any caller.             *)
@@ -24,11 +28,18 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS
     Places,     \* the places in the function
     Start,      \* where a call begins
-    Gives,      \* the places that give the result
+    Ends,       \* the places that end the call with a value
+    Refusals,   \* those where the value is an error or the stated one
+    Unread,     \* those where the reader could not tell what the value is
     Acts,       \* the places that do something not named beforehand
     Mutant      \* "none", or the rule a mutant drops
 
-ASSUME PlacesArePlaces == Start \in Places /\ Gives \subseteq Places /\ Acts \subseteq Places
+ASSUME PlacesArePlaces ==
+    /\ Start \in Places /\ Ends \subseteq Places /\ Acts \subseteq Places
+    /\ Refusals \subseteq Ends /\ Unread \subseteq Ends
+
+\* The places that give the caller what the check guards.
+Gives == Ends \ Refusals
 
 VARIABLES
     steps,      \* what the code can do
@@ -62,7 +73,10 @@ Unchecked(s) ==
     \/ s.kind = "turned_down" /\ Mutant # "refusal_ignored"
     \/ s.kind = "other_value" /\ Mutant # "any_value_counts"
 
-Guarded == Gives \cup (IF Mutant = "acts_first" THEN {} ELSE Acts)
+\* The ends the reader takes for a refusal.
+Taken == IF Mutant = "unread_is_stated" THEN Refusals \cup Unread ELSE Refusals \ Unread
+
+Guarded == (Ends \ Taken) \cup (IF Mutant = "acts_first" THEN {} ELSE Acts)
 
 Follow(s) ==
     /\ verdict = "none"

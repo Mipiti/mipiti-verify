@@ -101,6 +101,8 @@ class Function:
     # Why the function a caller reaches may not be the one written here, or
     # may not run its body when it is called.
     problems: tuple = ()
+    # Go: how many results it declares where the last is an error, else 0.
+    error_result: int = 0
 
 
 class Unread(Exception):
@@ -475,6 +477,12 @@ _LEFT_OUT = {
     "swift": {"assert", "assertionFailure"}, "kotlin": {"assert"}, "php": {"assert"},
     "csharp": {"Debug.Assert", "Trace.Assert", "Debug.Fail"}, "javascript": {"console.assert"},
 }
+#: What makes a declaration more than a new name in this call.
+_DECLARED_OTHERWISE = frozenset({"using", "await", "static", "lazy", "extern", "thread_local", "_Thread_local",
+                                 "__thread"})
+#: Names PHP gives every function the same value under.
+_PHP_EVERYWHERE = frozenset({"GLOBALS", "_SERVER", "_GET", "_POST", "_FILES", "_COOKIE", "_SESSION", "_REQUEST",
+                             "_ENV"})
 _SCRIPTS = frozenset({"javascript", "typescript", "tsx"})
 _SELF = frozenset({"this", "self", "super", "base", "static"})
 
@@ -567,6 +575,9 @@ class _ParsedFile(SourceFile):
         problems = [(line, text) for text in self._replaced(node, whole, leaf)]
         self.locals = self._parameters(whole)
         parameters = frozenset(self.locals)
+        self.handed, self.blank = parameters, set()
+        results, error_result = self._results(whole)
+        self.names_results = any(r.child_by_field_name("name") is not None for r in results)
         bound = C.binding_counts(whole, self.table)
         for n in walk(whole):
             if n.id != whole.id and n.type in self.functions:
@@ -574,7 +585,31 @@ class _ParsedFile(SourceFile):
                 if inner:
                     bound[inner] = bound.get(inner, 0) + 1
         bound = {k.lstrip("$"): v for k, v in bound.items()}
-        return Function(line, parameters, self._block(body, tail=True), bound, frozenset(), tuple(problems))
+        return Function(line, parameters, self._block(body, tail=True), bound, frozenset(), tuple(problems),
+                        error_result)
+
+    def _results(self, whole) -> tuple:
+        """Go: the results a function declares as a list, and how many it has
+        where the last is an error (0 where it is not)."""
+        given = whole.child_by_field_name("result") if self.language == "go" else None
+        if given is None:
+            return [], 0
+        held = _kids(given) if given.type == "parameter_list" else []
+        last = (held[-1].child_by_field_name("type") if held else None) if given.type == "parameter_list" else given
+        renamed = any(n.type in ("type_spec", "type_alias") and node_text(n.child_by_field_name("name")) == "error"
+                      for n in walk(self.root))
+        if last is None or node_text(last) != "error" or renamed:
+            return held, 0
+        return held, sum(max(1, len(r.children_by_field_name("name"))) for r in held) or 1
+
+    def _held_elsewhere(self, name: str) -> bool:
+        """Whether a store under this name may reach what is outside the
+        function: the name may stand for a value its caller holds."""
+        if self.language == "cpp":      # a reference has a value where it is declared
+            return name not in self.blank
+        if self.language == "php" and name in _PHP_EVERYWHERE:
+            return True
+        return self.language in ("csharp", "php", "swift") and name in self.handed
 
     def _parameters(self, whole) -> set:
         out: set = set()
@@ -764,10 +799,10 @@ class _ParsedFile(SourceFile):
     def _block(self, node, tail: bool = False) -> tuple:
         """The statements of a block. ``tail``: what the last one gives is
         what the function gives."""
-        seen = set(self.locals)
+        seen, blank = set(self.locals), set(self.blank)
         read = self._block_of(node, tail)
-        if not tail:
-            self.locals = seen          # a name declared in a block is gone after it
+        if not tail:                    # a name declared in a block is gone after it
+            self.locals, self.blank = seen, blank
         return read
 
     def _block_of(self, node, tail: bool) -> tuple:
@@ -823,6 +858,8 @@ class _ParsedFile(SourceFile):
                 return self._unread(node)
             if len(kids) == 1 and kids[0].type in ("expression_list", "argument_list"):
                 kids = _kids(kids[0])
+            if not kids and self.names_results:
+                return (Statement(UNREAD, line, "a return of whatever the named results hold"),)
             return (Statement(RETURN, line, values=tuple(self._read(k) for k in kids)),)
         if kind in _RAISES or kind in ("jump_expression", "control_transfer_statement") and text.startswith("throw"):
             given = [k for k in kids if k.type != "throw_keyword"]
@@ -873,7 +910,7 @@ class _ParsedFile(SourceFile):
         return None
 
     def _declaration(self, node) -> tuple:
-        if any(node_text(c) in ("using", "await", "static", "lazy") or c.type in ("modifiers",) and "@" in node_text(c)
+        if any(node_text(c) in _DECLARED_OTHERWISE or c.type in ("modifiers",) and "@" in node_text(c)
                for c in node.children) or node.child_by_field_name("alternative") is not None:
             return self._unread(node)
         pairs = []
@@ -910,6 +947,7 @@ class _ParsedFile(SourceFile):
                 if made is not None and target is not None and self._picks(target) is not None and (
                         self.language == "c" or made.type == "primitive_type"):
                     self.locals |= {name for name, _pick in self._picks(target)}
+                    self.blank |= {name for name, _pick in self._picks(target)}
                     return (Statement(NOTHING, self._line(node)),)
         out = []
         for target, value in pairs:
@@ -920,6 +958,7 @@ class _ParsedFile(SourceFile):
                 continue
             if picks is None or value is None or value.type == "initializer_list":
                 return self._unread(node)
+            self.blank -= {name for name, _pick in picks}
             out.append(self._bind(node, picks, value))
         return tuple(out) if out else self._unread(node)
 
@@ -941,7 +980,8 @@ class _ParsedFile(SourceFile):
         # A name nothing here declares is a name outside the function.
         declares = self.language in ("ruby", "php")
         if picks is None or not declares and not all(
-                name in self.locals or name == "_" for name, _p in picks):
+                name in self.locals or name == "_" for name, _p in picks) \
+                or any(self._held_elsewhere(name) for name, _p in picks):
             return self._unread(node)
         return (self._bind(node, picks, value),)
 

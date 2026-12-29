@@ -14,7 +14,7 @@ Inside == ~checked => (verdict = "accepted" => at \in open)
 
 Inv == TypeOK /\ Start \in open /\ Whole /\ Waiting /\ Inside
 
-USE Shipped, PlacesArePlaces DEF Functions, Kinds, Steps
+USE Shipped, PlacesArePlaces DEF Functions, Kinds, Steps, Gives, Taken
 
 LEMMA InitInv == Init => Inv
 BY DEF Init, Inv, TypeOK, Whole, Waiting, Inside

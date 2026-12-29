@@ -465,7 +465,7 @@ jobs:
           echo "--- TLC: GateRead (OnlyChecked) ---"
           tlc -config GateRead.cfg GateRead.tla
           for pair in refusal_ignored:OnlyChecked acts_first:OnlyChecked any_value_counts:OnlyChecked \
-                      stops_early:OnlyChecked unread_accepted:OnlyChecked \
+                      stops_early:OnlyChecked unread_accepted:OnlyChecked unread_is_stated:OnlyChecked \
                       none:WitGiven none:WitActed none:WitTurnedDown none:WitRefused; do
             m=${pair%%:*}; p=${pair##*:}
             sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' GateRead.cfg > gr_check.cfg

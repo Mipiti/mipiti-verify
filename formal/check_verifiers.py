@@ -223,6 +223,20 @@ def replaced(cfg):
     v = cfg.other
     check(v)
     return act(v)
+
+def answers(cfg):
+    try:
+        check(norm(cfg.cert))
+    except Exception:
+        return "denied, retry"
+    return act(cfg)
+
+def hands_over(cfg):
+    try:
+        check(norm(cfg.cert))
+    except Exception:
+        return cfg.table["kept"]
+    return act(cfg)
 '''
 _PROJECT_FILES["app/gates.py"] = _GATES
 
@@ -252,9 +266,12 @@ def _gate_holds_running(content: str, params: dict) -> bool:
         function = env.get(params["function"])
         if function is None or params["check"] != "check" or params["source"] != ["norm", "cfg.cert"]:
             return False
+        stated = params.get("on_refusal")
+        refusal = [] if stated is None else [None if stated == "nothing" else stated.strip('"')]
         try:
-            function(SimpleNamespace(cert="cert", other="other", strict=strict, debug=debug))
-            early.extend([] if "N:cert" in passed_on else ["gave"])
+            given = function(SimpleNamespace(cert="cert", other="other", strict=strict, debug=debug,
+                                             table={"kept": "kept"}))
+            early.extend([] if "N:cert" in passed_on or given in refusal else ["gave"])
         except (PermissionError, ValueError):
             pass
         if early:
@@ -809,6 +826,9 @@ def _test_inputs() -> List[Tuple[str, str, dict]]:
         *[(f"function_gated: {name}", "function_gated", _gate(name)) for name in (
             "right", "caught_and_raised", "unchecked", "acts_first", "sometimes", "early", "swallowed",
             "other_value", "short_circuit", "replaced", "nonexistent")],
+        *[(f"function_gated: {name}, stating {stated}", "function_gated", _gate(name, on_refusal=stated))
+          for name in ("answers", "hands_over", "right")
+          for stated in ('"denied, retry"', '"denied,retry"', "nothing", 'cfg.table["kept"]')],
         ("function_gated: another check", "function_gated", _gate("right", check="audit")),
         ("function_gated: another source", "function_gated", _gate("right", source=["cfg.cert"])),
         ("function_gated: no property", "function_gated", _gate("right", property="")),

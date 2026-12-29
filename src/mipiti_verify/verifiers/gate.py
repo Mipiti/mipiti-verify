@@ -59,7 +59,7 @@ class Claim:
     argument: object
     source: tuple
     passes: str
-    on_refusal: Optional[str]
+    on_refusal: Optional[tuple]     # the literals it returns; empty for nothing
     before: frozenset
 
 
@@ -109,15 +109,22 @@ def claim_of(params: dict) -> tuple:
     on_refusal = params.get("on_refusal")
     if on_refusal is not None and (not isinstance(on_refusal, str) or not on_refusal.strip()):
         problems.append("'on_refusal' must be what the function returns when it refuses, or 'nothing'")
+        on_refusal = None
+    stated = None if on_refusal is None else _stated(on_refusal)
+    if on_refusal is not None and stated is None:
+        problems.append("'on_refusal' must state every value: literals, with a comma between two of them")
     before = names("before", params.get("before"), False)
+    # A name of signs alone would stand for whatever has no name to read.
+    for key, given in (("check", [str(params.get("check") or "_")]), ("source", source), ("before", before)):
+        if not all(any(c.isalnum() or c in "_\"'`" for c in v) for v in given):
+            problems.append(f"'{key}' must hold names")
     if check and check in {_dotted(b) for b in before}:
         problems.append("'before' names the check itself")
     if problems:
         return None, problems
     return Claim(file, function.replace("::", ".").replace("#", "."), check, argument,
                  tuple(_word(s) for s in source), passes,
-                 None if on_refusal is None else ",".join(_word(p) for p in on_refusal.split(",")),
-                 frozenset(_dotted(b) for b in before)), []
+                 stated, frozenset(_dotted(b) for b in before)), []
 
 
 def _word(value: str) -> str:
@@ -125,7 +132,33 @@ def _word(value: str) -> str:
     text = value.strip()
     if text[-1:] in ("\"", "'", "`") and len(text) > 1:
         return S.written(text)
+    if text.startswith("[") and text.endswith("]"):
+        return f"[{_word(text[1:-1])}]"
     return S.written(_dotted(text))
+
+
+def _stated(value: str) -> Optional[tuple]:
+    """The literals ``on_refusal`` states, as the reading writes them: none
+    for ``nothing``. ``None`` where one is empty or its quote is not closed.
+    A comma inside quotes is part of the literal."""
+    if value.strip() == NOTHING:
+        return ()
+    parts, part, quote, escaped = [], "", "", False
+    for c in value:
+        if c == "," and not quote:
+            parts.append(part.strip())
+            part = ""
+            continue
+        part += c
+        if escaped:
+            escaped = False
+        elif quote:
+            escaped = c == "\\"
+            quote = "" if c == quote else quote
+        elif c in "\"'`":
+            quote = c
+    parts.append(part.strip())
+    return None if quote or not all(parts) else tuple(S.written(p) for p in parts)
 
 
 class _Refused(Exception):
@@ -202,6 +235,8 @@ class _Reading:
             if self._is_check(one):
                 raise _Refused(one.line, "the check is made where its answer may not decide")
             path = S.called(one.parts[0]) or "." + one.parts[0].text
+            if path == ".":
+                raise _Refused(one.line, "a call of something that is not a name runs before the check")
             if path in self.function.bound and path not in self.function.parameters \
                     and path not in self.function.imported:
                 raise _Refused(one.line, f"'{path}' is a name the function itself gives a value, and is called "
@@ -326,9 +361,10 @@ class _Reading:
         for value in last.values:
             self._allowed(value, raised=self._is_error(value))
         if self.claim.on_refusal is not None:
-            said = [v.text if v.kind == S.LITERAL else S.called(v) for v in last.values]
-            local = any(S.root_of(S.called(v)) in self._own_names() for v in last.values if v.kind != S.LITERAL)
-            if not local and (",".join(said) or NOTHING) == self.claim.on_refusal:
+            # Only a literal says what it is; a name, a call or anything not
+            # read may be the very thing the check guards.
+            if all(v.kind == S.LITERAL for v in last.values) \
+                    and tuple(v.text for v in last.values) == self.claim.on_refusal:
                 return
         if last.values and self._returns_error(last.values, facts):
             return
@@ -345,7 +381,10 @@ class _Reading:
         *rest, last = values
         if self.language == "rust":
             return not rest and self._is_error(last)
-        if self.language != "go" or any(v.kind != S.LITERAL for v in rest):
+        # One value for each result, the last of them declared an error: a
+        # lone call may stand for every result at once.
+        if self.language != "go" or len(values) != self.function.error_result \
+                or any(v.kind != S.LITERAL for v in rest):
             return False
         if last.kind == S.CALL:
             return True         # named in ``before``
