@@ -183,8 +183,30 @@ SCOPE_MAX_FILE_SIZE = 2 * 1024 * 1024
 # inside both other caps exhausts the machine and the job dies with no
 # verdict at all -- the one outcome a check that must refuse rather than
 # sample cannot produce. A run holds about 40 times the size of the Python it
-# reads, so this bound keeps it under 1.5 GB.
-SCOPE_MAX_TOTAL_SIZE = 32 * 1024 * 1024
+# reads, so this bound keeps it under 1.5 GB. Whoever runs the check sets
+# another for the machine it runs on (``scope_limits``).
+SCOPE_LIMIT_MIB = 32
+SCOPE_MAX_TOTAL_SIZE = SCOPE_LIMIT_MIB * 1024 * 1024
+SCOPE_LIMIT_ENV = "MIPITI_SCOPE_LIMIT_MIB"
+
+
+def scope_limits() -> tuple[int, int, int]:
+    """The files, the bytes in one file and the bytes in all that a scope may
+    hold in this run. Set where the check is run, by ``--scope-limit-mib`` or
+    its environment variable, and by nothing an assertion or the server says.
+    A total above the default raises the other two in proportion; one below
+    leaves them. A scope past any of them is refused, so no setting makes a
+    pass cover less than the scope."""
+    given = os.environ.get(SCOPE_LIMIT_ENV, "").strip()
+    if not given:
+        return SCOPE_MAX_FILES, SCOPE_MAX_FILE_SIZE, SCOPE_MAX_TOTAL_SIZE
+    if not (given.isascii() and given.isdigit() and int(given) > 0):
+        raise ValueError(f"{SCOPE_LIMIT_ENV} must be a whole number of MiB, 1 or more")
+    mib = int(given)
+    more = max(mib, SCOPE_LIMIT_MIB)
+    return (SCOPE_MAX_FILES * more // SCOPE_LIMIT_MIB, SCOPE_MAX_FILE_SIZE * more // SCOPE_LIMIT_MIB,
+            mib * 1024 * 1024)
+
 
 _GLOB_CHARS = ("*", "?", "[")
 
@@ -284,9 +306,9 @@ def resolve_scope_files(
     project_root: Path,
     entries: list,
     *,
-    max_files: int = SCOPE_MAX_FILES,
-    max_size: int = SCOPE_MAX_FILE_SIZE,
-    max_total_size: int = SCOPE_MAX_TOTAL_SIZE,
+    max_files: int | None = None,
+    max_size: int | None = None,
+    max_total_size: int | None = None,
 ) -> list[Path]:
     """Every regular file inside ``project_root`` that a list of scope
     entries names, sorted and de-duplicated, each safe to read.
@@ -315,6 +337,11 @@ def resolve_scope_files(
     """
     from ..file_access import listed, vcs_view
 
+    files, size_of_one, size_of_all = scope_limits()
+    max_files = files if max_files is None else max_files
+    max_size = size_of_one if max_size is None else max_size
+    max_total_size = size_of_all if max_total_size is None else max_total_size
+    raising = "or raise --scope-limit-mib where the check is run"
     root = project_root.resolve()
     view = vcs_view(root)
     out: dict[Path, None] = {}
@@ -357,19 +384,19 @@ def resolve_scope_files(
             if size > max_size:
                 raise ValueError(
                     f"File in scope too large to read: {resolved.relative_to(root).as_posix()} "
-                    f"(> {max_size} bytes); narrow the scope"
+                    f"(> {max_size} bytes); narrow the scope, {raising}"
                 )
             if resolved not in out:
                 total += size
             out[resolved] = None
             if len(out) > max_files:
                 raise ValueError(
-                    f"Scope names more than {max_files} files; narrow it"
+                    f"Scope names more than {max_files} files; narrow it, {raising}"
                 )
             if total > max_total_size:
                 raise ValueError(
                     f"Scope names more than {max_total_size} bytes of source "
-                    f"({len(out)} file(s) so far); narrow it"
+                    f"({len(out)} file(s) so far); narrow it, {raising}"
                 )
     return sorted(out)
 

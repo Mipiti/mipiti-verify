@@ -18,6 +18,7 @@ from .ecdsa_curves import ecdsa_for
 from .privacy_cli import COMMANDS as PRIVACY_COMMANDS
 from .privacy_cli import plain, say, show
 from .runner import Runner, BINDING_OTHER_REPO, BINDING_UNBOUND, model_binding, repo_slug
+from .verifiers import SCOPE_LIMIT_ENV, SCOPE_LIMIT_MIB
 
 # Force unbuffered output so CI and MCP tool runners see progress in real-time.
 # Python buffers stdout/stderr when not connected to a TTY (CI, pipes, subprocesses).
@@ -40,6 +41,29 @@ class _PrivateKeyParam(click.ParamType):
 
 
 PRIVATE_KEY = _PrivateKeyParam()
+
+
+def _set_scope_limit(ctx, param, value):
+    """Hold the limit for this command alone, where the checks read it."""
+    if value is None:
+        return
+    before = os.environ.get(SCOPE_LIMIT_ENV)
+    os.environ[SCOPE_LIMIT_ENV] = str(value)
+
+    def restore() -> None:
+        if before is None:
+            os.environ.pop(SCOPE_LIMIT_ENV, None)
+        else:
+            os.environ[SCOPE_LIMIT_ENV] = before
+
+    ctx.call_on_close(restore)
+
+
+scope_limit_option = click.option(
+    "--scope-limit-mib", type=click.IntRange(min=1), envvar=SCOPE_LIMIT_ENV, default=None,
+    expose_value=False, callback=_set_scope_limit,
+    help=(f"The most source one assertion's scope may hold, in MiB (default {SCOPE_LIMIT_MIB}). A run holds "
+          "about 40 times the size of the Python it reads. A scope past it is refused, never read in part."))
 
 
 # SAN-prefix → OIDC-issuer registry. Maps the auditor-pinned SAN to
@@ -1479,6 +1503,7 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
                     "--changed-files; use this for tests that live outside the conventional "
                     "layouts, e.g. '^specs/'."))
 @click.option("--concurrency", default=1, type=int, help="Max concurrent Tier 2 LLM calls (default: 1, sequential). Tune based on your API rate limits.")
+@scope_limit_option
 @click.option("--tier2-consistency-n", default=None, type=int, help="Tier-2 self-consistency: number of judgments per fresh evidence; a PASS requires all N to agree (default 3, or MIPITI_TIER2_CONSISTENCY_N).")
 @click.option(
     "--rejudge", "rejudge", multiple=True, metavar="ASSERTION_ID",
@@ -1735,6 +1760,7 @@ def run(
     help="Output format",
 )
 @click.option("--verbose", is_flag=True, help="Show per-assertion detail")
+@scope_limit_option
 def check(
     assertions_file: str,
     project_root: str,
@@ -1838,6 +1864,7 @@ def check(
     default="text",
     help="Output format",
 )
+@scope_limit_option
 def verify(
     assertion_type: str,
     param: tuple[str, ...],

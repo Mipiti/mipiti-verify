@@ -146,6 +146,10 @@ if [ -n "$INPUT_CONCURRENCY" ] && [ "$INPUT_CONCURRENCY" != "1" ]; then
   ARGS+=("--concurrency" "$INPUT_CONCURRENCY")
 fi
 
+if [ -n "$INPUT_SCOPE_LIMIT_MIB" ]; then
+  ARGS+=("--scope-limit-mib" "$INPUT_SCOPE_LIMIT_MIB")
+fi
+
 if [ -n "$INPUT_SIGSTORE_TUF_URL" ]; then
   ARGS+=("--sigstore-tuf-url" "$INPUT_SIGSTORE_TUF_URL")
 fi
