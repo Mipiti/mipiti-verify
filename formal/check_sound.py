@@ -108,6 +108,11 @@ def _sink(callee, **kw):
     return dict(callee=callee, **kw)
 
 
+def _excused(site, callee, file="src/a.py"):
+    return {"file": file, "site": site, "callee": callee, "reason": "every caller is judged",
+            "reviewed_by": "a.reviewer"}
+
+
 # ---------------------------------------------------------------------------
 # The grammar of programs
 # ---------------------------------------------------------------------------
@@ -251,8 +256,17 @@ def _cases() -> List[Case]:
             {"src/a.py": "def query(conn, sql):\n    conn.execute(sql)\n\n"
                          "def go(conn, name):\n    query(conn, name)\n"},
             {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal.",
+             "allowlist": [_excused("2", "execute")]},
+            unsafe={"src/a.py:5"}, needs=(FEATURE_WRAPPERS,),
+        ),
+        Case(
+            "python: a forwarded parameter no exception excuses fails where it is",
+            {"src/a.py": "def query(conn, sql):\n    conn.execute(sql)\n\n"
+                         "def go(conn):\n    query(conn, \"SELECT 1\")\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
              "property": "Every statement is a literal."},
-            unsafe={"src/a.py:2", "src/a.py:5"}, needs=(FEATURE_WRAPPERS,),
+            unsafe={"src/a.py:2"},
         ),
         Case(
             "python: a wrapper two levels deep",
@@ -260,8 +274,9 @@ def _cases() -> List[Case]:
                          "def outer(conn, sql):\n    query(conn, sql)\n\n"
                          "def go(conn, name):\n    outer(conn, name)\n"},
             {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
-             "property": "Every statement is a literal."},
-            unsafe={"src/a.py:2", "src/a.py:5", "src/a.py:8"}, needs=(FEATURE_WRAPPERS,),
+             "property": "Every statement is a literal.",
+             "allowlist": [_excused("2", "execute"), _excused("5", "query")]},
+            unsafe={"src/a.py:8"}, needs=(FEATURE_WRAPPERS,),
         ),
         Case(
             "python: a name resolved by reflection",
@@ -270,6 +285,52 @@ def _cases() -> List[Case]:
             {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
              "property": "Every statement is a literal."},
             unsafe={"src/a.py:3"}, needs=(FEATURE_ESCAPES,),
+        ),
+        Case(
+            "python: a sink called on the result of another call",
+            {"src/a.py": "def go(pool, name):\n    conn = pool\n    conn.execute(\"SELECT 1\")\n"
+                         "    pool.get(name).execute(name)\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal."},
+            unsafe={"src/a.py:4"},
+        ),
+        Case(
+            "python: the sink's name put together from pieces of text",
+            {"src/a.py": "def go(conn, name):\n    conn.execute(\"SELECT 1\")\n"
+                         "    getattr(conn, \"exe\" + \"cute\")(name)\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal."},
+            unsafe={"src/a.py:3"}, needs=(FEATURE_ESCAPES,),
+        ),
+        Case(
+            "python: a name looked up among texts that are all written and none the sink's",
+            {"src/a.py": "def go(conn):\n    conn.execute(\"SELECT 1\")\n"
+                         "    for step in (\"commit\", \"close\"):\n        getattr(conn, step)()\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal."},
+            expect="pass",
+        ),
+        Case(
+            "python: a new name for the sink, used in another file",
+            {"src/a.py": "from driver import execute as run\n\nexecute(\"SELECT 1\")\n",
+             "src/b.py": "from a import run\n\ndef go(name):\n    run(name)\n"},
+            {"scope": ["src/a.py", "src/b.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal."},
+            unsafe={"src/b.py:4"}, needs=(FEATURE_ALIASES,),
+        ),
+        Case(
+            "javascript: a sink called on the result of another call",
+            {"src/a.js": "db.execute(\"SELECT 1\");\npool.get(n).execute(name);\n"},
+            {"scope": ["src/a.js"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal."},
+            unsafe={"src/a.js:2"}, language="javascript",
+        ),
+        Case(
+            "javascript: a member called by a name the source does not show",
+            {"src/a.js": "db.execute(\"SELECT 1\");\ndb[key](name);\n"},
+            {"scope": ["src/a.js"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal."},
+            unsafe={"src/a.js:2"}, needs=(FEATURE_ESCAPES,), language="javascript",
         ),
         Case(
             "python: the sink handed on as a value",

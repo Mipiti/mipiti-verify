@@ -462,6 +462,16 @@ jobs:
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> pl_check.cfg
             expect_violation pl_check.cfg ParserLoad.tla "$p" "$m" || exit 1
           done
+          echo "--- TLC: SinkCalls (NoneReaches) ---"
+          tlc -config SinkCalls.cfg SinkCalls.tla
+          for pair in excused_unfollowed:NoneReaches renamed_unfollowed:NoneReaches \
+                      hidden_unflagged:NoneReaches parameter_unflagged:NoneReaches \
+                      stops_early:NoneReaches none:WitFollowed none:WitFailed none:WitUnderWay; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' SinkCalls.cfg > sc_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> sc_check.cfg
+            expect_violation sc_check.cfg SinkCalls.tla "$p" "$m" || exit 1
+          done
           echo "--- TLC: LibraryTrace (PassedCallsAreGood) ---"
           tlc -config LibraryTrace.cfg LibraryTrace.tla
           for pair in outside_unread:PassedCallsAreGood callers_unread:PassedCallsAreGood \

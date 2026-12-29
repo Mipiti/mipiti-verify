@@ -26,6 +26,7 @@ than dropped, and a form the vocabulary does not name is not safe.
 
 from __future__ import annotations
 
+import re
 from typing import Iterator, NamedTuple, Optional
 
 from .definitions import _TS_GRAMMARS, node_text as text, walk
@@ -56,6 +57,32 @@ KIND_MACRO = "macro"
 KIND_ASSIGN = "assign"
 KIND_INSTANTIATE = "instantiate"
 SINK_KINDS = (KIND_CALL, KIND_CONSTRUCTOR, KIND_MACRO, KIND_ASSIGN, KIND_INSTANTIATE)
+
+
+# In an ``escapes`` table, for a function that reaches any name whatever it is
+# given.
+ANY_ARGUMENT = -1
+
+_ESCAPED_LETTER = re.compile(r"\\(?:x([0-9A-Fa-f]{2})|u\{([0-9A-Fa-f]{1,6})\}|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|([0-7]{3}))")
+
+
+def _letter(found) -> str:
+    code = int(found.group(5), 8) if found.group(5) else int(next(g for g in found.groups() if g), 16)
+    return chr(code) if code <= 0x10FFFF else found.group(0)
+
+
+def named_in(value: str, names, fold: bool = False) -> str:
+    """The one of ``names`` a piece of text is: alone, or the last part of a
+    path (``mod.name``, ``Type::name``, ``Type#name``), letters written as
+    their codes read. ``""`` for any other text."""
+    if len(value) > 400:
+        return ""
+    if "\\" in value:
+        value = _ESCAPED_LETTER.sub(_letter, value)
+    last = re.split(r"[.:#/>]", value.strip())[-1]
+    if fold:
+        return next((n for n in names if n.lower() == last.lower()), "")
+    return last if last in names else ""
 
 
 class Form(NamedTuple):
@@ -113,6 +140,9 @@ class CallTable(NamedTuple):
     escapes: dict                  # callee leaf -> index of the argument that must be a literal
     variable_callee: frozenset     # callee node types that are a variable (a call through a value)
     hdl: bool
+    computed: dict = {}            # node type -> field holding a member's name as a value (``v[n]``)
+    folds: bool = False            # the language reads callee names in any case as one
+    bare: frozenset = frozenset()  # names in ``escapes`` that look nothing up when given no argument
 
 
 def _t(
@@ -126,6 +156,7 @@ def _t(
     concatenations=(), concat_operators=("+",), aggregates=(), identifiers=(), imports=(), aliases=(),
     alias_fields=(("name", "alias"), ("path", "alias")), constants=(), constant_modifiers=(),
     constant_any_value=False, parameters=(), escapes=None, variable_callee=(), hdl=False,
+    computed=None, folds=False, bare=(),
 ) -> CallTable:
     return CallTable(
         frozenset(calls), tuple(callee_fields), frozenset(constructors), tuple(constructor_fields),
@@ -138,6 +169,7 @@ def _t(
         frozenset(identifiers), frozenset(imports), frozenset(aliases),
         tuple(alias_fields), frozenset(constants), frozenset(constant_modifiers), constant_any_value,
         frozenset(parameters), dict(escapes or {}), frozenset(variable_callee), hdl,
+        dict(computed or {}), folds, frozenset(bare),
     )
 
 
@@ -152,13 +184,15 @@ _JS_TABLE = _t(
     substitutions=("template_substitution",),
     concatenations=("binary_expression",),
     aggregates=("array", "object"),
-    identifiers=("identifier", "property_identifier", "shorthand_property_identifier"),
+    identifiers=("identifier", "property_identifier", "shorthand_property_identifier",
+                 "private_property_identifier"),
     imports=("import_statement",),
     aliases=("import_specifier", "namespace_import"),
     constants=("lexical_declaration",),
     constant_modifiers=("const",),
     parameters=("formal_parameters",),
     escapes={"eval": 0, "Function": 0},
+    computed={"subscript_expression": "index", "computed_property_name": ""},
 )
 
 _TS_TABLES: dict[str, CallTable] = {
@@ -180,7 +214,8 @@ _TS_TABLES: dict[str, CallTable] = {
         alias_fields=(("path", "name"),),
         constants=("const_spec",),
         parameters=("parameter_list",),
-        escapes={"MethodByName": 0, "FieldByName": 0},
+        escapes={"MethodByName": 0, "FieldByName": 0, "Method": ANY_ARGUMENT, "Lookup": 0},
+        bare=("Method",),
     ),
     "rust": _t(
         calls=("call_expression",),
@@ -215,7 +250,10 @@ _TS_TABLES: dict[str, CallTable] = {
         constants=("field_declaration",),
         constant_modifiers=("final",),
         parameters=("formal_parameters",),
-        escapes={"forName": 0, "getMethod": 0, "getDeclaredMethod": 0, "loadClass": 0, "invoke": 0},
+        escapes={"forName": 0, "getMethod": 0, "getDeclaredMethod": 0, "loadClass": 0, "invoke": 0,
+                 "getMethods": ANY_ARGUMENT, "getDeclaredMethods": ANY_ARGUMENT, "getField": 0,
+                 "getDeclaredField": 0, "getFields": ANY_ARGUMENT, "getDeclaredFields": ANY_ARGUMENT,
+                 "findVirtual": 1, "findStatic": 1, "findSpecial": 1},
     ),
     "kotlin": _t(
         calls=("call_expression",),
@@ -232,10 +270,14 @@ _TS_TABLES: dict[str, CallTable] = {
         concatenations=("additive_expression",),
         identifiers=("simple_identifier", "type_identifier"),
         imports=("import_header",),
+        aliases=("import_header",),
+        alias_fields=(),
         constants=("property_declaration",),
         constant_modifiers=("const", "val"),
         parameters=("function_value_parameters",),
-        escapes={"forName": 0, "getMethod": 0, "getDeclaredMethod": 0, "invoke": 0},
+        escapes={"forName": 0, "getMethod": 0, "getDeclaredMethod": 0, "invoke": 0,
+                 "getMethods": ANY_ARGUMENT, "getDeclaredMethods": ANY_ARGUMENT, "callBy": ANY_ARGUMENT,
+                 "findVirtual": 1, "findStatic": 1, "findSpecial": 1},
     ),
     "c": _t(
         calls=("call_expression",),
@@ -285,10 +327,15 @@ _TS_TABLES: dict[str, CallTable] = {
                     "initializer_expression", "collection_expression"),
         identifiers=("identifier",),
         imports=("using_directive",),
+        aliases=("using_directive",),
+        alias_fields=(),
         constants=("field_declaration",),
         constant_modifiers=("const", "readonly"),
         parameters=("parameter_list",),
-        escapes={"GetType": 0, "Load": 0, "GetMethod": 0, "Invoke": 0},
+        escapes={"GetType": 0, "Load": 0, "GetMethod": 0, "Invoke": 0, "GetMethods": ANY_ARGUMENT,
+                 "GetMembers": ANY_ARGUMENT, "GetMember": 0, "GetRuntimeMethod": 0,
+                 "GetProperty": 0, "GetField": 0, "GetProperties": ANY_ARGUMENT, "GetFields": ANY_ARGUMENT,
+                 "GetRuntimeMethods": ANY_ARGUMENT, "InvokeMember": 0, "DynamicInvoke": ANY_ARGUMENT},
     ),
     "ruby": _t(
         calls=("call", "command_call"),
@@ -306,7 +353,12 @@ _TS_TABLES: dict[str, CallTable] = {
         constants=("assignment",),
         parameters=("method_parameters", "parameters", "block_parameters"),
         escapes={"eval": 0, "instance_eval": 0, "class_eval": 0, "module_eval": 0, "send": 0,
-                 "public_send": 0, "const_get": 0, "instance_variable_get": 0},
+                 "public_send": 0, "const_get": 0, "instance_variable_get": 0,
+                 "instance_variable_set": 0, "__send__": 0,
+                 "method": 0, "public_method": 0, "singleton_method": 0, "instance_method": 0,
+                 "public_instance_method": 0, "alias_method": 1},
+        # ``request.method`` reads a value of that name.
+        bare=("method", "send"),
     ),
     "php": _t(
         calls=("function_call_expression", "member_call_expression", "scoped_call_expression",
@@ -326,10 +378,15 @@ _TS_TABLES: dict[str, CallTable] = {
         aggregates=("array_creation_expression",),
         identifiers=("name", "variable_name"),
         imports=("namespace_use_declaration",),
+        aliases=("namespace_use_clause",),
+        alias_fields=(),
         constants=("const_element",),
         parameters=("formal_parameters",),
         escapes={"eval": 0, "call_user_func": 0, "call_user_func_array": 0, "create_function": 1},
-        variable_callee=("variable_name", "member_access_expression", "subscript_expression"),
+        variable_callee=("variable_name", "member_access_expression", "subscript_expression",
+                         "binary_expression", "array_creation_expression", "parenthesized_expression",
+                         "encapsed_string", "dynamic_variable_name"),
+        folds=True,
     ),
     "swift": _t(
         calls=("call_expression",),
@@ -397,6 +454,7 @@ _TS_TABLES: dict[str, CallTable] = {
         parameters=("parameter_list", "interface_list"),
         escapes={},
         hdl=True,
+        folds=True,
     ),
 }
 _TS_TABLES["systemverilog"] = _TS_TABLES["verilog"]
@@ -447,26 +505,104 @@ def field(node, *names):
     return None
 
 
+# What a name expression carries beside the names on its path: what is handed
+# to a call on it, the types it is given, the index it is read at.
+_BESIDE_NAMES = frozenset({
+    "arguments", "argument_list", "value_arguments", "call_suffix", "bracketed_argument_list",
+    "type_arguments", "type_argument_list", "template_argument_list", "indexing_suffix",
+    "select", "bit_select", "constant_select", "constant_bit_select", "packed_dimension",
+    "unpacked_dimension", "variable_dimension", "type_annotation", "do_block", "block"})
+# Read at an index: the value is the first child, and the index names nothing.
+_READ_AT = frozenset({"subscript_expression", "index_expression", "array_access", "ambiguous_name",
+                      "element_access_expression", "element_reference", "array_declarator"})
+
+
+def _names(node, table: CallTable, last_first: bool) -> Iterator:
+    """The identifiers on the path an expression names, in the order they are
+    written or the reverse of it."""
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        kids = [c for c in n.children if c.is_named]
+        if not kids:
+            if n.type in table.identifiers:
+                yield n
+            continue
+        if n.type in _READ_AT:
+            kids = kids[:1]
+        kids = [c for c in kids if c.type not in _BESIDE_NAMES and c.type not in table.argument_lists
+                and c.type not in table.parameters]
+        stack.extend(kids if last_first else reversed(kids))
+
+
+def leaf_node(node, table: CallTable):
+    """The identifier that is the last name a callee / target / type
+    expression is written with, or ``None``."""
+    return None if node is None else next(_names(node, table, True), None)
+
+
 def leaf_name(node, table: CallTable) -> str:
-    """The last identifier a callee / target / type expression names.
+    """The last name a callee / target / type expression is written with.
 
     ``a.b.c`` names ``c``; ``Sink::new`` names ``new``; ``obj->run`` names
-    ``run``. Read as the last identifier-typed node in document order, so
-    a receiver of any shape leaves the leaf untouched.
+    ``run``; ``make(x)[i].run<T>`` names ``run``: a receiver of any shape,
+    what it is given and the types beside a name leave the leaf untouched.
     """
     if node is None:
         return ""
-    if node.type in table.identifiers and not named_children(node):
-        return text(node).strip()
-    last = ""
-    for n in walk(node):
-        if n.type in table.identifiers and not any(c.is_named for c in n.children):
-            last = text(n).strip()
-    if last:
-        return last
+    found = leaf_node(node, table)
+    if found is not None:
+        return text(found).strip()
     if node.type in table.identifiers:
         return text(node).strip()
     return ""
+
+
+def called_path(node, callee, table: CallTable) -> str:
+    """The dotted path of what a call calls, with the receiver a grammar
+    keeps beside the callee rather than in it."""
+    path = path_name(callee, table)
+    receiver = field(node, "object", "scope", "receiver")
+    if callee is None or receiver is None or receiver.start_byte <= callee.start_byte < receiver.end_byte:
+        return path
+    before = path_name(receiver, table)
+    return f"{before}.{path}" if before else path
+
+
+def is_read_from(node) -> bool:
+    """Whether a name is written before others on its path (``name.other``)."""
+    parent = node.parent
+    kids = named_children(parent)
+    return len(kids) > 1 and kids[0].id == node.id and (
+        parent.type in _MEMBER or parent.type in (
+            "navigation_expression", "scoped_identifier", "scoped_type_identifier", "qualified_identifier",
+            "namespace_name", "qualified_name", "scope_resolution", "method_invocation", "call",
+            "member_call_expression", "scoped_call_expression"))
+
+
+# A target that stores into several places at once.
+_SEVERAL = frozenset({"array_pattern", "object_pattern", "pair_pattern", "assignment_pattern",
+                      "object_assignment_pattern", "rest_pattern", "expression_list", "tuple_expression",
+                      "argument", "parenthesized_expression", "list_literal", "array_creation_expression",
+                      "array_element_initializer", "left_assignment_list", "destructured_left_assignment",
+                      "rest_assignment", "aggregate", "positional_element_association",
+                      "named_element_association", "expression", "net_lvalue", "variable_lvalue"})
+
+
+def stored_targets(target) -> list:
+    """Every place an assignment's target stores into: the target itself, or
+    each place it takes a value apart into."""
+    out: list = []
+    stack = [target]
+    while stack:
+        n = stack.pop()
+        kids = named_children(n)
+        if n.type in _SEVERAL and kids:
+            stack.extend(reversed(kids))
+        else:
+            out.append(n)
+    # A place read at an index is one place, whatever it is split into.
+    return out if len(out) > 1 else [target]
 
 
 def path_name(node, table: CallTable) -> str:
@@ -474,8 +610,7 @@ def path_name(node, table: CallTable) -> str:
     every separator folded to ``.`` (``Sink::new`` -> ``Sink.new``)."""
     if node is None:
         return ""
-    parts = [text(n).strip() for n in walk(node)
-             if n.type in table.identifiers and not any(c.is_named for c in n.children)]
+    parts = [text(n).strip() for n in _names(node, table, False)]
     parts = [p for p in parts if p]
     if not parts:
         raw = text(node).strip()
@@ -546,6 +681,13 @@ def _unwrap(node, table: CallTable):
     return node
 
 
+def _is_listed_value(node, table: CallTable) -> bool:
+    """Whether a braced list is one of the values a call is given rather than
+    the list of them (``f(a, {b, c})``)."""
+    return node.type == "initializer_list" and node.parent is not None \
+        and node.parent.type in table.argument_lists
+
+
 def arguments_of(node, table: CallTable) -> list:
     """The arguments a call, construction, macro or instantiation hands over,
     in order, each with its keyword or port name when it carries one."""
@@ -554,7 +696,7 @@ def arguments_of(node, table: CallTable) -> list:
         if n.id == node.id:
             continue
         if n.type in table.argument_lists or n.type == "call_suffix":
-            if n.type == "call_suffix":
+            if n.type == "call_suffix" or _is_listed_value(n, table):
                 continue
             # Only the site's own argument list: not one nested in an argument.
             parent = n.parent
@@ -573,9 +715,28 @@ def arguments_of(node, table: CallTable) -> list:
         lists = [c for c in named_children(node) if c.type == "token_tree"]
     out: list = []
     index = 0
+    given = field(node, "arguments")
+    if given is not None and given.type in table.templates:
+        # A tagged template hands over its text, then each value in it.
+        out.append(Argument(0, "", given))
+        return out + [Argument(i, "", n) for i, n in enumerate(
+            (n for n in given.children if n.type in table.substitutions), 1)]
+    if node.type in table.macros:
+        for lst in lists[:1]:
+            group: list = []
+            for child in [*lst.children[1:-1], None]:
+                if child is None or text(child) == ",":
+                    if group:
+                        # Several tokens are an expression nothing has parsed.
+                        out.append(Argument(index, "", _unwrap(group[0], table), len(group) > 1))
+                        index += 1
+                    group = []
+                else:
+                    group.append(child)
+        return out
     for lst in lists:
         for child in named_children(lst):
-            if child.type in table.argument_lists:
+            if child.type in table.argument_lists and not _is_listed_value(child, table):
                 continue
             name = ""
             value = child
@@ -768,6 +929,9 @@ def instantiation_of(node, table: CallTable):
     return None
 
 
+_CONSTRUCTOR_NAMES = frozenset({"constructor", "__construct", "initialize"})
+
+
 def definition_nodes(root, language: str) -> Iterator:
     """Every function / task / procedure definition node in a tree, with
     the name it declares and its parameter names (over-approximate: every
@@ -781,10 +945,31 @@ def definition_nodes(root, language: str) -> Iterator:
     kinds = set(grammar.functions) | set(grammar.methods)
     if language in ("verilog", "systemverilog"):
         kinds.add("class_constructor_declaration")
+    kinds |= set(grammar.value_functions) | {"lambda_literal", "lambda_expression", "func_literal",
+                                             "closure_expression", "init_declaration"}
     for node in walk(root):
         if node.type not in kinds:
             continue
-        name = _node_name(node, language)
+        holder = node.parent
+        if node.type not in grammar.value_functions and node.type not in (
+                "lambda_literal", "lambda_expression", "func_literal", "closure_expression"):
+            name = _node_name(node, language)
+            if name in _CONSTRUCTOR_NAMES or node.type == "init_declaration":
+                # Called by constructing its class, so known by the class's name.
+                while holder is not None and holder.type not in grammar.classes:
+                    holder = holder.parent
+                name = _node_name(holder, language) if holder is not None else name
+        else:
+            # A function written as a value: known by the name it is bound to.
+            while holder is not None and holder.type in _WRAPPERS:
+                holder = holder.parent
+            found = None
+            if holder is not None and holder.type in table.assignments:
+                found = assignment_of(holder, table)
+            elif holder is not None and holder.type in table.declarations:
+                found = declaration_of(holder, table)
+            key = field(holder, "name", "key", "property") if holder is not None else None
+            name = leaf_name(found[0] if found else key, table)
         params: set = set()
         for n in walk(node):
             if n.type in table.parameters:
@@ -793,7 +978,8 @@ def definition_nodes(root, language: str) -> Iterator:
                         params.add(text(ident).strip())
         if not params and language in ("kotlin", "swift"):
             for n in walk(node):
-                if n.type in ("parameter", "function_value_parameter"):
+                if n.type in ("parameter", "function_value_parameter", "lambda_parameters",
+                              "lambda_parameter", "lambda_function_type_parameters"):
                     for ident in walk(n):
                         if ident.type in table.identifiers:
                             params.add(text(ident).strip())
@@ -809,6 +995,338 @@ def mentions(node, names: set, table: CallTable) -> bool:
         if n.type in table.identifiers and text(n).strip() in names:
             return True
     return False
+
+
+_TEXT_TYPES = frozenset({"bare_string", "bare_symbol", "delimited_symbol", "simple_symbol"})
+_TEXT_START = re.compile(r"^[A-Za-z@$:%]{0,3}#*(?=[\"'`])")
+_CODE_IN_NAME = re.compile(r"\\u")
+
+
+def text_naming(node, table: CallTable, names, marks: str = "") -> str:
+    """The one of ``names`` a piece of text written in the source is, or
+    ``""``. ``marks``: characters the language writes around a member's name
+    in text."""
+    if node.type not in _TEXT_TYPES and not (
+            (node.type in table.literals or node.type in table.templates) and text(node)[-1:] in "\"'`#"):
+        return ""
+    return named_in(_TEXT_START.sub("", text(node).strip()).strip("\"'`#:" + marks), names, table.folds)
+
+
+# What the JavaScript and TypeScript grammars reject though the language takes
+# it: a module named where a type stands, and an ampersand in a page's text.
+_RESPELLED = frozenset({"javascript", "typescript", "tsx"})
+_MODULE_NAMED = re.compile(r"""\bimport\(\s*(["'])[\w./@~:#-]+\1\s*(?:,\s*)?\)""")
+_LONE_AMPERSAND = re.compile(r"(?<!&)&(?![&=])")
+
+
+def respelled(content: str, language: str) -> str:
+    """``content`` with what its grammar rejects written another way, as long
+    and on the same lines. A module named by a text becomes a name, and a
+    lone ``&`` a ``|``, which stands wherever it does: neither holds a call or
+    a name of its own, so the calls and names read are the ones written."""
+    if language not in _RESPELLED:
+        return content
+    named = _MODULE_NAMED.sub(
+        lambda m: "_" * len("import(") + re.sub(r"[^\n]", " ", m.group()[len("import("):]), content)
+    return _LONE_AMPERSAND.sub("|", named)
+
+
+def _numbers(root, table: CallTable) -> set:
+    """Names that hold a number whenever they are read: every statement that
+    binds one gives it a number. As an index, such a name picks an element
+    and never a member by its name."""
+    counts = binding_counts(root, table)
+    stored: dict = {}
+    for node in walk(root):
+        if node.type in table.declarations or node.type in table.assignments:
+            found = declaration_of(node, table) if node.type in table.declarations else None
+            if found is None and node.type in table.assignments:
+                pair = assignment_of(node, table)
+                found = (pair[0], pair[1][0]) if pair and pair[1] else None
+            if found is not None and found[0].type in table.identifiers:
+                stored.setdefault(text(found[0]).strip(), []).append((node, found[1]))
+    known: set = set()
+    grew = True
+    while grew:
+        grew = False
+        for name, places in stored.items():
+            if name not in known and len(places) == counts.get(name, 0) and any(
+                    n.type in table.declarations for n, _v in places) and all(
+                        _is_number(v, table, known) for _n, v in places):
+                known.add(name)
+                grew = True
+    return known
+
+
+def _is_number(node, table: CallTable, known: set) -> bool:
+    node = _unwrap(node, table)
+    if node.type in ("number", "update_expression"):
+        return True
+    if node.type in table.identifiers:
+        return text(node).strip() in known
+    if node.type not in table.concatenations:
+        return False
+    operators = [text(c).strip() for c in node.children if not c.is_named]
+    if operators and all(op in ("-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^") for op in operators):
+        return True         # these give a number whatever they are given
+    return operators == ["+"] and all(_is_number(c, table, known) for c in named_children(node))
+
+
+# What a member read by a computed name may be handed to and still not be
+# called: a comparison, a test, a store into it, another member of it.
+_TESTS = frozenset({"===", "!==", "==", "!=", "<", ">", "<=", ">=", "in", "instanceof",
+                    "-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^"})
+_CALLS_IT = frozenset({"call", "apply", "bind"})
+# Expressions whose value is one of those written in them.
+_PASSED_ON = frozenset({"parenthesized_expression", "as_expression", "satisfies_expression",
+                        "non_null_expression"})
+_EITHER = frozenset({"||", "&&", "??"})
+# What a page's own element is given and only shows.
+_SHOWN = re.compile(r"(?:className|id|title|alt|key)$|(?:aria|data)-")
+# What a written table may be made of for every value in it to be shown.
+_WRITTEN_VALUES = frozenset({"object", "array", "pair", "string", "string_fragment", "escape_sequence",
+                             "number", "true", "false", "null", "property_identifier", "comment",
+                             "as_expression", "unary_expression"})
+_READS_OF_TABLE = frozenset({"Object.keys", "Object.values", "Object.entries"})
+
+
+class _Lookups:
+    """What becomes of a member looked up by a computed name in one file."""
+
+    def __init__(self, root, table: CallTable) -> None:
+        self.root, self.table = root, table
+        self._uses: dict | None = None
+        self._counts: dict = {}
+        self._judged: dict = {}
+
+    def harmless(self, node) -> bool:
+        """Whether the member ``node`` takes is no function of the scope's, or
+        is one that nothing calls or hands on."""
+        return self._written(field(node, "object")) or self._only_read(node)
+
+    def _uses_of(self, name: str) -> list:
+        """Every place the file writes ``name`` as a name of its own."""
+        if self._uses is None:
+            self._uses = {}
+            for node in walk(self.root):
+                if node.type != "property_identifier" and not any(c.is_named for c in node.children) \
+                        and _NAME_ALONE.fullmatch(text(node)):
+                    self._uses.setdefault(text(node), []).append(node)
+            self._counts = binding_counts(self.root, self.table)
+        return self._uses.get(name, [])
+
+    def _declared(self, name: str):
+        """``(name node, value)`` of a constant of the file's own that is
+        bound once and not exported, or ``None``."""
+        for use in self._uses_of(name):
+            holder = use.parent
+            if holder is not None and holder.type == "variable_declarator" and _same(field(holder, "name"), use):
+                kept = holder.parent
+                if self._counts.get(name) == 1 and kept.type == "lexical_declaration" \
+                        and text(kept).startswith("const") \
+                        and (kept.parent is None or kept.parent.type != "export_statement"):
+                    return use, field(holder, "value")
+        return None
+
+    def _written(self, node) -> bool:
+        """Whether ``node`` is a constant table with every value written in it,
+        which the file only reads."""
+        if node is None or node.type != "identifier":
+            return False
+        name = text(node)
+        if name not in self._judged:
+            self._judged[name] = False
+            found = self._declared(name)
+            self._judged[name] = found is not None and found[1] is not None and self._shown(found[1]) and all(
+                _same(use, found[0]) or self._read_of_table(use) for use in self._uses_of(name))
+        return self._judged[name]
+
+    @staticmethod
+    def _shown(value) -> bool:
+        if value.type == "as_expression":
+            value = value.children[0]
+        return value.type in ("object", "array") and all(
+            n.type in _WRITTEN_VALUES for n in walk(value) if n.is_named)
+
+    def _read_of_table(self, use) -> bool:
+        parent = use.parent
+        if parent.type in ("member_expression", "subscript_expression") and _same(field(parent, "object"), use):
+            while parent is not None and parent.type in ("member_expression", "subscript_expression"):
+                if _is_stored(parent, self.table):
+                    return False
+                parent = parent.parent
+            return True
+        if parent.type == "type_query":
+            return True
+        call = parent.parent
+        return parent.type == "arguments" and len(parent.named_children) == 1 and call.type == "call_expression" \
+            and text(field(call, "function")) in _READS_OF_TABLE and not self._uses_bound("Object")
+
+    def _uses_bound(self, name: str) -> bool:
+        self._uses_of(name)
+        return name in self._counts
+
+    def _only_read(self, node) -> bool:
+        """Whether the value at ``node`` is tested, shown as text or asked for
+        a member, there or under the one name it is given."""
+        inner, parent = node, node.parent
+        while parent is not None:
+            kind = parent.type
+            if kind in _PASSED_ON:
+                inner, parent = parent, parent.parent
+                continue
+            if kind == "ternary_expression":
+                if _same(field(parent, "condition"), inner):
+                    return True
+                inner, parent = parent, parent.parent
+                continue
+            if kind == "binary_expression":
+                signs = [text(c).strip() for c in parent.children if not c.is_named]
+                if any(s in _EITHER for s in signs):
+                    inner, parent = parent, parent.parent
+                    continue
+                return any(s in _TESTS for s in signs)
+            break
+        if parent is None:
+            return False
+        if parent.type == "member_expression":
+            return _same(field(parent, "object"), inner) and text(field(parent, "property")).strip() not in _CALLS_IT
+        if parent.type == "unary_expression" or parent.type == "expression_statement":
+            return True
+        if inner.type == "parenthesized_expression" and parent.type in (
+                "if_statement", "while_statement", "do_statement"):
+            return True
+        if parent.type == "template_substitution":
+            holder = parent.parent.parent
+            return holder is None or holder.type != "call_expression"
+        if parent.type == "jsx_expression":
+            return self._page_shows(parent)
+        if parent.type == "variable_declarator" and _same(field(parent, "value"), inner):
+            return self._held(field(parent, "name"))
+        return False
+
+    def _held(self, name) -> bool:
+        if name is None or name.type != "identifier":
+            return False
+        key = ("held", text(name))
+        if key not in self._judged:
+            self._judged[key] = False
+            found = self._declared(text(name))
+            self._judged[key] = found is not None and _same(found[0], name) and all(
+                _same(use, name) or self._only_read(use) for use in self._uses_of(text(name)))
+        return self._judged[key]
+
+    @staticmethod
+    def _page_shows(shown) -> bool:
+        """Whether a page's own element (``div``, not a component, which may
+        call what it is given) shows a value as text."""
+        holder = shown.parent
+        if holder.type == "jsx_attribute":
+            tag = field(holder.parent, "name")
+            return tag is not None and text(tag)[:1].islower() and "." not in text(tag) \
+                and bool(_SHOWN.match(text(holder.children[0])))
+        if holder.type != "jsx_element":
+            return False
+        tag = field(field(holder, "open_tag"), "name")
+        return tag is not None and text(tag)[:1].islower() and "." not in text(tag)
+
+
+_NAME_ALONE = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+def computed_members(root, table: CallTable) -> Iterator:
+    """Every place a member is taken by a name the source computes."""
+    if not table.computed:
+        return
+    numbers = None
+    lookups = _Lookups(root, table)
+    for node in walk(root):
+        if node.type not in table.computed:
+            continue
+        inside = table.computed[node.type]
+        index = field(node, inside) if inside else next(iter(named_children(node)), None)
+        if index is None:
+            continue
+        index = _unwrap(index, table)
+        if index.type in table.literals and not any(n.type in table.substitutions for n in walk(index)):
+            continue        # text there is read by ``text_naming``
+        if index.type in table.templates and not any(n.type in table.substitutions for n in walk(index)):
+            continue
+        parent = node.parent
+        if not inside:
+            if parent is not None and parent.type == "pair":
+                continue    # a key an object is built with, not a member taken from one
+        elif parent is not None:
+            if parent.type == "assignment_expression" and _same(field(parent, "left"), node):
+                continue
+            if lookups.harmless(node):
+                continue
+        if numbers is None:
+            numbers = _numbers(root, table)
+        if not _is_number(index, table, numbers):
+            yield node
+
+
+# Functions that store into the members of what they are given.
+_STORING = ("Object.assign", "Object.defineProperty", "Object.defineProperties", "Reflect.set")
+
+
+def stores_by_name(root, table: CallTable, names) -> Iterator:
+    """``(node, note)`` for every place that may store into one of ``names``
+    without writing it as a target: its name as text (but where the text only
+    reads an entry, or keys one of a structure written there), a member
+    named by a computed value, a function that stores what it is given."""
+    numbers = None
+    for node in walk(root):
+        name = text_naming(node, table, names, "@=")
+        parent = node.parent
+        if name:
+            entry = parent is not None and (
+                parent.type in ("pair", "array_element_initializer", "hash_key_symbol")
+                or parent.type in _READ_AT and not _is_stored(parent, table)
+                or parent.type == "binary_expression")
+            if not entry and not is_import_context(node, table):
+                yield node, f"the name of sink '{name}' is written as text"
+        elif node.type in table.calls:
+            if called_path(node, callee_of(node, table), table).endswith(_STORING):
+                yield node, "a function stores into the members of what it is given"
+        elif node.type in table.computed and table.computed[node.type] and _is_stored(node, table):
+            index = _unwrap(field(node, table.computed[node.type]), table)
+            if index.type in table.literals or index.type in table.templates and not any(
+                    n.type in table.substitutions for n in walk(index)):
+                continue
+            if numbers is None:
+                numbers = _numbers(root, table)
+            if not _is_number(index, table, numbers):
+                yield node, "a member named by a computed value is stored into"
+        elif node.type in table.variable_callee and node.type == "member_access_expression" \
+                and _is_stored(node, table) and field(node, "name") is not None \
+                and field(node, "name").type not in ("name",):
+            yield node, "a member named by a computed value is stored into"
+
+
+def _is_stored(node, table: CallTable) -> bool:
+    """Whether a place is what an assignment stores into, alone or as one of
+    several."""
+    inner, parent = node, node.parent
+    while parent is not None and parent.type in _SEVERAL:
+        inner, parent = parent, parent.parent
+    if parent is None or parent.type not in table.assignments:
+        return False
+    pair = assignment_of(parent, table)
+    return pair is not None and pair[0].id == inner.id
+
+
+def _same(one, other) -> bool:
+    return one is not None and one.id == other.id
+
+
+def written_in_codes(root, table: CallTable) -> Iterator:
+    """Identifiers with a letter written as its code: another spelling of a
+    name, which nothing here compares."""
+    for node in walk(root):
+        if node.type in table.identifiers and _CODE_IN_NAME.search(text(node)):
+            yield node
 
 
 def is_import_context(node, table: CallTable) -> bool:
@@ -1031,52 +1549,72 @@ def constant_bindings(root, table: CallTable, classify) -> dict:
     return out
 
 
-def alias_bindings(root, table: CallTable, sink_leaves: set) -> dict:
-    """``{alias: sink leaf}`` for every name that is bound to a sink: an
-    import alias, a declaration or assignment whose value is a bare
-    reference to a sink. Closed to a fixed point so an alias of an alias
-    resolves."""
-    aliases: dict = {}
-    changed = True
-    rounds = 0
-    while changed and rounds < 8:
-        changed = False
-        rounds += 1
-        known = set(sink_leaves) | set(aliases)
-        for node in walk(root):
-            if node.type in table.aliases:
-                pairs = []
-                for source_field, alias_field in table.alias_fields:
-                    src = field(node, source_field)
-                    alias = field(node, alias_field)
-                    if src is not None and alias is not None:
-                        pairs.append((src, alias))
-                if not pairs:
-                    kids = named_children(node)
-                    if len(kids) >= 2:
-                        pairs.append((kids[0], kids[-1]))
-                for src, alias in pairs:
-                    leaf = leaf_name(src, table)
-                    alias_name = leaf_name(alias, table)
-                    if leaf in known and alias_name and alias_name not in known:
-                        aliases[alias_name] = aliases.get(leaf, leaf)
-                        changed = True
-            elif node.type in table.declarations or node.type in table.assignments:
-                found = declaration_of(node, table) if node.type in table.declarations else None
-                if found is None and node.type in table.assignments:
-                    pair = assignment_of(node, table)
-                    found = (pair[0], pair[1][0]) if pair and pair[1] else None
-                if found is None:
-                    continue
-                name_node, value = found
-                value = _unwrap(value, table)
-                if value.type in table.identifiers or _is_member_reference(value, table):
-                    leaf = leaf_name(value, table)
-                    alias_name = leaf_name(name_node, table)
-                    if leaf in known and alias_name and alias_name not in known and alias_name != leaf:
-                        aliases[alias_name] = aliases.get(leaf, leaf)
-                        changed = True
-    return aliases
+def renamings(root, table: CallTable) -> list:
+    """``(new name, the name it is given to, shared)`` for every import under
+    another name and every name bound to a bare reference. ``shared``: other
+    files may use the new name, since it is bound outside any function or by
+    a store that declares nothing."""
+    out: list = []
+    for node in walk(root):
+        if node.type in table.aliases:
+            pairs = []
+            for source_field, alias_field in table.alias_fields:
+                src = field(node, source_field)
+                alias = field(node, alias_field)
+                if src is not None and alias is not None:
+                    pairs.append((src, alias))
+            if not pairs:
+                kids = named_children(node)
+                if node.type == "using_directive":
+                    named = field(node, "name")     # written before what it names
+                    if named is not None and len(kids) >= 2:
+                        pairs.append((kids[-1], named))
+                elif len(kids) >= 2:
+                    pairs.append((kids[0], kids[-1]))
+            out += [(leaf_name(alias, table), leaf_name(src, table), True) for src, alias in pairs]
+        elif node.type in table.declarations or node.type in table.assignments:
+            found = declaration_of(node, table) if node.type in table.declarations else None
+            stored = found is None and node.type in table.assignments
+            if stored:
+                pair = assignment_of(node, table)
+                found = (pair[0], pair[1][0]) if pair and pair[1] else None
+            if found is None:
+                continue
+            value = _unwrap(found[1], table)
+            if value.type in table.identifiers or _is_member_reference(value, table):
+                out.append((leaf_name(found[0], table), leaf_name(value, table), stored or _is_top_level(node)))
+    return [(alias, source, shared) for alias, source, shared in out if alias and source and alias != source]
+
+
+def close_renamings(found: list, leaves, fold: bool = False) -> dict:
+    """``{new name: (the leaf it stands for, shared)}`` for every name that
+    stands for one of ``leaves``, by any number of renamings."""
+    def key(name: str) -> str:
+        return name.lower() if fold else name
+
+    stands = {key(n): n for n in leaves}
+    out: dict = {}
+    grew = True
+    while grew:         # each round names or shares one more, so the names bound the rounds
+        grew = False
+        for alias, source, shared in found:
+            if key(source) not in stands:
+                continue
+            if key(alias) not in stands:
+                stands[key(alias)] = stands[key(source)]
+                out[alias] = (stands[key(source)], shared)
+                grew = True
+            elif shared and alias in out and not out[alias][1]:
+                out[alias] = (out[alias][0], True)
+                grew = True
+    return out
+
+
+# Nodes that name one thing by a path, and wrappers that name what they hold.
+_REFERENCES = _MEMBER | _WRAPPERS | frozenset({
+    "navigation_expression", "navigation_suffix", "scoped_identifier", "scoped_type_identifier",
+    "qualified_identifier", "qualified_name", "namespace_name", "scope_resolution", "identifier",
+    "callable_reference", "method_reference", "pointer_expression", "generic_function", "variable_name"})
 
 
 def _is_member_reference(node, table: CallTable) -> bool:
@@ -1085,6 +1623,8 @@ def _is_member_reference(node, table: CallTable) -> bool:
     kids = named_children(node)
     if not kids:
         return node.type in table.identifiers
+    if not table.hdl and node.type not in _REFERENCES:
+        return False        # one of several names, or what an operation makes of them
     return all(_is_member_reference(k, table) for k in kids) and node.type not in table.calls \
         and node.type not in table.constructors and node.type not in table.literals
 

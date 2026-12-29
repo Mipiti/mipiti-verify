@@ -19,7 +19,8 @@ every file in `scope`, parsed each one, enumerated every call,
 construction, macro invocation, store to a named target and module
 instantiation whose name matches a declared sink (on any receiver),
 followed import and assignment aliases, discovered in-scope wrappers that
-forward a parameter into a guarded position, and classified the static
+forward a parameter into a guarded position at a site a reviewed exception
+excuses, and classified the static
 form of every guarded argument. It failed the run on any file it could
 not read or parse, on a scope that matched nothing, and on any site it
 could not classify. Do not re-scan the code. Do not second-guess a form

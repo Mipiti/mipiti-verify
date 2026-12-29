@@ -247,7 +247,9 @@ class TestScope:
     def test_a_forwarding_chain_deeper_than_the_budget_is_refused(self, project):
         """The sink set must close over the scope before any verdict rests
         on it. A budget that runs out with the set still growing means
-        sites were never enumerated, so the run refuses."""
+        sites were never enumerated, so the run refuses. A function is
+        followed to its callers where a reviewed exception excuses the call
+        it forwards into, so every hop here carries one."""
         depth = 20
         body = ["def go(conn, name):", "    conn.execute(name)"]
         chain = "\n".join(body) + "\n"
@@ -255,7 +257,12 @@ class TestScope:
             chain += f"\n\ndef hop{i}(conn, name):\n    " + (
                 "go(conn, name)" if i == 0 else f"hop{i - 1}(conn, name)") + "\n"
         _write(project, "src/db.py", chain)
-        result = get_verifier("sink_default_deny").verify(_params(), project)
+        lines = chain.splitlines()
+        excused = [{"file": "src/db.py", "site": str(n), "callee": line.strip().split("(")[0],
+                    "reason": "every caller is judged", "reviewed_by": "a.reviewer"}
+                   for n, line in enumerate(lines, 1) if line.startswith("    ")]
+        excused[0]["callee"] = "execute"
+        result = get_verifier("sink_default_deny").verify(_params(allowlist=excused), project)
         assert not result.passed
         assert "did not close over this scope" in result.details, result.details
 

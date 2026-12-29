@@ -182,8 +182,9 @@ SCOPE_MAX_FILE_SIZE = 2 * 1024 * 1024
 # closed over the whole scope. Without a bound on the total, a scope well
 # inside both other caps exhausts the machine and the job dies with no
 # verdict at all -- the one outcome a check that must refuse rather than
-# sample cannot produce.
-SCOPE_MAX_TOTAL_SIZE = 16 * 1024 * 1024
+# sample cannot produce. A run holds about 40 times the size of the Python it
+# reads, so this bound keeps it under 1.5 GB.
+SCOPE_MAX_TOTAL_SIZE = 32 * 1024 * 1024
 # The total where a check parses one file at a time and keeps the trees of a
 # few of them (``library_trace``); those few are held to the bound above.
 SCOPE_MAX_READ_SIZE = 64 * 1024 * 1024

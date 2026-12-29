@@ -25,8 +25,9 @@ NOT_APPROVED = "not_approved"
 UNREADABLE = "unreadable_reference"
 
 #: The most source text one result's filter compares against. Past it the
-#: text is withheld rather than sent half checked.
-MAX_SOURCE = 16 * 1024 * 1024
+#: text is withheld rather than sent half checked. No less than a scope may
+#: hold (``verifiers.SCOPE_MAX_TOTAL_SIZE``), so a check that ran is explained.
+MAX_SOURCE = 32 * 1024 * 1024
 
 
 def committed_readers(root: Path) -> list[Reader]:

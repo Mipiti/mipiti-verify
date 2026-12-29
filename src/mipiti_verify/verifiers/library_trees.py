@@ -16,8 +16,9 @@ and never a call nobody looked at.
 
 from __future__ import annotations
 
-import re
 from typing import Iterator, NamedTuple, Optional
+
+import re2
 
 from ..languages import calls as C
 from ..languages.definitions import node_text
@@ -193,7 +194,7 @@ _COMPUTED_NAMES = frozenset({"variable_name", "encapsed_string", "string", "stri
                              "member_access_expression", "dynamic_variable_name"})
 # Text the grammar leaves unread.
 _UNREAD = frozenset({"preproc_arg"})
-_WORDS = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_WORDS = re2.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Functions, where the grammar gives their parts no field names.
 _FUNCTIONS = frozenset({"function_declaration", "lambda_literal", "init_declaration", "secondary_constructor",
                         "anonymous_function"})

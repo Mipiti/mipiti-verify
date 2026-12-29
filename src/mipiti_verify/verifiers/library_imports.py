@@ -11,13 +11,14 @@ library, never as nothing.
 
 from __future__ import annotations
 
-import re
 from typing import Iterator, NamedTuple
+
+import re2
 
 from ..languages import calls as C
 from ..languages.definitions import node_text, walk
 
-_PARTS = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+_PARTS = re2.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 
 
 class Entry(NamedTuple):
@@ -83,7 +84,7 @@ def _go(node) -> Iterator[Entry]:
         path, named = parts_of(_text(C.field(spec, "path"))), C.field(spec, "name")
         alias = _text(named)
         # ``example.com/siglib/v2`` is package siglib.
-        last = [p for p in path if not re.fullmatch(r"v[0-9]+", p)] or list(path)
+        last = [p for p in path if not re2.fullmatch(r"v[0-9]+", p)] or list(path)
         yield Entry(C.line_of(spec), path, bound="" if alias in (".", "_") else alias or (last[-1] if last else ""),
                     open=alias == ".")
 
