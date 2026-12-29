@@ -4,19 +4,22 @@
 \*
 \* A scope is a set of calls and of renamings. A call stands in a function,
 \* names what it calls (or does not show the name: a name looked up as text or
-\* computed when the code runs), and gives it a value that is judged good, that
-\* is the function's own parameter, or that is anything else. A renaming gives
-\* a name to what another name stands for.
+\* computed when the code runs), writes before the name what the declaration
+\* writes there or something else, and gives it a value that is judged good,
+\* that is the function's own parameter, or that is anything else. A renaming
+\* gives a name to what another name stands for.
 \*
 \* The check starts from the declared sink and adds every name that stands for
 \* one it knows, and every function that hands its parameter to one it knows at
 \* a call a reviewer excused. When nothing is left to add it judges: a call of a
 \* known name with a value not judged good, and a call whose name is not shown,
-\* each fail it unless a reviewer excused that call.
+\* each fail it unless a reviewer excused that call. What is written before a
+\* name decides nothing, and a scope with no call of a known name fails.
 \*
 \* Then the code runs: a value nobody judged or excused is given to a name, and
-\* goes on wherever that name leads. NoneReaches says that after a pass it never
-\* arrives at the sink.
+\* goes on wherever that name leads, whatever is written before it. NoneReaches
+\* says that after a pass it never arrives at the sink, and SomethingJudged that
+\* a pass is never for want of a call.
 
 EXTENDS Naturals, FiniteSets
 
@@ -40,7 +43,7 @@ VARIABLES
 vars == <<calls, excused, renamed, known, judged, passed, at>>
 
 Values == {"good", "parameter", "other"}
-Calls == [in : Names, name : Names, shown : BOOLEAN, gives : Values]
+Calls == [in : Names, name : Names, shown : BOOLEAN, as_declared : BOOLEAN, gives : Values]
 
 \* What a scope may hold. The model checker is given the two that follow, a
 \* scope of at most two calls and one renaming, in their place.
@@ -77,13 +80,17 @@ Flagged(c) ==
     /\ c \notin excused
     /\ \/ ~c.shown /\ Mutant # "hidden_unflagged"
        \/ /\ c.shown /\ c.name \in known
+          /\ c.as_declared \/ Mutant # "place_compared"
           /\ c.gives = "other" \/ (c.gives = "parameter" /\ Mutant # "parameter_unflagged")
+
+IsSite(c) == c.shown /\ c.name \in known
 
 Judge ==
     /\ ~judged
     /\ Mutant = "stops_early" \/ \A n \in Names : ~Leads(n)
     /\ judged' = TRUE
-    /\ passed' = (\A c \in calls : ~Flagged(c))
+    /\ passed' = /\ \A c \in calls : ~Flagged(c)
+                 /\ (\E c \in calls : IsSite(c)) \/ Mutant = "none_is_enough"
     /\ UNCHANGED <<calls, excused, renamed, known, at>>
 
 \* A call gives its value to the name it shows, or to any name at all. A
@@ -127,6 +134,8 @@ TypeOK ==
     /\ at \in Names \cup {Nowhere}
 
 NoneReaches == passed => at # Sink
+
+SomethingJudged == passed => \E c \in calls : IsSite(c)
 
 \* Reachable states the check must have, each stated as its denial.
 WitFollowed == ~(passed /\ Cardinality(known) = 3)

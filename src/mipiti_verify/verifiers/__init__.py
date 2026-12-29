@@ -557,6 +557,9 @@ _ALL_LOADED = False
 # ``existential_witness``       a signed statement that a named execution ran
 #                               and passed at this commit. It proves the path
 #                               it drove, nothing about any other path.
+# ``function_invariant``        every way through one named function was read
+#                               and the stated order holds on all of them, for
+#                               any caller; nothing about any other function.
 # ``sound_over_approximation``  every site in a declared scope that could
 #                               violate the property was enumerated and each
 #                               is a declared safe form or a reviewed
@@ -574,6 +577,7 @@ _ALL_LOADED = False
 SOUNDNESS_PRESENCE = "presence"
 SOUNDNESS_SCAN = "under_approximating_scan"
 SOUNDNESS_WITNESS = "existential_witness"
+SOUNDNESS_FUNCTION = "function_invariant"
 SOUNDNESS_OVER_APPROXIMATION = "sound_over_approximation"
 SOUNDNESS_BY_CONSTRUCTION = "by_construction"
 
@@ -581,6 +585,7 @@ _FALLBACK_EVIDENCE_CLASSES: tuple[str, ...] = (
     SOUNDNESS_PRESENCE,
     SOUNDNESS_SCAN,
     SOUNDNESS_WITNESS,
+    SOUNDNESS_FUNCTION,
     SOUNDNESS_OVER_APPROXIMATION,
     SOUNDNESS_BY_CONSTRUCTION,
 )

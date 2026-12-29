@@ -15,7 +15,7 @@ import pytest
 from mipiti_verify.languages.definitions import get_parser
 from mipiti_verify.languages.statements import Unread, read_file
 from mipiti_verify.verifiers import evidence_class, get_verifier
-from mipiti_verify.verifiers.gate import claim_of, read_gate
+from mipiti_verify.verifiers.gate import claim_of, read_gate, review_source
 
 UNPARSED = "the parser reports an error|the file does not parse"
 
@@ -796,4 +796,18 @@ def test_the_verifier_reads_the_file(tmp_path):
     assert not verifier.verify({**params, "file": "../a.py"}, tmp_path).passed
     with pytest.raises(ValueError):
         verifier.verify({**params, "target": "feature_description"}, tmp_path)
-    assert evidence_class("function_gated") == "by_construction"
+    assert evidence_class("function_gated") == "function_invariant"
+
+
+def test_the_review_is_shown_the_function_and_the_check_whole(tmp_path):
+    filler = "\n".join(f"x{i} = {i}" for i in range(20_000))
+    held = "def check(v):\n    if v != 1:\n        raise ValueError(v)\n"
+    (tmp_path / "a.py").write_text(f"{held}\n{filler}\n\ndef gate(cfg):\n    check(cfg.cert)\n    return 1\n")
+    params = {"file": "a.py", "function": "gate", "check": "check", "argument": 0, "source": ["cfg.cert"],
+              "property": "p"}
+    shown = review_source(params, tmp_path)
+    assert held.strip() in shown
+    assert "def gate(cfg):\n    check(cfg.cert)\n    return 1" in shown
+    assert "x19999" not in shown
+    elsewhere = review_source({**params, "check": "rules.verify"}, tmp_path)
+    assert "'verify' is not defined in this file." in elsewhere

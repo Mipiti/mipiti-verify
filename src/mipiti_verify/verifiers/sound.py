@@ -285,15 +285,43 @@ def _guarded(spec: SinkSpec, args: list, *, ordered_labels: bool = False) -> lis
 CALLABLE_KINDS = frozenset({C.KIND_CALL, C.KIND_CONSTRUCTOR, C.KIND_MACRO})
 
 
+def _add_sink(sinks: dict, spec: SinkSpec) -> bool:
+    """Add a sink beside every other of its name, and say whether it is new.
+    Two declarations of one name are two sinks: neither replaces the other."""
+    key = (spec.callee, spec.kind, spec.positions, spec.origin)
+    new = key not in sinks
+    sinks.setdefault(key, spec)
+    return new
+
+
 def _callable_names(sinks: dict) -> set:
-    """Every name under which a callable sink may be reached: its declared
-    name and the leaf that name ends in."""
-    out: set = set()
-    for name, spec in sinks.items():
-        if spec.kind in CALLABLE_KINDS:
-            out.add(name)
-            out.add(spec.leaf)
-    return {n for n in out if n}
+    """Every name under which a callable sink may be reached."""
+    return {s.leaf for s in sinks.values() if s.kind in CALLABLE_KINDS and s.leaf}
+
+
+def _all_guarded(sinks: dict, name: str) -> bool:
+    """Whether every value a call of ``name`` is given is judged already."""
+    return any(s.leaf == name and s.positions is None and s.kind in CALLABLE_KINDS for s in sinks.values())
+
+
+# A name as code writes it, with the marks some languages end one with.
+_PLAIN_NAME = re2.compile(r"^[\w$#]+[!?]?$")
+# Languages that write a mark at a name that is no part of it.
+_MARK_BEFORE = frozenset({"php", "ruby"})
+_MARK_AFTER = frozenset({"rust"})
+
+
+def _unmatched_name(callee: str, languages: set) -> str:
+    """Why no call in a scope of ``languages`` could match a declared name,
+    or nothing. A name nothing matches would leave its calls unjudged."""
+    leaf = callee.rsplit(".", 1)[-1]
+    if not _PLAIN_NAME.match(leaf):
+        return "is not the name of a function, a class or a place"
+    if leaf.startswith("$") and languages & _MARK_BEFORE:
+        return "must be written without the mark before the name"
+    if leaf.endswith("!") and languages & _MARK_AFTER:
+        return "must be written without the mark after the name"
+    return ""
 
 
 @dataclass
@@ -792,7 +820,8 @@ class _PythonBackend(_Places):
     def renamed_lookups(self, shared: dict) -> dict:
         """The names in the file for a function that looks names up, as
         ``aliases`` gives a sink's."""
-        found = self.aliases(set(_PYTHON_ESCAPES) | set(shared))
+        known = set(_PYTHON_ESCAPES) | set(shared)
+        found = {n: to for n, to in self.aliases(known).items() if n not in known}
         self.lookups = {**shared, **{n: shared.get(leaf, leaf) for n, (leaf, _s) in found.items()}}
         return {n: self.lookups[n] for n, (_leaf, is_shared) in found.items() if is_shared}
 
@@ -885,8 +914,7 @@ class _PythonBackend(_Places):
 
     def _sink_of(self, call, sinks: dict) -> Optional[SinkSpec]:
         """The sink a call is a site of, if any."""
-        return _match_sink(sinks, _py_leaf(call.func), _py_path(call.func),
-                           (C.KIND_CALL, C.KIND_CONSTRUCTOR, C.KIND_MACRO))
+        return _match_sink(sinks, _py_leaf(call.func), C.KIND_CALL)
 
     def analyse(self, sinks: dict, boundary: dict) -> FileReport:
         report = FileReport(self.rel, "python", self.parser)
@@ -931,7 +959,7 @@ class _PythonBackend(_Places):
                     continue
                 for target in [n for one in targets for n in _py_targets(one)]:
                     leaf, path = _py_leaf(target), _py_path(target)
-                    spec = _match_sink(sinks, leaf, path, (C.KIND_ASSIGN,))
+                    spec = _match_sink(sinks, leaf, C.KIND_ASSIGN)
                     if spec is None:
                         continue
                     site = self._record(node, C.KIND_ASSIGN, leaf, path, declared=spec.declared)
@@ -1059,7 +1087,7 @@ class _PythonBackend(_Places):
         found: dict = {}
         leaves = {s.leaf for s in sinks.values()}
         for function, params, calls in self.functions:
-            if function in sinks or function in found:
+            if function in found or _all_guarded(sinks, function):
                 continue
             for inner in calls:
                 if not self._is_excused(inner, _py_leaf(inner.func), _py_path(inner.func), excused):
@@ -1241,7 +1269,8 @@ class _TreeSitterBackend(_Places):
         return C.close_renamings(self.renamings, leaves, self.table.folds)
 
     def renamed_lookups(self, shared: dict) -> dict:
-        found = self.aliases(set(self.table.escapes) | set(shared))
+        known = set(self.table.escapes) | set(shared)
+        found = {n: to for n, to in self.aliases(known).items() if n not in known}
         self.lookups = {**shared, **{n: shared.get(leaf, leaf) for n, (leaf, _s) in found.items()}}
         return {n: self.lookups[n] for n, (_leaf, is_shared) in found.items() if is_shared}
 
@@ -1296,9 +1325,7 @@ class _TreeSitterBackend(_Places):
                 leaf, path = C.leaf_name(callee, t), C.called_path(node, callee, t)
                 if t.hdl and any(c.type in t.calls for c in node.children):
                     continue  # the wrapper of a call, which its own node names
-                kinds = (C.KIND_CONSTRUCTOR,) if nt in t.constructors else \
-                    (C.KIND_MACRO,) if nt in t.macros else (C.KIND_CALL, C.KIND_CONSTRUCTOR, C.KIND_MACRO)
-                spec = _match_sink(sinks, leaf, path, kinds, t.folds)
+                spec = _match_sink(sinks, leaf, C.KIND_CALL, t.folds)
                 if spec is not None:
                     site = self._record(node, spec.kind, leaf, path, declared=spec.declared)
                     for arg, guarded in self._guarded_arguments(spec, C.arguments_of(node, t)):
@@ -1330,7 +1357,7 @@ class _TreeSitterBackend(_Places):
                 values = pair[1]
                 for target in C.stored_targets(pair[0]):
                     leaf, path = C.leaf_name(target, t), C.path_name(target, t)
-                    spec = _match_sink(sinks, leaf, path, (C.KIND_ASSIGN,), t.folds)
+                    spec = _match_sink(sinks, leaf, C.KIND_ASSIGN, t.folds)
                     if spec is None:
                         continue
                     site = self._record(node, C.KIND_ASSIGN, leaf, path, declared=spec.declared)
@@ -1345,7 +1372,7 @@ class _TreeSitterBackend(_Places):
                     continue
                 type_node, args = found
                 leaf, path = C.leaf_name(type_node, t), C.path_name(type_node, t)
-                spec = _match_sink(sinks, leaf, path, (C.KIND_INSTANTIATE,), t.folds)
+                spec = _match_sink(sinks, leaf, C.KIND_INSTANTIATE, t.folds)
                 if spec is None:
                     continue
                 site = self._record(node, C.KIND_INSTANTIATE, leaf, path, declared=spec.declared)
@@ -1425,6 +1452,8 @@ class _TreeSitterBackend(_Places):
 
     def _value_escapes(self, sinks: dict, callee_ids: set, alias_sources: set, report: FileReport) -> None:
         t = self.table
+        for n in C.quoted_names(self.root, t, {s.leaf for s in sinks.values()}):
+            self._flag(report, n, C.text(n).strip(), "the sink's name is written with marks around it")
         if t.hdl:
             # In a hardware description every occurrence of a name is a read
             # of the thing it names; there is no value to pass on.
@@ -1531,33 +1560,32 @@ class _TreeSitterBackend(_Places):
         t = self.table
         found: dict = {}
         for node, name, params in C.definition_nodes(self.root, self.language):
-            if not name or not params or name in sinks:
+            if not name or not params or _all_guarded(sinks, name):
                 continue
             for inner in C.walk(node):
                 if inner.id == node.id:
                     continue
 
-                def excepted(leaf: str, path: str, kinds: tuple):
-                    return _match_sink(sinks, leaf, path, kinds, t.folds) \
+                def excepted(leaf: str, path: str, kind: str):
+                    return _match_sink(sinks, leaf, kind, t.folds) \
                         if self._is_excused(inner, leaf, path, excused) else None
 
                 spec = None
                 args: list = []
                 if inner.type in t.calls or inner.type in t.constructors or inner.type in t.macros:
                     callee = C.callee_of(inner, t)
-                    spec = excepted(C.leaf_name(callee, t), C.called_path(inner, callee, t),
-                                    (C.KIND_CALL, C.KIND_CONSTRUCTOR, C.KIND_MACRO))
+                    spec = excepted(C.leaf_name(callee, t), C.called_path(inner, callee, t), C.KIND_CALL)
                     args = C.arguments_of(inner, t) if spec else []
                 elif inner.type in t.assignments and FEATURE_ASSIGN_SINKS not in self.features:
                     pair = C.assignment_of(inner, t)
                     if pair is not None:
                         spec = next((s for target in C.stored_targets(pair[0]) for s in [excepted(
-                            C.leaf_name(target, t), C.path_name(target, t), (C.KIND_ASSIGN,))] if s is not None), None)
+                            C.leaf_name(target, t), C.path_name(target, t), C.KIND_ASSIGN)] if s is not None), None)
                         args = [C.Argument(i, "", v) for i, v in enumerate(pair[1])] if spec else []
                 elif inner.type in t.instantiations:
                     pair = C.instantiation_of(inner, t)
                     if pair is not None:
-                        spec = excepted(C.leaf_name(pair[0], t), C.path_name(pair[0], t), (C.KIND_INSTANTIATE,))
+                        spec = excepted(C.leaf_name(pair[0], t), C.path_name(pair[0], t), C.KIND_INSTANTIATE)
                         args = pair[1] if spec else []
                 if spec is None:
                     continue
@@ -1572,28 +1600,28 @@ class _TreeSitterBackend(_Places):
 # Engine
 # ---------------------------------------------------------------------------
 
-def _match_sink(sinks: dict, leaf: str, path: str, kinds: tuple, folds: bool = False) -> Optional[SinkSpec]:
-    """The sink a callee names: by full dotted path when the declaration
-    carries one, else by leaf on any receiver. A leaf-declared sink matches
-    ``x.y.leaf`` (over-approximate); a path-declared sink matches a path
-    that ends with it. ``folds``: the language reads names in any case as
-    one, so they are compared that way."""
+def _match_sink(sinks: dict, leaf: str, kind: str, folds: bool = False) -> Optional[SinkSpec]:
+    """The sink a callee or a target names, by its last name alone.
+
+    What stands before that name is not compared: ``lib.verify`` is also
+    ``verify`` where it was imported, and ``v.verify`` where ``v`` holds the
+    library, and nothing written at the call tells either from another
+    ``verify``. Nor is the way it is called, since one name may be a function,
+    a class and a macro. Where several declarations share the name, a position
+    any of them guards is guarded. ``folds``: the language reads names in any
+    case as one, so they are compared that way."""
     if not leaf:
         return None
     if folds:
-        leaf, path = leaf.lower(), path.lower()
-        sinks = {n: replace(s, callee=s.callee.lower()) for n, s in sinks.items()}
-    best = None
-    for spec in sinks.values():
-        if spec.kind not in kinds and not (spec.origin in ("wrapper", "alias") and CALLABLE_KINDS & set(kinds)):
-            continue
-        if "." in spec.callee:
-            if path == spec.callee or path.endswith("." + spec.callee):
-                return spec
-            continue
-        if spec.leaf == leaf and best is None:
-            best = spec
-    return best
+        leaf = leaf.lower()
+    named = [s for s in sinks.values()
+             if (s.kind == kind or s.kind in CALLABLE_KINDS and kind in CALLABLE_KINDS)
+             and (s.leaf.lower() if folds else s.leaf) == leaf]
+    if len(named) < 2:
+        return named[0] if named else None
+    positions = None if any(s.positions is None for s in named) else tuple(
+        dict.fromkeys(p for s in named for p in s.positions))
+    return replace(named[0], positions=positions)
 
 
 def _parse_backend(rel: str, language: str, content: str, features: frozenset):
@@ -1791,10 +1819,17 @@ class SinkEngine:
 
         # Sinks: declared, declared wrappers, then discovered wrappers to a
         # fixed point across the scope; aliases are per file.
-        sinks: dict = {s.callee: s for s in spec.sinks}
+        sinks: dict = {}
+        for s in spec.sinks:
+            _add_sink(sinks, s)
         for w in spec.wrappers:
-            if w not in sinks:
-                sinks[w] = SinkSpec(w, C.KIND_CALL, None, declared=True, origin="declared_wrapper")
+            _add_sink(sinks, SinkSpec(w, C.KIND_CALL, None, declared=True, origin="declared_wrapper"))
+        languages = {language for _rel, language, _content in files}
+        problem = "; ".join(f"'{s.callee}' {why}" for s in sinks.values()
+                            for why in [_unmatched_name(s.callee, languages)] if why)
+        if problem:
+            return EngineReport(False, _within_details_bound(f"{spec.mode} FAIL: {problem}"),
+                                facts, evidence_hash, [], [problem], spec)
         boundary: dict = {}
         if spec.mode == MODE_TYPED_BOUNDARY:
             boundary = {"type": spec.boundary_type, "constructors": set(spec.constructors)}
@@ -1808,13 +1843,12 @@ class SinkEngine:
             for backend in backends:
                 per_file = dict(sinks)
                 for alias, (_leaf, shared) in backend.aliases(_callable_names(per_file)).items():
-                    per_file[alias] = SinkSpec(alias, C.KIND_CALL, None, declared=False, origin="alias")
-                    if shared and alias not in sinks:
-                        sinks[alias] = per_file[alias]
+                    named = SinkSpec(alias, C.KIND_CALL, None, declared=False, origin="alias")
+                    _add_sink(per_file, named)
+                    if shared and _add_sink(sinks, named):
                         grew = True
                 for name, wrapper in backend.wrappers(per_file, excused.get(backend.rel, set())).items():
-                    if name not in sinks:
-                        sinks[name] = wrapper
+                    if _add_sink(sinks, wrapper):
                         discovered[name] = wrapper
                         grew = True
             if not grew:
@@ -1850,7 +1884,7 @@ class SinkEngine:
             per_file = dict(sinks)
             aliases = backend.aliases(_callable_names(per_file))
             for alias in aliases:
-                per_file[alias] = SinkSpec(alias, C.KIND_CALL, None, declared=False, origin="alias")
+                _add_sink(per_file, SinkSpec(alias, C.KIND_CALL, None, declared=False, origin="alias"))
             report = backend.analyse(per_file, boundary)
             report.aliases = {alias: leaf for alias, (leaf, _shared) in aliases.items()}
             report.wrappers = {n: w for n, w in discovered.items()}
@@ -2043,8 +2077,11 @@ class SinkEngine:
         })
         facts["assumptions"].update(signed)
         problems: list = []
-        if sites_total == 0 and references == 0:
-            problems.append("declared sinks do not occur in scope (no site and no reference to their names)")
+        if sites_total == 0:
+            # A name that is only mentioned (imported, documented, declared)
+            # was given nothing, so nothing was judged.
+            problems.append("declared sinks do not occur in scope (nothing there calls or stores into one"
+                            + (f"; their names are mentioned {references} time(s))" if references else ")"))
         if spec.mode == MODE_TYPED_BOUNDARY and constructions_total == 0 and constructor_references == 0:
             problems.append(f"declared constructors of {spec.boundary_type} do not occur in scope")
         # An exception excepts a site the run examined and flagged; it is a

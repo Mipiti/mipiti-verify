@@ -200,6 +200,78 @@ def test_a_sink_declared_by_path_store_or_construction_is_found(tmp_path, sink, 
     assert any(site.startswith(f"a.{language}:") for site in flagged_sites(result)), result.details
 
 
+VERIFY = {"callee": "verify", "positions": [1]}
+STORED = {"callee": "q", "kind": "assign"}
+
+# A sink declared by a path, in several declarations or of another kind, and
+# names written with the marks a language allows: each hands ``bad`` over.
+DECLARED = [
+    ([{"callee": "lib.verify", "positions": [1]}], "py", "w.verify(1, bad)"),
+    ([{"callee": "lib.verify", "positions": [1]}], "py", "from lib import verify\nverify(1, bad)"),
+    ([{"callee": "lib.verify", "positions": [1]}], "js", "const v = make(); v.verify(1, bad);"),
+    ([VERIFY, {"callee": "verify", "positions": [2]}], "py", "v.verify(1, pinned(), bad)"),
+    ([VERIFY, {"callee": "m.verify", "positions": [2]}], "py", "v.verify(1, pinned(), bad)"),
+    ([VERIFY, {"callee": "verify", "kind": "assign"}], "py", "v.verify(1, bad)"),
+    ([VERIFY, {"callee": "verify", "kind": "constructor", "positions": [0]}], "js", "new verify(1, bad);"),
+    ([VERIFY], "js", "new verify(1, bad);"),
+    ([{**VERIFY, "kind": "constructor"}], "js", "verify(1, bad);"),
+    ([{**VERIFY, "kind": "macro"}], "rs", "verify(1, bad);"),
+    ([VERIFY, {"callee": "other", "positions": [5]}], "py", "from m import verify as other\nother(1, bad)"),
+    ([VERIFY, {"callee": "other", "positions": [5]}], "js", "import {verify as other} from 'm';\nother(1, bad)"),
+    ([VERIFY, STORED], "rb", "@q = bad"), ([VERIFY, STORED], "rb", "$q = bad"), ([VERIFY, STORED], "rb", "@@q = bad"),
+    ([VERIFY, STORED], "rb", "@q, @r = 1, bad"), ([VERIFY, STORED], "rb", "@q ||= bad"),
+    ([VERIFY, STORED], "rb", "v.q ||= bad"), ([VERIFY, STORED], "php", "$v->q .= $bad;"),
+    ([VERIFY, STORED], "php", "$v->q ??= $bad;"), ([VERIFY, STORED], "php", "$v->q = &$bad;"),
+    ([VERIFY], "cs", "v.@verify(1, bad);"), ([VERIFY], "kt", "v.`verify`(1, bad)"),
+    ([VERIFY], "swift", "v.`verify`(1, bad)"), ([VERIFY], "rs", "v.r#verify(1, bad);"),
+    ([VERIFY], "sv", "\\verify (1, bad);"),
+    ([VERIFY], "vhd", "architecture a of b is begin process begin \\verify\\(1, bad); wait; end process; end;"),
+]
+
+
+@pytest.mark.parametrize("sinks, language, line", DECLARED, ids=[f"{language}: {line}" for _s, language, line in DECLARED])
+def test_a_sink_is_judged_by_its_last_name_however_it_is_declared_or_written(tmp_path, sinks, language, line):
+    result = _run(tmp_path, {f"a.{language}": _in_function(language, line)}, sinks=sinks)
+    assert not result.passed
+    assert not result.problems, result.details
+    assert any(site.startswith(f"a.{language}:") for site in flagged_sites(result)), result.details
+
+
+@pytest.mark.parametrize("wrapper, language, line", [
+    ("G", "js", "new G(bad);"), ("m.g", "py", "from m import g\ng(bad)"), ("verify", "py", "v.verify(bad)")])
+def test_a_declared_wrapper_is_a_sink_however_it_is_called(tmp_path, wrapper, language, line):
+    result = _run(tmp_path, {f"a.{language}": line + "\n"}, wrappers=[wrapper])
+    assert any(site.startswith(f"a.{language}:") for site in flagged_sites(result)), result.details
+
+
+@pytest.mark.parametrize("name, language", [
+    ("other()", "py"), ("@q", "rb"), ("$q", "php"), ("$q", "rb"), ("put!", "rs"), ("a b", "py"), ("items[0]", "py")])
+def test_a_name_no_call_could_match_is_refused(tmp_path, name, language):
+    result = _run(tmp_path, {f"a.{language}": _in_function(language, "f(1);")}, sinks=[VERIFY, {"callee": name}])
+    assert not result.passed
+    assert any(repr(name) in p for p in result.problems), result.details
+
+
+@pytest.mark.parametrize("name, line", [("$q", "$q(pinned());"), ("save!", "")])
+def test_a_mark_that_is_part_of_a_name_is_kept(tmp_path, name, line):
+    language = "js" if line else "rb"
+    result = _run(tmp_path, {f"a.{language}": (line or "u.save!(pinned())") + "\n"}, sinks=[VERIFY, {"callee": name}])
+    assert result.passed, result.details
+    assert result.facts["sites"] == 2
+
+
+def test_a_sink_that_is_only_mentioned_was_not_judged(tmp_path):
+    result = _run(tmp_path, {"a.py": "from lib import verify\n"}, good="pinned()\n")
+    assert not result.passed
+    assert any("nothing there calls" in p for p in result.problems), result.details
+
+
+def test_a_good_call_of_a_sink_declared_by_a_path_passes(tmp_path):
+    result = _run(tmp_path, {"a.py": "w.verify(1, pinned())\n"}, sinks=[{"callee": "lib.verify", "positions": [1]}])
+    assert result.passed, result.details
+    assert result.facts["sites"] == 2
+
+
 def test_an_unexcused_call_fails_where_it_is_and_its_callers_are_not_listed(tmp_path):
     """One flagged call fails the run, whatever the callers of the function
     around it pass, so following them only buries the call to look at."""

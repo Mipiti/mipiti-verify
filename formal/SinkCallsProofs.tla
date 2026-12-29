@@ -1,6 +1,7 @@
 -------------------------- MODULE SinkCallsProofs --------------------------
-\* Proof of SinkCalls.tla's NoneReaches for any set of names, any number of
-\* calls and renamings and chains of any length, checked by TLAPS (tlapm). TLC
+\* Proof of SinkCalls.tla's NoneReaches and SomethingJudged for any set of names,
+\* any number of calls and renamings and chains of any length, checked by TLAPS
+\* (tlapm). TLC
 \* checks it at three names and two calls. Only the shipped rule is proved
 \* (Mutant = "none"); the mutants are the model checker's.
 
@@ -11,13 +12,13 @@ ASSUME Shipped == Mutant = "none"
 \* Once judged, nothing more leads to a known name; and after a pass every call
 \* left unexcused shows its name, and gives a known one only what was judged.
 Closed == judged => \A n \in Names : ~Leads(n)
-AllGood == passed => judged /\ \A c \in calls : ~Flagged(c)
+AllGood == passed => judged /\ (\A c \in calls : ~Flagged(c)) /\ (\E c \in calls : IsSite(c))
 Away == passed => at \notin known
 Still == ~judged => at = Nowhere
 
 Inv == TypeOK /\ Sink \in known /\ Closed /\ AllGood /\ Away /\ Still
 
-USE Shipped, NamesAreNames DEF Values, Calls, Still, Scopes, Renamings
+USE Shipped, NamesAreNames DEF Values, Calls, Still, Scopes, Renamings, IsSite
 
 LEMMA InitInv == Init => Inv
 BY DEF Init, Inv, TypeOK, Closed, AllGood, Away
@@ -65,7 +66,8 @@ LEMMA NextInv == Inv /\ [Next]_vars => Inv'
 <1>2. CASE Next BY <1>2, FindStep, JudgeStep, GiveStep, HandOnStep, FollowStep DEF Next
 <1> QED BY <1>1, <1>2
 
-THEOREM Spec => []NoneReaches
-<1>1. Inv => NoneReaches BY DEF Inv, Away, NoneReaches
+THEOREM Spec => [](NoneReaches /\ SomethingJudged)
+<1>1. Inv => NoneReaches /\ SomethingJudged
+    BY DEF Inv, Away, AllGood, NoneReaches, SomethingJudged
 <1> QED BY InitInv, NextInv, <1>1, PTL DEF Spec
 =============================================================================

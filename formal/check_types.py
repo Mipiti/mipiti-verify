@@ -213,7 +213,7 @@ def _verifier_param_reads() -> dict[str, tuple[set, set]]:
     modules = [pkg] + [
         sys.modules[f"{pkg.__name__}.{m}"]
         for m in ("file_based", "code_structure", "config", "dependencies", "tests",
-                  "semantic", "rtl", "sound")
+                  "semantic", "rtl", "sound", "gate")
     ]
     trees: dict[str, ast.AST] = {}
     for mod in modules:

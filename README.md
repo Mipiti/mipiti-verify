@@ -1108,7 +1108,7 @@ mipiti-verify attest-reach --run-cmd 'make -C sim run TEST={test}' \
 
 ## Two-Tier Verification
 
-**Tier 1 (Mechanical)** — <!--ASSERTION_TYPE_COUNT-->30<!--/ASSERTION_TYPE_COUNT--> typed assertion checks, deterministic code analysis, no external API calls. No assertion type executes project code.
+**Tier 1 (Mechanical)** — <!--ASSERTION_TYPE_COUNT-->31<!--/ASSERTION_TYPE_COUNT--> typed assertion checks, deterministic code analysis, no external API calls. No assertion type executes project code.
 
 Every type declares the CLASS of fact its verdict reports. The class is a property of the check, not of the wording of the claim it is attached to, and it is what decides whether a pass can carry a claim about every case or only about the case it saw:
 
@@ -1117,6 +1117,7 @@ Every type declares the CLASS of fact its verdict reports. The class is a proper
 | `presence` | A named construct, configuration value, dependency, file or pattern occurrence exists in the tree. Existence, not behaviour: a test FILE existing is presence. | `function_exists`, `class_exists`, `decorator_present`, `function_calls`, `import_present`, `file_exists`, `file_hash`, `config_key_exists`, `config_value_matches`, `env_var_referenced`, `dependency_exists`, `dependency_version`, `parameter_validated`, `error_handled`, `middleware_registered`, `http_header_set`, `test_exists`, `module_exists`, `module_instantiated`, `port_exists`, `parameter_defined`, `signal_exists`, `sva_assertion_present`, `register_reset` |
 | `under_approximating_scan` | A syntactic scan over a subject, with no false-positive guarantee. A clean scan proves the absence of the syntactic form, and nothing more. | `pattern_matches`, `pattern_absent`, `no_plaintext_secret` |
 | `existential_witness` | A signed statement that a named execution ran and passed at this commit. It proves the path it drove, not any other path. | `test_attested` |
+| `function_invariant` | Every way through one named function was read, and what is stated of it holds on all of them, for any caller. It says nothing of any other function, so it never carries a claim about every site. | `function_gated` |
 | `sound_over_approximation` | Every site in a declared scope that could violate the property was enumerated, and each is a declared safe form or a reviewed exception. Sound modulo the declared sink list. | `sink_default_deny` |
 | `by_construction` | The sink accepts only a declared boundary type, and every construction site of that type is itself default-denied. | `typed_boundary` |
 
@@ -1130,7 +1131,7 @@ These two are the only types whose pass is a statement about EVERY site in a sco
 
 `typed_boundary` — every guarded sink position receives a value whose static form is a construction of `boundary_type` through one of the declared `constructors`, and every construction site of that type in scope receives only literal or named-constant arguments, or is allowlisted.
 
-A verdict of either type reports, beside the pass or fail, how many sites of the declared sinks the run decided and how many of those stand on a reviewed exception rather than on a form it admitted. A claim about every site is worth exactly what the enumeration behind it is worth, so the run states the size of that enumeration as data a reader can act on rather than as a sentence a reader has to trust. Every run of these types states both, a refused one included: a run that decided nothing reports nothing decided, so a later run is never read against an earlier run's numbers. Neither is ever read from the assertion — a count of what a run examined is a fact only that run holds — and a check that enumerates no scope states neither.
+A verdict of either type reports, beside the pass or fail, how many sites of the declared sinks the run decided and how many of those stand on a reviewed exception rather than on a form it admitted. A claim about every site is worth exactly what the enumeration behind it is worth, so the run states the size of that enumeration as data a reader can act on rather than as a sentence a reader has to trust. Every run of these types states both, a refused one included: a run that decided nothing reports nothing decided, so a later run is never read against an earlier run's numbers. Neither is ever read from the assertion — a count of what a run examined is a fact only that run holds — and a check that reads no whole subject states neither. `function_gated`, whose subject is one function, states one site where it read the function and none where it could not.
 
 What makes the verdict worth something is what the check REFUSES:
 
@@ -1139,7 +1140,8 @@ What makes the verdict worth something is what the check REFUSES:
 - A scope whose files come to more than 32 MiB together is a refusal, as is one over 5,000 files or holding a file over 2 MiB. Every file in scope is read and parsed at once, so a scope inside the other caps can still be more than a run can hold; that arrives as "narrow it", never as a killed job. Whoever runs the check may set each of the three on its own, for the machine it runs on: `--scope-max-total-mib`, `--scope-max-files` and `--scope-max-file-mib`, or the action's inputs of those names. A run holds about 40 times the size of the Python it reads, so the total is the one that decides its memory. No assertion can set them, and a scope past one is refused whatever it is, so they never change what a pass covers.
 - A chain of functions forwarding into a declared sink deeper than 12 hops is a refusal: the sink set had not closed over the scope when the budget ran out, and an unclosed sink set means sites that were never enumerated. Declare the outermost of them in `wrappers`.
 - Every site it could not classify counts as a violation. Reflection, dynamic evaluation, a macro body naming a sink, a shell invocation built from a variable, and a sink handed on as a value are violations too. So is the sink's name written as text (`getattr(v, "verify")`, `v["verify"]`, `:verify`) and a member looked up by a name the source does not show (`getattr(v, name)`, `v[name]`), unless every text the name may be is written in the same file, or what is looked up is only compared, shown as text, read for a member or looped over. In JavaScript and TypeScript a numeric index is recognised where every value given to it is a number, and a lookup in a constant table is accepted where the file writes every value in the table and only reads it.
-- A call is matched by the last name of what it calls, whatever that is called on: `make(x).verify(…)` and `items[i].verify<T>(…)` are calls of `verify`.
+- A call is matched by the last name of what it calls, whatever that is called on: `make(x).verify(…)` and `items[i].verify<T>(…)` are calls of `verify`. A sink declared by a path is matched the same way, so `lib.verify` is every `verify` in the scope: once imported by name, or held in a variable, the call no longer shows where it came from. Calls, constructions and macro invocations of one name are one sink, and where several declarations share a name, every position any of them names is guarded. A declared name no call could match (one written with parentheses, or with a mark the language puts beside a name, such as `$q` in PHP) is a refusal.
+- A sink that is only mentioned in the scope, and never called or stored into, was not judged, and the run is a refusal.
 - A new name given to a sink (an import alias, a rebinding) is a sink itself, in every file where it can be used. So is a function in scope that forwards its parameter into a guarded position at a site a reviewed exception excuses: its callers are then judged in its place. Without an exception the forwarding call fails the run where it is, whatever its callers pass. Both are found by a fixpoint over the scope. Wrappers the check cannot see are declared in `wrappers`.
 - A name is a constant, or a construction, only where nothing else binds it: a parameter, a loop variable, a caught error or a pattern of the same name makes it neither. In Python this is decided per function; in the other languages, per file, so give such a value a name of its own.
 - An argument that may fill a guarded position is guarded: an unpacked list or keyword set, and a keyword whose position the call does not show.
@@ -1150,6 +1152,26 @@ What makes the verdict worth something is what the check REFUSES:
 The residual, stated in the result and reviewed by tier 2, is the sink list itself: a sink reached under a name that appears in neither `sinks` nor `wrappers` is not enumerated. Tier 2 is shown the inventory the mechanical tier built — every site with each argument's static form, every undeclared call into the sinks' receivers, every allowlisted site with its reason, and how many files each parser read — and answers whether the declared sinks are the sinks through which the stated `property` could be violated in that code. It never re-scans.
 
 Two optional signed statements upgrade the two residuals the repository content cannot settle on its own: `attest-construction` records that your toolchain refuses a probe that builds the boundary type from a non-literal, and `attest-allowlist-review` records who stands behind the reviewed exceptions at this commit. Neither changes the verdict; both are stated in the facts a reader sees.
+
+### A function behind its check (`function_gated`)
+
+`function_gated` — one named function does nothing the assertion does not name, and gives its caller nothing, until a check it makes has passed on the value the assertion names. Where a rule is enforced inside the function that does the protected thing, every caller runs it however the caller reached the function, so the claim needs no list of callers.
+
+| Param | |
+| --- | --- |
+| `file`, `function` | The function, `Class.method` for a method. |
+| `check` | What it calls to check, as the function writes it: `check`, `self.policy.check`. |
+| `argument`, `source` | Which argument is the checked value (an index, a name, or `receiver`), and the names and literals that value is made of, in order: `["normalise", "request.cert"]`. A value taken out of another names its place: `"[1]"`, `".cert"`. Left out only for a check that is given nothing. |
+| `passes` | What the check does where it passes: `returns` (the default: it raises otherwise), or the answer it gives, one of `true`, `false`, `null`, `zero`, `one`, `nonnegative`. |
+| `on_refusal` | What the function returns where the check does not pass, if it does not raise or return the error: a literal, or `nothing`. |
+| `before` | Calls the function may make before the check. Each is shown to tier 2. |
+| `property` | What the gate protects, for tier 2 to judge the check against. |
+
+The function's statements are read from the first one. Until the check, each may only give a new name a value, refuse, or make a call listed in `before`; the check must be made on every way through; and where it does not pass the function must end there. What follows runs only once the check has passed, so it is not read. Python, JavaScript, TypeScript, Go, Java, C#, Rust, PHP, Ruby, Kotlin, Swift, C and C++ are read; a file in any other language is a refusal.
+
+Whatever the check cannot read is a failure, never a pass with a remark. That includes a check inside a condition, a loop or an inner function, one whose failure is caught or whose answer is not looked at, one an operator may skip (`auth?.check(v)`), one a release build leaves out (`assert`), an asynchronous one nothing waits for, a call before it that `before` does not name, a name given two values, a function defined twice or replaced in its file, a decorator or an annotation that may put another function in its place, and a constructor.
+
+What a pass does not say: that the check refuses what it should, which a signed test (`test_attested`) shows and tier 2 judges; that no other function does the same thing unchecked; and that nothing outside the file replaces the function, or what it calls, while the program runs. It is a claim about one function, not about a system.
 
 **Tier 2 (Semantic)** — AI evaluates whether matched code actually implements the control's intent. Supports OpenAI, Anthropic, and Ollama (local).
 

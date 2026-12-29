@@ -18,7 +18,8 @@ that lets another function stand in for the one written.
 
 What it does not decide: whether the check refuses what it should (a signed
 test and the semantic review do), what other functions do, and whether code
-elsewhere replaces the function while the program runs.
+elsewhere replaces the function while the program runs. The rule is
+``formal/GateRead.tla``.
 """
 
 from __future__ import annotations
@@ -27,11 +28,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
 
-from . import SOUNDNESS_BY_CONSTRUCTION, PathTraversalError, VerifierResult, register, safe_read_file
+from . import SOUNDNESS_FUNCTION, PathTraversalError, VerifierResult, register, safe_read_file
+from ..definition_extract import extract_definition
 from ..languages import statements as S
 from ..languages.definitions import language_of
-
-TYPE = "function_gated"
 
 RETURNS, TRUE, FALSE, NULL, ZERO, ONE, NONNEGATIVE = (
     "returns", "true", "false", "null", "zero", "one", "nonnegative")
@@ -74,15 +74,13 @@ def claim_of(params: dict) -> tuple:
     """``(claim, problems)``."""
     problems = []
 
-    def text(key: str) -> str:
-        value = params.get(key)
+    def text(key: str, value) -> str:
         if not isinstance(value, str) or not value.strip():
             problems.append(f"'{key}' must be given")
             return ""
         return value.strip()
 
-    def names(key: str, needed: bool) -> list:
-        value = params.get(key)
+    def names(key: str, value, needed: bool) -> list:
         if value is None and not needed:
             return []
         if isinstance(value, str):
@@ -93,8 +91,9 @@ def claim_of(params: dict) -> tuple:
             return []
         return value
 
-    file, function, check = text("file"), text("function"), _dotted(text("check"))
-    text("property")
+    file, function = text("file", params.get("file")), text("function", params.get("function"))
+    check = _dotted(text("check", params.get("check")))
+    text("property", params.get("property"))
     passes = params.get("passes", RETURNS)
     if passes not in PASSES:
         problems.append(f"'passes' must be one of {', '.join(PASSES)}")
@@ -104,13 +103,13 @@ def claim_of(params: dict) -> tuple:
     if argument is not None and (isinstance(argument, bool) or not isinstance(argument, (int, str))
                                  or isinstance(argument, int) and argument < 0 or argument == ""):
         problems.append("'argument' must be an index, a name or 'receiver'")
-    source = names("source", argument is not None)
+    source = names("source", params.get("source"), argument is not None)
     if argument is None and params.get("source"):
         problems.append("'source' says what the checked argument is made of, so 'argument' must be given too")
     on_refusal = params.get("on_refusal")
     if on_refusal is not None and (not isinstance(on_refusal, str) or not on_refusal.strip()):
         problems.append("'on_refusal' must be what the function returns when it refuses, or 'nothing'")
-    before = names("before", False)
+    before = names("before", params.get("before"), False)
     if check and check in {_dotted(b) for b in before}:
         problems.append("'before' names the check itself")
     if problems:
@@ -499,22 +498,53 @@ def read_gate(claim: Claim, content: str) -> tuple:
     return problems, function.line
 
 
-@register(TYPE, soundness=SOUNDNESS_BY_CONSTRUCTION)
+def review_source(params: dict, project_root: Path) -> str:
+    """The code the semantic review is shown: the function, and the check
+    where the same file defines it. Empty where there is none to show."""
+    claim, _problems = claim_of(params)
+    if claim is None:
+        return ""
+    try:
+        content = safe_read_file(project_root, claim.file)
+    except PathTraversalError:
+        return ""
+    if content is None:
+        return ""
+    language = language_of(claim.file)
+    held = extract_definition(content, "function", claim.function, language=language)
+    if held is None:
+        return ""
+    name = claim.check.rsplit(".", 1)[-1]
+    check = extract_definition(content, "function", name, language=language)
+    return (f"--- The function under review ---\n{held}\n\n--- The check it makes ---\n"
+            + (check if check is not None else f"'{name}' is not defined in this file."))
+
+
+def _facts(read: bool, violations: int) -> dict:
+    """What the run examined: the one function, or nothing."""
+    return {"files": int(read), "sites": int(read), "allowlisted": 0, "violations": violations}
+
+
+@register("function_gated", soundness=SOUNDNESS_FUNCTION)
 class FunctionGatedVerifier:
+    """One function does nothing the assertion does not name, and gives
+    nothing, until its check has passed on the value the assertion names."""
+
     def verify(self, params: dict, project_root: Path) -> VerifierResult:
         claim, problems = claim_of(params)
         if claim is None:
-            return VerifierResult(False, "Cannot be evaluated: " + "; ".join(problems[:_MAX_PROBLEMS]))
+            return VerifierResult(False, "Cannot be evaluated: " + "; ".join(problems[:_MAX_PROBLEMS]),
+                                  facts=_facts(False, 0))
         if params.get("target"):
             raise ValueError("This assertion type verifies a repository file and does not accept a 'target'")
         try:
             content = safe_read_file(project_root, claim.file)
         except PathTraversalError as e:
-            return VerifierResult(False, str(e))
+            return VerifierResult(False, str(e), facts=_facts(False, 0))
         if content is None:
-            return VerifierResult(False, f"File not found: {claim.file}")
+            return VerifierResult(False, f"File not found: {claim.file}", facts=_facts(False, 0))
         found, line = read_gate(claim, content)
-        facts = {"files": 1, "sites": 1, "allowlisted": 0, "violations": len(found)}
+        facts = _facts(line > 0, len(found))
         if found:
             said = "; ".join(f"line {at}: {why}" if at else why for at, why in found[:_MAX_PROBLEMS])
             return VerifierResult(False, f"'{claim.function}' is not shown to be gated: {said}", facts=facts)

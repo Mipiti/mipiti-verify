@@ -340,7 +340,7 @@ _TS_TABLES: dict[str, CallTable] = {
     "ruby": _t(
         calls=("call", "command_call"),
         argument_lists=("argument_list",),
-        assignments=("assignment",),
+        assignments=("assignment", "operator_assignment"),
         declarations=(),
         literals=("string", "integer", "float", "true", "false", "nil", "simple_symbol", "symbol",
                   "heredoc_beginning", "character"),
@@ -366,7 +366,8 @@ _TS_TABLES: dict[str, CallTable] = {
         constructors=("object_creation_expression",),
         argument_lists=("arguments",),
         argument_wrappers=("argument",),
-        assignments=("assignment_expression",),
+        assignments=("assignment_expression", "augmented_assignment_expression",
+                     "reference_assignment_expression"),
         declarations=(),
         literals=("string", "encapsed_string", "integer", "float", "boolean", "null", "heredoc",
                   "nowdoc"),
@@ -535,6 +536,10 @@ def _names(node, table: CallTable, last_first: bool) -> Iterator:
         stack.extend(kids if last_first else reversed(kids))
 
 
+# Names an object, a class or the whole program holds, marked as such.
+_HELD_NAMES = frozenset({"instance_variable", "class_variable", "global_variable"})
+
+
 def leaf_node(node, table: CallTable):
     """The identifier that is the last name a callee / target / type
     expression is written with, or ``None``."""
@@ -555,6 +560,8 @@ def leaf_name(node, table: CallTable) -> str:
         return text(found).strip()
     if node.type in table.identifiers:
         return text(node).strip()
+    if node.type in _HELD_NAMES:
+        return text(node).strip().lstrip("@$")
     return ""
 
 
@@ -1337,6 +1344,20 @@ def written_in_codes(root, table: CallTable) -> Iterator:
             yield node
 
 
+def quoted_names(root, table: CallTable, names) -> Iterator:
+    """Identifiers that are one of ``names`` once the marks a language lets a
+    name be quoted with are taken off: another spelling of it."""
+    wanted = {n.lower() if table.folds else n for n in names}
+    for node in walk(root):
+        if any(c.is_named for c in node.children) or not (
+                node.type in table.identifiers or node.type.startswith(("escaped_", "extended_"))):
+            continue
+        written = text(node).strip()
+        plain = written.removeprefix("r#").strip("@`\\")
+        if plain != written and (plain.lower() if table.folds else plain) in wanted:
+            yield node
+
+
 def is_import_context(node, table: CallTable) -> bool:
     parent = node
     while parent is not None:
@@ -1596,7 +1617,8 @@ def renamings(root, table: CallTable) -> list:
 
 def close_renamings(found: list, leaves, fold: bool = False) -> dict:
     """``{new name: (the leaf it stands for, shared)}`` for every name that
-    stands for one of ``leaves``, by any number of renamings."""
+    stands for one of ``leaves``, by any number of renamings. One of
+    ``leaves`` that also stands for another is given too: it is both."""
     def key(name: str) -> str:
         return name.lower() if fold else name
 
@@ -1610,6 +1632,9 @@ def close_renamings(found: list, leaves, fold: bool = False) -> dict:
                 continue
             if key(alias) not in stands:
                 stands[key(alias)] = stands[key(source)]
+                out[alias] = (stands[key(source)], shared)
+                grew = True
+            elif alias not in out and key(stands[key(source)]) != key(alias) and key(stands[key(alias)]) == key(alias):
                 out[alias] = (stands[key(source)], shared)
                 grew = True
             elif shared and alias in out and not out[alias][1]:

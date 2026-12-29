@@ -1722,6 +1722,13 @@ class Runner:
                 }
             source_code, scope_verdict = _load_scope_inventory_source(
                 self.project_root, a_type, params)
+        elif a_type == "function_gated":
+            # The function the mechanical tier read, with the check where the
+            # same file defines it: which function to look at is settled, and
+            # a long file must not push it out of what the reviewer is shown.
+            from .verifiers.gate import review_source
+
+            source_code = review_source(params, self.project_root)
         elif not source_file and a_type in _PATTERN_GLOB_TYPES:
             # Pattern-based types (test_exists) use
             # ``params["pattern"]`` and tier-1 globs it. Mirror that
@@ -2146,7 +2153,7 @@ _DECLARATION_TYPES = frozenset({
     # and what it decides -- whether every site of a declared sink takes a
     # safe form -- is the mechanical criterion the semantic tier is layered
     # on and cannot itself affirm.
-    "sink_default_deny", "typed_boundary",
+    "sink_default_deny", "typed_boundary", "function_gated",
     # Deliberately absent: ``error_handled`` — its verifier runs the code under
     # test, and tier 1 already owns that result. ``test_passes`` was removed
     # entirely; ``test_attested`` reads a signed statement and executes

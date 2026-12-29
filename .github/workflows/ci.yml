@@ -462,10 +462,21 @@ jobs:
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> pl_check.cfg
             expect_violation pl_check.cfg ParserLoad.tla "$p" "$m" || exit 1
           done
-          echo "--- TLC: SinkCalls (NoneReaches) ---"
+          echo "--- TLC: GateRead (OnlyChecked) ---"
+          tlc -config GateRead.cfg GateRead.tla
+          for pair in refusal_ignored:OnlyChecked acts_first:OnlyChecked any_value_counts:OnlyChecked \
+                      stops_early:OnlyChecked unread_accepted:OnlyChecked \
+                      none:WitGiven none:WitActed none:WitTurnedDown none:WitRefused; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' GateRead.cfg > gr_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> gr_check.cfg
+            expect_violation gr_check.cfg GateRead.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: SinkCalls (NoneReaches, SomethingJudged) ---"
           tlc -config SinkCalls.cfg SinkCalls.tla
           for pair in excused_unfollowed:NoneReaches renamed_unfollowed:NoneReaches \
                       hidden_unflagged:NoneReaches parameter_unflagged:NoneReaches \
+                      place_compared:NoneReaches none_is_enough:SomethingJudged \
                       stops_early:NoneReaches none:WitFollowed none:WitFailed none:WitUnderWay; do
             m=${pair%%:*}; p=${pair##*:}
             sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' SinkCalls.cfg > sc_check.cfg

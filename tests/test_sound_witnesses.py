@@ -21,6 +21,7 @@ from mipiti_verify.verifiers import (
     EVIDENCE_CLASS,
     EVIDENCE_CLASSES,
     SOUNDNESS_BY_CONSTRUCTION,
+    SOUNDNESS_FUNCTION,
     SOUNDNESS_OVER_APPROXIMATION,
     SOUNDNESS_PRESENCE,
     SOUNDNESS_RANK,
@@ -76,21 +77,22 @@ class TestDeclaredSoundnessClass:
         assert set(EVIDENCE_CLASS) == set(VERIFIER_REGISTRY)
         assert set(EVIDENCE_CLASS.values()) <= set(EVIDENCE_CLASSES)
 
-    def test_the_vocabulary_is_the_five_declared_classes(self):
+    def test_the_vocabulary_is_the_declared_classes(self):
         assert set(EVIDENCE_CLASSES) == {
-            SOUNDNESS_PRESENCE, SOUNDNESS_SCAN, SOUNDNESS_WITNESS,
+            SOUNDNESS_PRESENCE, SOUNDNESS_SCAN, SOUNDNESS_WITNESS, SOUNDNESS_FUNCTION,
             SOUNDNESS_OVER_APPROXIMATION, SOUNDNESS_BY_CONSTRUCTION,
         }
         assert SOUND_CLASSES == frozenset(
             {SOUNDNESS_OVER_APPROXIMATION, SOUNDNESS_BY_CONSTRUCTION})
         assert [c for c, _ in sorted(SOUNDNESS_RANK.items(), key=lambda kv: kv[1])] == [
-            SOUNDNESS_PRESENCE, SOUNDNESS_SCAN, SOUNDNESS_WITNESS,
+            SOUNDNESS_PRESENCE, SOUNDNESS_SCAN, SOUNDNESS_WITNESS, SOUNDNESS_FUNCTION,
             SOUNDNESS_OVER_APPROXIMATION, SOUNDNESS_BY_CONSTRUCTION,
         ]
 
     @pytest.mark.parametrize("a_type,expected", [
         ("sink_default_deny", SOUNDNESS_OVER_APPROXIMATION),
         ("typed_boundary", SOUNDNESS_BY_CONSTRUCTION),
+        ("function_gated", SOUNDNESS_FUNCTION),
         ("test_attested", SOUNDNESS_WITNESS),
         ("test_exists", SOUNDNESS_PRESENCE),
         ("function_exists", SOUNDNESS_PRESENCE),
@@ -971,13 +973,13 @@ class TestEnumerationCountsOnTheRow:
         row = _sound_row(project, _params(sinks=[], sites=4096, allowlisted=0))
         assert row["sites"] == 0
 
-    def test_only_a_scope_enumeration_can_state_a_count(self):
+    def test_only_a_whole_reading_can_state_a_count(self):
         """The counts are read off a result's established facts, so what
         holds ``never invented`` is not that nothing else sets them today
         but that every result the package builds is accounted for. This
         walks each construction of a result and each write into an
-        established fact, and names the one module a count can enter
-        through. It reads constructions written literally, which is how
+        established fact, and names the modules a count can enter through:
+        the scope enumeration, and the reading of one whole function. It reads constructions written literally, which is how
         every verifier in the package builds its result."""
         import ast
 
@@ -998,4 +1000,4 @@ class TestEnumerationCountsOnTheRow:
                         and node.value.attr == "facts"
                         and isinstance(getattr(node, "ctx", None), ast.Store)):
                     writers.add(rel)
-        assert writers == {"verifiers/sound.py"}
+        assert writers == {"verifiers/gate.py", "verifiers/sound.py"}
