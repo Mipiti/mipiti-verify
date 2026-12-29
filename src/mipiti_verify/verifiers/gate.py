@@ -10,16 +10,20 @@ one, and passes only where
   call the assertion names in ``before``;
 * the check is made on every way through, on a value made of ``source``; and
 * where the check does not pass, the function ends there, by raising, by
-  returning the error, or with what ``on_refusal`` states.
+  returning the error, or with what ``on_refusal`` states; and
+* the check has run when its answer is looked at: it is waited for, compared
+  whole with the answer it passes with, or defined in the file as giving its
+  answer at once. A promise of an answer is no refusal, and holds as true.
 
 What comes after the check runs only once it has passed, so it is not read.
-Anything ``languages.statements`` cannot read is a failure, as is anything
-that lets another function stand in for the one written.
+Anything ``languages.statements`` cannot read is a failure, as is any use of
+the function's name or the check's that ``languages.uses`` does not know to
+leave it standing for the one function (``formal/KeptNames.tla``).
 
 What it does not decide: whether the check refuses what it should (a signed
 test and the semantic review do), what other functions do, and whether code
-elsewhere replaces the function while the program runs. The rule is
-``formal/GateRead.tla``.
+elsewhere replaces the function or its check: while the program runs, or by a
+class that extends its own. The rule is ``formal/GateRead.tla``.
 """
 
 from __future__ import annotations
@@ -40,12 +44,18 @@ RECEIVER = "receiver"
 NOTHING = "nothing"
 
 #: Languages in which a call has no way to raise, or raising is no refusal.
-_NO_RAISING = frozenset({"go", "c"})
-#: Languages in which a number, or an error, is a condition by itself, and
-#: only zero or the null value does not hold.
-_NUMBERS_HOLD = frozenset({"c", "cpp"})
-#: Languages in which more than ``false`` compares unequal to ``true``.
+_NO_RAISING = frozenset({"go"})
+#: Languages in which more than ``true`` holds, a promise of an answer with it.
 _LOOSE = frozenset({"python", "javascript", "typescript", "tsx", "ruby", "php"})
+#: Languages in which a call whose refusal ends the function is marked as one,
+#: and the compiler holds it to that.
+_MARKED = frozenset({"rust", "swift"})
+
+_UNWAITED = ("the check may give only the promise of an answer here, which refuses nothing: wait for it, compare its "
+             "answer whole with the one it passes with, or define it in this file as giving its answer at once")
+#: Kotlin calls the function that takes the value, whichever file holds it.
+_UNSEEN = ("the check may give only the promise of an answer here, which refuses nothing: have it answer, and look at "
+           "its answer in a condition")
 
 _MAX_PROBLEMS = 20
 _MAX_NAMES = 50
@@ -178,8 +188,8 @@ class _Reading:
     def __init__(self, claim: Claim, language: str, function: S.Function) -> None:
         self.claim, self.language, self.function = claim, language, function
         self.made_of: dict = {}     # local name -> what its value is made of, or None
-        self.answers: dict = {}     # local name -> whether it holds the check's answer
-        self.waited = True
+        self.answers: dict = {}     # local name of the check's answer -> whether it was waited for
+        self.unwaited = 0           # where an answer is used that may be only the promise of one
 
     # -- what a value is made of -------------------------------------------
     def _made_of(self, e: S.Expression) -> Optional[tuple]:
@@ -252,8 +262,8 @@ class _Reading:
         claim = self.claim
         if S.SKIPPABLE in e.marks or any(S.SKIPPABLE in p.marks for p in e.parts[0].every()):
             raise _Refused(e.line, "the check may be skipped, or its refusal dropped")
-        if S.AWAITED not in e.marks:
-            self.waited = False
+        if claim.passes == RETURNS and self.language not in _MARKED and S.AWAITED not in e.marks:
+            self.unwaited = e.line
         for part in e.parts[0].parts:
             self._allowed(part)
         given = list(zip(e.parts[1:], e.labels))
@@ -314,28 +324,36 @@ class _Reading:
 
     def _means_passed(self, e: S.Expression, holds: bool) -> Optional[S.Expression]:
         """The check, or the name of its answer, that ``e`` shows passed."""
-        passes, sign, other = self.claim.passes, "", ""
+        passes, sign, other, whole = self.claim.passes, "", "", False
         if e.kind == S.OPERATOR and e.text in (S.EQUAL, S.UNEQUAL, S.LESS, S.AT_LEAST) and len(e.parts) == 2:
+            whole = S.CONVERTED not in e.marks
             left, right = e.parts
             if right.kind != S.LITERAL and left.kind == S.LITERAL and e.text in (S.EQUAL, S.UNEQUAL):
                 left, right = right, left
             if right.kind != S.LITERAL:
                 return None
             sign, other, e = e.text, right.text, left
-        if not (self._is_check(e) or e.kind == S.NAME and self.answers.get(e.text)):
+        if not (self._is_check(e) or e.kind == S.NAME and e.text in self.answers):
             return None
+        # ``at_once``: a promise of an answer would not have come this far.
         if not sign:
-            shown = passes == TRUE and holds or passes == FALSE and not holds \
-                or passes == ZERO and not holds and self.language in _NUMBERS_HOLD \
-                or passes == NULL and not holds and self.language in _NUMBERS_HOLD
+            shown = passes == TRUE and holds or passes == FALSE and not holds
+            at_once = passes == FALSE
         elif sign in (S.LESS, S.AT_LEAST):
             shown = passes == NONNEGATIVE and other == "0" and holds == (sign == S.AT_LEAST)
+            at_once = False
         else:
             equal = holds == (sign == S.EQUAL)
             wanted = {TRUE: "true", FALSE: "false", NULL: "null", ZERO: "0", ONE: "1"}.get(passes)
             unwanted = {TRUE: "false", FALSE: "true"}.get(passes)
             shown = equal and other == wanted or not equal and other == unwanted and self.language not in _LOOSE
-        return e if shown else None
+            at_once = equal and whole
+        if not shown:
+            return None
+        waited = self.answers[e.text] if e.kind == S.NAME else S.AWAITED in e.marks
+        if self.language in _LOOSE and not at_once and not waited:
+            self.unwaited = e.line
+        return e
 
     # -- refusals ----------------------------------------------------------
     def _refusal(self, body: tuple, line: int, facts: list) -> None:
@@ -455,7 +473,7 @@ class _Reading:
             answer = s.targets[-1][0]       # an error, or a verdict, is given last
             if answer == "_" or len(s.targets) > 1 and self.language != "go":
                 raise _Refused(s.line, "the check's answer is not looked at")
-            self.answers[answer] = True
+            self.answers[answer] = S.AWAITED in s.value.marks
             for name, _pick in s.targets:
                 self.made_of[name] = None
             return _OPEN
@@ -523,18 +541,16 @@ def read_gate(claim: Claim, content: str) -> tuple:
         problems.append((function.line, "the function's caller hands in the check"))
     elif function.bound.get(root, 0) and root not in function.imported:
         problems.append((function.line, "the function gives the check's name another value"))
-    named = source.check_problems(claim.check, function)
+    problems += source.check_problems(claim.check, function)
+    problems += source.changes(claim.function, claim.check)
     reading = _Reading(claim, language, function)
     try:
         reading.read()
     except _Refused as e:
         problems.append((e.line, e.why))
-    for line, why in named:
-        if why != S.ASYNC_CHECK:
-            problems.append((line, why))
-        elif not reading.waited:
-            problems.append((line, "the check is asynchronous and nothing waits for it"))
-    return problems, function.line
+    if reading.unwaited and not source.answers_at_once(claim.check, claim.function):
+        problems.append((reading.unwaited, _UNSEEN if language == "kotlin" else _UNWAITED))
+    return list(dict.fromkeys(problems)), function.line
 
 
 def review_source(params: dict, project_root: Path) -> str:

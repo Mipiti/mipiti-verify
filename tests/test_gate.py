@@ -40,7 +40,8 @@ RAISES = {"passes": "returns"}
 
 LANGS = {
     "python": Lang(
-        "py", "from a import check\n\ndef gate(cfg, other):\n@@\n",
+        "py", "from a import ok, Denied\n\ndef check(x):\n    if not ok(x):\n        raise Denied\n\n"
+              "def gate(cfg, other):\n@@\n",
         "    v = norm(cfg.cert)", "    check(v)", "    return act(v)",
         early="    if cfg.debug:\n        return act(v)",
         sometimes="    if cfg.strict:\n        check(v)",
@@ -57,7 +58,8 @@ LANGS = {
         broken="    check(v",
     ),
     "javascript": Lang(
-        "js", "import {check} from './a';\nfunction gate(cfg, other) {\n@@\n}\n",
+        "js", "import {ok, Denied} from './a';\nfunction check(x) { if (!ok(x)) { throw new Denied(); } }\n"
+              "function gate(cfg, other) {\n@@\n}\n",
         "  const v = norm(cfg.cert);", "  check(v);", "  return act(v);",
         early="  if (cfg.debug) { return act(v); }", sometimes="  if (cfg.strict) { check(v); }",
         loop="  for (const x of cfg.items) { check(v); }", wrong="  check(other);", empty="  check();",
@@ -68,7 +70,8 @@ LANGS = {
         handed=("(cfg, other)", "(cfg, other, check)"), broken="  check(v;",
     ),
     "typescript": Lang(
-        "ts", "import {check} from './a';\nexport function gate(cfg: Cfg, other: string): string {\n@@\n}\n",
+        "ts", "import {ok, Denied} from './a';\nconst check = (x: string): void => { if (!ok(x)) throw new Denied(); };\n"
+              "export function gate(cfg: Cfg, other: string): string {\n@@\n}\n",
         "  const v: string = norm(cfg.cert);", "  check(v);", "  return act(v);",
         early="  if (cfg.debug) return act(v);", sometimes="  if (cfg.strict) check(v);",
         loop="  while (cfg.more) { check(v); }", wrong="  check(other as string);", empty="  check();",
@@ -104,7 +107,8 @@ LANGS = {
                ("made later", "\tdefer check(v)"), ("made beside", "\tgo check(v)")),
     ),
     "java": Lang(
-        "java", "class A {\n  public String gate(Cfg cfg, String other) {\n@@\n  }\n}\n",
+        "java", "class A {\n  private boolean check(String x) { return rules.ok(x); }\n"
+                "  public String gate(Cfg cfg, String other) {\n@@\n  }\n}\n",
         "    final String v = norm(cfg.cert);", "    check(v);", "    return act(v);", function="A.gate",
         early="    if (cfg.debug) { return act(v); }", sometimes="    if (cfg.strict) { check(v); }",
         loop="    for (String x : cfg.items) { check(v); }", wrong="    check(other);", empty="    check();",
@@ -120,7 +124,8 @@ LANGS = {
                ("an assertion", "    assert ok(v);")),
     ),
     "csharp": Lang(
-        "cs", "class A {\n  public string Gate(Cfg cfg, string other) {\n@@\n  }\n}\n",
+        "cs", "class A {\n  private void check(string x) { if (!ok(x)) { throw new Denied(); } }\n"
+              "  public string Gate(Cfg cfg, string other) {\n@@\n  }\n}\n",
         "    var v = norm(cfg.cert);", "    check(v);", "    return act(v);", function="A.Gate",
         early="    if (cfg.debug) { return act(v); }", sometimes="    if (cfg.strict) { check(v); }",
         loop="    foreach (var x in cfg.items) { check(v); }", wrong="    check(other);", empty="    check();",
@@ -149,7 +154,8 @@ LANGS = {
                ("a debug assertion", "    debug_assert!(check(&v));")),
     ),
     "php": Lang(
-        "php", "<?php\nfunction gate($cfg, $other) {\n@@\n}\n",
+        "php", "<?php\nfunction check($x) { if (!ok($x)) { throw new Denied(); } }\n"
+               "function gate($cfg, $other) {\n@@\n}\n",
         "  $v = norm($cfg->cert);", "  check($v);", "  return act($v);",
         early="  if ($cfg->debug) { return act($v); }", sometimes="  if ($cfg->strict) { check($v); }",
         loop="  foreach ($cfg->items as $x) { check($v); }", wrong="  check($other);", empty="  check();",
@@ -162,7 +168,7 @@ LANGS = {
                ("output", "  echo $v;")),
     ),
     "ruby": Lang(
-        "rb", "def gate(cfg, other)\n@@\nend\n",
+        "rb", "def check(x)\n  raise Denied unless ok(x)\nend\n\ndef gate(cfg, other)\n@@\nend\n",
         "  v = norm(cfg.cert)", "  check(v)", "  act(v)",
         early="  return act(v) if cfg.debug", sometimes="  check(v) if cfg.strict",
         loop="  while cfg.more\n    check(v)\n  end", wrong="  check(other)", empty="  check()",
@@ -177,15 +183,19 @@ LANGS = {
     ),
     "kotlin": Lang(
         "kt", "fun gate(cfg: Cfg, other: String): String {\n@@\n}\n",
-        "  val v = norm(cfg.cert)", "  check(v)", "  return act(v)",
-        early="  if (cfg.debug) { return act(v) }", sometimes="  if (cfg.strict) { check(v) }",
-        loop="  for (x in cfg.items) { check(v) }", wrong="  check(other)", empty="  check()",
-        replaced="  v = other", swallowed="  try { check(v) } catch (e: Exception) { }",
-        logged="  try { check(v) } catch (e: Exception) { log(e) }", skipped="  val ok = cfg.skip || check(v)",
-        gives="  try { check(v) } catch (e: Exception) { return act(v) }", acts="  act(v)",
-        nested="  fun inner() { check(v) }", twice="fun gate(cfg: Cfg): String { return act(cfg) }\n",
-        handed=("other: String)", "other: String, check: (String) -> Unit)"), broken="  check(v",
-        other=(("caught as a value", "  runCatching { check(v) }"), ("a block handed over", "  check(v) { act(v) }"),
+        "  val v = norm(cfg.cert)", "  if (!check(v)) { throw Denied() }", "  return act(v)", claim={"passes": "true"},
+        early="  if (cfg.debug) { return act(v) }", sometimes="  if (cfg.strict) { if (!check(v)) { throw Denied() } }",
+        loop="  for (x in cfg.items) { if (!check(v)) { throw Denied() } }",
+        wrong="  if (!check(other)) { throw Denied() }", empty="  if (!check()) { throw Denied() }",
+        replaced="  v = other", swallowed="  try { if (!check(v)) { throw Denied() } } catch (e: Exception) { }",
+        logged="  try { if (!check(v)) { throw Denied() } } catch (e: Exception) { log(e) }",
+        skipped="  if (!(cfg.skip || check(v))) { throw Denied() }",
+        gives="  try { if (!check(v)) { throw Denied() } } catch (e: Exception) { return act(v) }", acts="  act(v)",
+        nested="  fun inner() { if (!check(v)) { throw Denied() } }",
+        twice="fun gate(cfg: Cfg): String { return act(cfg) }\n",
+        handed=("other: String)", "other: String, check: (String) -> Boolean)"), broken="  if (!check(v { throw E()",
+        other=(("the answer dropped", "  check(v)"), ("caught as a value", "  runCatching { check(v) }"),
+               ("a block handed over", "  if (!check(v) { act(v) }) { throw Denied() }"),
                ("a function between names", "  cfg wipe v")),
     ),
     "swift": Lang(
@@ -200,39 +210,6 @@ LANGS = {
         handed=("other: String)", "other: String, check: (String) throws -> Void)"), broken="  try check(v",
         other=(("not called with try", "  check(v)"), ("made later", "  defer { check(v) }"),
                ("a block handed over", "  try check(v) { act(v) }")),
-    ),
-    "cpp": Lang(
-        "cpp", "std::string gate(const Cfg& cfg, const std::string& other) {\n@@\n}\n",
-        "  const auto v = norm(cfg.cert);", "  check(v);", "  return act(v);",
-        early="  if (cfg.debug) { return act(v); }", sometimes="  if (cfg.strict) { check(v); }",
-        loop="  for (auto x : cfg.items) { check(v); }", wrong="  check(other);", empty="  check();",
-        replaced="  v = other;", swallowed="  try { check(v); } catch (...) { }",
-        logged="  try { check(v); } catch (const E& e) { log(e); }", skipped="  cfg.skip || check(v);",
-        gives="  try { check(v); } catch (...) { return act(v); }", acts="  act(v);",
-        nested="  auto inner = [&]() { check(v); };",
-        twice="std::string gate(const Cfg& cfg) { return act(cfg); }\n",
-        handed=("& other)", "& other, Check check)"), broken="  check(v;",
-        other=(("an object made first", "  Wiper w(cfg);"), ("a jump", "  goto done;\n  done: check(v);"),
-               ("left out by the preprocessor", "#ifdef STRICT\n  check(v);\n#endif"),
-               ("a value handed over to be changed", "  fill(&v);")),
-    ),
-    "c": Lang(
-        "c", "int gate(struct cfg *cfg, const char *other) {\n@@\n}\n",
-        "  const char *v = norm(cfg->cert);", "  if (check(v) != 0) return -1;", "  return act(v);",
-        claim={"passes": "zero", "on_refusal": "-1"},
-        early="  if (cfg->debug) { return act(v); }", sometimes="  if (cfg->strict) { if (check(v) != 0) return -1; }",
-        loop="  while (cfg->more) { if (check(v) != 0) return -1; }", wrong="  if (check(other) != 0) return -1;",
-        empty="  if (check() != 0) return -1;", replaced="  v = other;", swallowed="  check(v);",
-        logged="  if (check(v) != 0) { log(v); }", skipped="  if (!cfg->skip && check(v) != 0) return -1;",
-        gives="  if (check(v) != 0) return act(v);", acts="  act(v);", nested=None,
-        twice="int gate(struct cfg *cfg) { return act(cfg); }\n",
-        handed=("const char *other)", "const char *other, int check)"), broken="  if (check(v != 0 return -1;",
-        other=(("the answer turned round", "  if (check(v) == 0) return -1;"),
-               ("an answer that is not looked at whole", "  if (check(v) < 0) return -1;"),
-               ("another value returned", "  if (check(v) != 0) return 0;"),
-               ("a jump", "  if (check(v) != 0) goto done;\n  done:"),
-               ("left out by the preprocessor", "#ifdef STRICT\n  if (check(v) != 0) return -1;\n#endif"),
-               ("a value handed over to be changed", "  fill(&v);")),
     ),
 }
 
@@ -249,7 +226,9 @@ def judge(name: str, content: str, **more) -> list:
 
 
 def refused(name: str, content: str, **more) -> None:
-    why = judge(name, content, **more)
+    """For a reason of its own: that nothing shows the check has run when it
+    answers is another rule, held by ``test_gate_waiting.py``."""
+    why = [w for w in judge(name, content, **more) if "promise" not in w]
     assert why, content
     assert not re.search(UNPARSED, " ".join(why)), f"{why}\n{content}"
 
@@ -354,8 +333,6 @@ ANSWERS = {
     "ruby": ("  return false unless check(v)", "false"),
     "kotlin": ("  if (!check(v)) return null", "null"),
     "swift": ("  guard check(v) else { throw E.denied }", None),
-    "cpp": ("  if (!check(v)) return \"\";", '""'),
-    "c": ("  if (!check(v)) return -1;", "-1"),
 }
 TURNED_ROUND = {
     "python": "    if check(v):\n        return False", "javascript": "  if (check(v)) { return false; }",
@@ -363,8 +340,7 @@ TURNED_ROUND = {
     "java": "    if (check(v)) { throw new Denied(); }", "csharp": "    if (check(v)) return null;",
     "rust": "    if check(&v) { return Err(E::Denied); }", "php": "  if (check($v)) { return false; }",
     "ruby": "  return false if check(v)", "kotlin": "  if (check(v)) return null",
-    "swift": "  if check(v) { throw E.denied }", "cpp": "  if (check(v)) return \"\";",
-    "c": "  if (check(v)) return -1;",
+    "swift": "  if check(v) { throw E.denied }",
 }
 
 
@@ -395,9 +371,8 @@ RETHROWN = {
     "csharp": "    try { check(v); } catch (X e) { log(e); throw; }",
     "php": "  try { check($v); } catch (X $e) { log($e); throw new Denied('no'); }",
     "ruby": "  begin\n    check(v)\n  rescue X => e\n    raise Denied\n  end",
-    "kotlin": "  try { check(v) } catch (e: X) { log(e); throw Denied(e) }",
+    "kotlin": "  try { if (!check(v)) { throw X() } } catch (e: X) { log(e); throw Denied(e) }",
     "swift": "  do { try check(v) } catch { log(error); throw E.denied }",
-    "cpp": "  try { check(v); } catch (const X& e) { log(e); throw; }",
 }
 
 
@@ -411,42 +386,39 @@ def test_a_refusal_caught_and_raised_again_is_accepted(name):
 
 
 DOTTED = {
-    "python": ("class A:\n    def gate(self, cfg):\n        self.auth.check(norm(cfg.cert))\n        return act(cfg)\n",
-               "self.auth.check"),
-    "javascript": ("class A {\n  gate(cfg) {\n    this.auth.check(norm(cfg.cert));\n    return act(cfg);\n  }\n}\n",
-                   "this.auth.check"),
+    "python": ("class A:\n    async def gate(self, cfg):\n        await self.auth.check(norm(cfg.cert))\n"
+               "        return act(cfg)\n", "self.auth.check"),
+    "javascript": ("class A {\n  async gate(cfg) {\n    await this.auth.check(norm(cfg.cert));\n    return act(cfg);\n"
+                   "  }\n}\n", "this.auth.check"),
     "typescript": ("export class A {\n  async gate(cfg: Cfg) {\n    await this.auth.check(norm(cfg.cert));\n"
                    "    return act(cfg);\n  }\n}\n", "this.auth.check"),
     "go": ("package a\n\nfunc (a *A) gate(cfg *Cfg) error {\n\tif err := auth.check(norm(cfg.cert)); err != nil {\n"
            "\t\treturn err\n\t}\n\treturn act(cfg)\n}\n", "auth.check"),
-    "java": ("class A {\n  @Override\n  public String gate(Cfg cfg) {\n    this.auth.check(norm(cfg.cert));\n"
-             "    return act(cfg);\n  }\n}\n", "this.auth.check"),
+    "java": ("class A {\n  void check(String x) { auth.check(x); }\n  @Override\n  public String gate(Cfg cfg) {\n"
+             "    this.check(norm(cfg.cert));\n    return act(cfg);\n  }\n}\n", "this.check"),
     "csharp": ("namespace N {\nclass A {\n  public async Task<string> gate(Cfg cfg) {\n"
                "    await auth.check(norm(cfg.cert));\n    return act(cfg);\n  }\n}\n}\n", "auth.check"),
     "rust": ("impl A {\n    #[inline]\n    pub async fn gate(&self, cfg: &Cfg) -> Result<String, E> {\n"
              "        self.auth.check(&norm(&cfg.cert)).await.map_err(E::from)?;\n        Ok(act(cfg))\n    }\n}\n",
              "self.auth.check"),
-    "php": ("<?php\nclass A {\n  public function gate($cfg) {\n    $this->auth->check(norm($cfg->cert));\n"
-            "    return act($cfg);\n  }\n}\n", "this.auth.check"),
-    "ruby": ("class A\n  def gate(cfg)\n    @auth.check(norm(cfg.cert))\n    act(cfg)\n  end\nend\n", "@auth.check"),
-    "kotlin": ("class A {\n  fun gate(cfg: Cfg): String {\n    auth.check(norm(cfg.cert))\n    return act(cfg)\n  }\n}\n",
-               "auth.check"),
+    "php": ("<?php\nclass A {\n  private function check($x): void { $this->auth->check($x); }\n"
+            "  public function gate($cfg) {\n    $this->check(norm($cfg->cert));\n    return act($cfg);\n  }\n}\n",
+            "this.check"),
+    "ruby": ("class A\n  def gate(cfg)\n    self.check(norm(cfg.cert))\n    act(cfg)\n  end\n\n  def check(x)\n"
+             "    raise Denied unless @auth.ok(x)\n  end\nend\n", "self.check"),
+    "kotlin": ("class A {\n  fun gate(cfg: Cfg): String {\n    if (!auth.check(norm(cfg.cert))) { throw Denied() }\n"
+               "    return act(cfg)\n  }\n}\n", "auth.check"),
     "swift": ("class A {\n  func gate(cfg: Cfg) async throws -> String {\n    try await auth.check(norm(cfg.cert))\n"
               "    return act(cfg)\n  }\n}\n", "auth.check"),
-    "cpp": ("std::string A::gate(const Cfg& cfg) {\n  auth->check(norm(cfg.cert));\n  return act(cfg);\n}\n", "auth.check"),
-    "c": ("int gate(struct cfg *cfg) {\n  int rc;\n  rc = check(norm(cfg->cert));\n  if (rc) return -1;\n"
-          "  return act(cfg);\n}\n", "check"),
 }
 
 
 @pytest.mark.parametrize("name", LANGS)
 def test_a_method_and_a_check_reached_through_a_member(name):
     content, check = DOTTED[name]
-    function = "gate" if name == "c" else "A.gate"
-    assert judge(name, content, function=function, check=check) == []
-    if name != "c":
-        refused(name, content, function="B.gate", check=check)
-        refused(name, content, function=function, check="other.check")
+    assert judge(name, content, function="A.gate", check=check) == []
+    refused(name, content, function="B.gate", check=check)
+    refused(name, content, function="A.gate", check="other.check")
 
 
 @pytest.mark.parametrize("name,content,check", [
@@ -455,7 +427,8 @@ def test_a_method_and_a_check_reached_through_a_member(name):
     ("typescript", "class A {\n  gate(cfg: C) {\n    this.auth?.check(norm(cfg.cert));\n    return 1;\n  }\n}\n",
      "this.auth.check"),
     ("csharp", "class A {\n  int gate(C cfg) {\n    auth?.check(norm(cfg.cert));\n    return 1;\n  }\n}\n", "auth.check"),
-    ("kotlin", "class A {\n  fun gate(cfg: C): Int {\n    auth?.check(norm(cfg.cert))\n    return 1\n  }\n}\n",
+    ("kotlin", "class A {\n  fun gate(cfg: C): Int {\n    if (auth?.check(norm(cfg.cert)) == false) { throw E() }\n"
+               "    return 1\n  }\n}\n",
      "auth.check"),
     ("swift", "class A {\n  func gate(cfg: C) throws -> Int {\n    try auth?.check(norm(cfg.cert))\n    return 1\n  }\n}\n",
      "auth.check"),
@@ -480,10 +453,8 @@ TAKEN_APART = {
     "rust": ("    let (a, b) = load(cfg);\n    check(b)?;\n    Ok(act(b))", ["load", "cfg", "[1]"]),
     "php": ("  [$a, $b] = load($cfg);\n  check($b);\n  return act($b);", ["load", "cfg", "[1]"]),
     "ruby": ("  a, b = load(cfg)\n  check(b)\n  act(b)", ["load", "cfg", "[1]"]),
-    "kotlin": ("  val (a, b) = load(cfg)\n  check(b)\n  return act(b)", ["load", "cfg", "[1]"]),
+    "kotlin": ("  val (a, b) = load(cfg)\n  if (!check(b)) { throw E() }\n  return act(b)", ["load", "cfg", "[1]"]),
     "swift": ("  let (a, b) = load(cfg)\n  try check(b)\n  return act(b)", ["load", "cfg", "[1]"]),
-    "cpp": ("  auto [a, b] = load(cfg);\n  check(b);\n  return act(b);", ["load", "cfg", "[1]"]),
-    "c": ("  struct s *c = load(cfg);\n  if (check(c->cert) != 0) return -1;\n  return act(c);", ["load", "cfg", ".cert"]),
 }
 
 
@@ -494,21 +465,6 @@ def test_a_value_taken_out_of_another_names_where_it_came_from(name):
     assert judge(name, content, source=source) == []
     refused(name, content, source=["load", "cfg"])
     refused(name, content, source=[*source[:-1], "[7]"])
-
-
-@pytest.mark.parametrize("name", ["python", "javascript", "typescript", "csharp"])
-def test_an_asynchronous_check_nothing_waits_for_is_refused(name):
-    content = {
-        "python": "async def check(v):\n    raise E\n\nasync def gate(cfg):\n    %scheck(norm(cfg.cert))\n    return 1\n",
-        "javascript": "async function check(v) { throw 1; }\nasync function gate(cfg) {\n  %scheck(norm(cfg.cert));\n"
-                      "  return 1;\n}\n",
-        "typescript": "async function check(v: V) { throw 1; }\nasync function gate(cfg: C) {\n"
-                      "  %scheck(norm(cfg.cert));\n  return 1;\n}\n",
-    }.get(name)
-    if content is None:
-        pytest.skip("a method's definition is not looked up")
-    assert judge(name, content % "await ") == []
-    refused(name, content % "")
 
 
 # -- Python and JavaScript: a function is a value like any other --------------
@@ -522,7 +478,7 @@ def test_an_asynchronous_check_nothing_waits_for_is_refused(name):
     lambda s: s + "\ndef check(v):\n    return None\n",
     lambda s: s + "\ndef swap():\n    global check\n    check = other\n",
     lambda s: s + "\nglobals()['check'] = other\n",
-    lambda s: s.replace("from a import check", "import a"),
+    lambda s: s.replace("def check", "def other_check"),
     lambda s: s.replace("def gate", "@cache\ndef gate"),
     lambda s: s.replace("def gate", "if DEBUG:\n  pass\nelse:\n  def gate").replace("\n    ", "\n      "),
     lambda s: s.replace("    return act(v)", "    yield act(v)"),
@@ -552,8 +508,9 @@ def test_python_ways_round_are_refused(change):
     lambda s: s + "api.gate = other;\n",
     lambda s: s + "api['gate'] = other;\n",
     lambda s: s + "Object.defineProperty(api, 'gate', {value: other});\n",
-    lambda s: s.replace("import {check}", "import {other as check, check as real}") + "check = other;\n",
-    lambda s: s.replace("import {check} from './a';\n", ""),
+    lambda s: s.replace("import {ok", "import {other as check, ok").replace("function check", "function real"
+                                                                            ) + "check = other;\n",
+    lambda s: s.replace("function check", "function real"),
     lambda s: s.replace("function gate(cfg, other)", "let gate = (cfg, other) =>"),
     lambda s: s.replace("function gate", "function* gate"),
     lambda s: s.replace("  check(v);", "  check(v);\n  var check = other;"),
@@ -574,7 +531,8 @@ def test_javascript_ways_round_are_refused(change):
 
 @pytest.mark.parametrize("change", [
     lambda s: s + "module.exports.gate = gate;\n",
-    lambda s: s.replace("import {check} from './a';", "const {check} = require('./a');"),
+    lambda s: s.replace("function check(x) {", "const {check} = require('./b');\nfunction real(x) {").replace(
+        "function gate", "async function gate").replace("  check(v)", "  await check(v)"),
     lambda s: s.replace("function gate(cfg, other)", "const gate = async (cfg, other) =>"),
     lambda s: s.replace("  const v", "  'use strict';\n  if (!cfg) throw new Error('none');\n  const v"),
     lambda s: s.replace("  check(v);", "  // first\n  const seen = check(v);"),
@@ -587,15 +545,12 @@ def test_javascript_ways_to_write_a_gate_are_accepted(change):
 
 @pytest.mark.parametrize("name,change", [
     ("java", lambda s: s.replace("  public String gate", "  @Around\n  public String gate")),
-    ("kotlin", lambda s: "@Cached\n" + s),
+    ("kotlin", lambda s: s.replace("fun gate", "@Cached\nfun gate")),
     ("swift", lambda s: "@Wrapped\n" + s),
     ("rust", lambda s: "#[cfg(debug)]\n" + s),
     ("rust", lambda s: "#[memoize]\n" + s),
     ("csharp", lambda s: s.replace("  public string Gate", "  [Intercept]\n  public string Gate")),
     ("php", lambda s: s.replace("function gate", "#[Cached]\nfunction gate")),
-    ("cpp", lambda s: "#define check(x)\n" + s),
-    ("cpp", lambda s: "#define gate other\n" + s),
-    ("c", lambda s: "#define check(x) 0\n" + s),
     ("ruby", lambda s: s + "alias_method :gate, :other\n"),
     ("ruby", lambda s: s + "define_method(:gate) { 1 }\n"),
     ("ruby", lambda s: s + "define_method('gate') { 1 }\n"),
@@ -639,7 +594,6 @@ WAYS_ROUND = [
     ("ruby", _with("(cfg, other)", "(cfg, other = wipe)"), {}),
     ("kotlin", _with("other: String", "other: String = act(cfg)"), {}),
     ("swift", _with("other: String", "other: String = act()"), {}),
-    ("cpp", _with("& other", "& other = act()"), {}),
     # A name that 'before' lists, given to another function.
     ("python", _first("    log = act", "    log(v)"), LOG),
     ("javascript", _first("  const log = act;", "  log(v);"), LOG),
@@ -670,20 +624,17 @@ WAYS_ROUND = [
     # A store outside the function.
     ("javascript", _first("  const a = seen;", "  seen = 1;"), {}),
     ("go", _first("\ta := seen", "\tseen = a"), {}),
-    ("c", _first("  int a = seen;", "  seen = 1;"), {}),
     ("java", _first("    int a = seen;", "    seen = 1;"), {}),
     ("php", _first("  $w = &$v;", "  $w = $other;"), {}),
     ("php", _first("  $$other = 1;"), {}),
     ("php", _first("  include $other;"), {}),
     # Conditions that do not decide, or are not read.
-    ("cpp", _instead("  if (auto e = check(v)) { throw e; }"), {}),
-    ("c", _instead("  if ((other = check(v)) != 0) return -1;"), {}),
+    ("javascript", _instead("  if ((other = check(v)) !== true) throw 1;"), TRUE),
     ("java", _instead("    if (!(cfg.skip ? true : check(v))) { throw new E(); }"), TRUE),
     ("java", _instead("    if (!(cfg.skip || check(v))) { throw new E(); }"), TRUE),
     ("java", _instead("    if (!check(v) && cfg.strict) { throw new E(); }"), TRUE),
     ("swift", _instead("  if v != nil && check(v) == false || cfg.x == 1 && cfg.y { throw E.no }"), TRUE),
     ("python", _instead("    check(v if cfg.ok else other)"), {}),
-    ("cpp", _instead("  cfg.x, check(v);"), {}),
     # Other statements that may leave the check out.
     ("python", _instead("    match v:\n        case 1:\n            check(v)"), {}),
     ("rust", _instead("    match check(&v) { Ok(_) => {}, Err(e) => {} }"), {}),
@@ -694,13 +645,11 @@ WAYS_ROUND = [
     ("kotlin", _instead("  val a = if (cfg.x) check(v) else null"), {}),
     ("ruby", _instead("  begin\n    check(v)\n  rescue\n    retry\n  end"), {}),
     ("ruby", _with("  act(v)\nend", "  act(v)\nrescue\n  other\nend"), {}),
-    ("cpp", lambda lang: lang.gate().replace("other) {", "other) try {") + "catch (...) { return act(cfg); }\n", {}),
     # The checked value given another before the check sees it.
     ("rust", _first("    let v = other;"), {}),
     ("csharp", _first("    fill(out v);"), FILL),
     ("swift", _first("  fill(&v)"), FILL),
     ("go", _first("\tfill(&v)"), FILL),
-    ("c", _first("  fill(&v);"), FILL),
     # A constructor, whose members have their first values before it starts.
     ("java", lambda lang: "class A {\n  int x = act(1);\n  public A(Cfg cfg) {\n    check(norm(cfg.cert));\n  }\n}\n",
      {"function": "A.A"}),
@@ -715,10 +664,11 @@ def test_a_way_round_the_check_is_refused(name, write, claim):
 
 
 @pytest.mark.parametrize("name,check", [
-    ("c", "assert"), ("cpp", "assert"), ("swift", "assert"), ("kotlin", "assert"), ("php", "assert"),
+    ("swift", "assert"), ("kotlin", "assert"), ("php", "assert"),
     ("csharp", "Debug.Assert"), ("javascript", "console.assert")])
 def test_a_check_a_release_build_leaves_out_is_refused(name, check):
-    content = LANGS[name].gate().replace("check(", f"{check}(")
+    lang = LANGS[name]
+    content = lang.source(lang.norm, lang.check.replace("check(", f"{check}("), lang.act)
     refused(name, content, check=check)
 
 
@@ -731,7 +681,7 @@ def test_a_call_named_as_run_before_the_check_is_accepted():
 
 def test_a_check_given_nothing():
     lang = LANGS["python"]
-    content = lang.source("    check()", lang.act)
+    content = lang.source("    check()", lang.act).replace("def check(x)", "def check(x=1)")
     assert judge("python", content, argument=None, source=None) == []
     refused("python", lang.gate(), argument=None, source=None)
 
@@ -745,18 +695,26 @@ def test_a_receiver_is_the_checked_value():
 
 
 def test_a_name_openssl_would_answer_minus_one_to():
-    """``!f()`` lets a negative answer through where only 1 is a pass."""
-    lang = LANGS["c"]
-    loose = lang.source(lang.norm, "  if (!check(v)) return -1;", lang.act)
-    strict = lang.source(lang.norm, "  if (check(v) != 1) return -1;", lang.act)
-    refused("c", loose, passes="one")
-    assert judge("c", strict, passes="one") == []
+    """``not f()`` lets a negative answer through where only 1 is a pass."""
+    lang = LANGS["python"]
+    loose = lang.source(lang.norm, "    if not check(v):\n        raise E", lang.act)
+    strict = lang.source(lang.norm, "    if check(v) != 1:\n        raise E", lang.act)
+    refused("python", loose, passes="one")
+    assert judge("python", strict, passes="one") == []
 
 
 @pytest.mark.parametrize("ext", ["v", "sv", "vhd", "txt", "yaml"])
 def test_a_language_with_no_reading_is_refused(ext):
     claim, _ = claim_of({"file": f"a.{ext}", "function": "gate", "check": "check", "property": "p"})
     assert read_gate(claim, "module gate; endmodule\n")[0]
+
+
+@pytest.mark.parametrize("ext", ["c", "h", "cpp", "cc", "hpp"])
+def test_c_and_cpp_are_refused_and_told_why(ext):
+    claim, _ = claim_of({"file": f"a.{ext}", "function": "gate", "check": "check", "property": "p", "argument": 0,
+                         "source": ["v"], "passes": "zero", "on_refusal": "-1"})
+    content = "int gate(char *v) {\n  if (check(v) != 0) return -1;\n  return act(v);\n}\n"
+    assert "macro" in read_gate(claim, content)[0][0][1]
 
 
 def test_a_language_with_no_parser_installed_is_refused(monkeypatch):

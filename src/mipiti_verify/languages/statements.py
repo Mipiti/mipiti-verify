@@ -20,6 +20,7 @@ from dataclasses import dataclass, field as dc_field
 from typing import Iterator, Optional
 
 from . import calls as C
+from . import uses as U
 from .definitions import (
     _TS_GRAMMARS, _is_definition, _node_name, _owner_of, get_parser, node_text, parser_problem, walk,
 )
@@ -38,6 +39,7 @@ AWAITED = "awaited"     # waited for
 PROPAGATED = "propagated"  # a refusal it gives leaves the function (Rust ``?``, Swift ``try``)
 SKIPPABLE = "skippable"    # it may not run, or its refusal may be dropped (``a?.b()``, ``try?``)
 ADDRESSED = "addressed"    # handed over so that it may be changed
+CONVERTED = "converted"    # a comparison that first makes one kind of value of both (PHP ``==``)
 
 NOT, AND, OR, EQUAL, UNEQUAL, LESS, AT_LEAST, EITHER, OTHER = (
     "not", "and", "or", "==", "!=", "<", ">=", "either", "other")
@@ -121,6 +123,46 @@ class SourceFile:
         """Why the name of a check may not stand for one function."""
         raise NotImplementedError
 
+    def changes(self, function: str, check: str) -> list:
+        """``(line, why)`` for every place in the file that may put another
+        function in place of the one read, or of its check."""
+        raise NotImplementedError
+
+    def answers_at_once(self, check: str, function: str) -> bool:
+        """Whether the file shows that the check has run when it returns:
+        it defines the check, and what the check gives is written there, so
+        it is no promise of a later answer."""
+        raise NotImplementedError
+
+
+#: What a method calls its own object or class.
+_OWN = frozenset({"this", "self", "super", "base", "static", "cls"})
+
+
+def _kept(function: str, check: str) -> tuple:
+    """``(the names one function each must stand for, the names on the way to
+    the check)``."""
+    *owners, leaf = function.replace("::", ".").replace("->", ".").replace("#", ".").split(".")
+    root, *rest = [part.removesuffix("()") for part in check.split(".")]
+    bare, members = {*owners}, set()
+    (members if owners else bare).add(leaf)
+    between = set(rest[:-1])
+    if root.startswith("@"):
+        between.add(root)
+    elif root not in _OWN:
+        bare.add(root)
+    if rest:
+        members.add(rest[-1])
+    return U.Names(frozenset(bare), frozenset(members)), between
+
+
+def _settled(e: Expression) -> bool:
+    """Whether what an expression gives is there when it is read: a literal,
+    or what an operator makes, and never what a name or a call gives."""
+    if e.kind == OPERATOR and e.text in (AND, OR, EITHER):
+        return all(_settled(p) for p in (e.parts[-2:] if e.text == EITHER else e.parts))
+    return e.kind in (LITERAL, OPERATOR)
+
 
 def written(value: str) -> str:
     """A literal's text, the same however its language quotes it."""
@@ -183,30 +225,7 @@ class _PythonFile(SourceFile):
         if len(found) > 1:
             raise Unread(f"the file defines '{name}' {len(found)} times")
         node = found[0]
-        problems = [(d.lineno, "a decorator may put another function in its place") for d in node.decorator_list
-                    if ast.unparse(d) not in _PY_KEEPS]
-        around = self.parents[node]
-        while not isinstance(around, ast.Module):
-            if not isinstance(around, ast.ClassDef):
-                problems.append((node.lineno, "it is written inside a function or a condition"))
-                break
-            problems += [(d.lineno, "a decorator of its class may put another function in its place")
-                         for d in around.decorator_list
-                         if ast.unparse(d.func if isinstance(d, ast.Call) else d) not in _PY_CLASS_KEEPS]
-            around = self.parents[around]
-        for n in ast.walk(self.tree):
-            stored = isinstance(n, (ast.Name, ast.Attribute)) and not isinstance(n.ctx, ast.Load)
-            if stored and (n.id if isinstance(n, ast.Name) else n.attr) == leaf:
-                problems.append((n.lineno, "its name is given another value"))
-            elif isinstance(n, ast.Call) and ast.unparse(n.func) in ("setattr", "delattr") and any(
-                    isinstance(a, ast.Constant) and a.value == leaf for a in n.args):
-                problems.append((n.lineno, "its name is given another value"))
-            elif isinstance(n, (ast.Import, ast.ImportFrom)) and not owner and any(
-                    (a.asname or a.name) == leaf for a in n.names):
-                problems.append((n.lineno, "an import gives its name another value"))
-        inner = list(self._own(node))
-        if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in inner):
-            problems.append((node.lineno, "it is a generator, which runs nothing when it is called"))
+        problems = self._replaced(node)
         for n in ast.walk(node):
             if isinstance(n, (ast.Global, ast.Nonlocal)):
                 problems.append((n.lineno, "it gives values to names outside it"))
@@ -242,6 +261,78 @@ class _PythonFile(SourceFile):
             parent = self.parents[parent]
         return ".".join(reversed(names))
 
+    def _replaced(self, node) -> list:
+        """``(line, why)`` a call may not run the function as it is written."""
+        problems = [(d.lineno, "a decorator may put another function in its place") for d in node.decorator_list
+                    if ast.unparse(d) not in _PY_KEEPS]
+        if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in self._own(node)):
+            problems.append((node.lineno, "it is a generator, which runs nothing when it is called"))
+        named, around = node, self.parents[node]
+        while isinstance(around, (ast.ClassDef, ast.Module)):
+            times = len(self._given(named.name, around))
+            if times != 1:
+                problems.append((named.lineno, f"'{named.name}' is given a value {times} times, not once"))
+            if isinstance(around, ast.Module):
+                return problems
+            problems += [(d.lineno, "a decorator of its class may put another function in its place")
+                         for d in around.decorator_list
+                         if ast.unparse(d.func if isinstance(d, ast.Call) else d) not in _PY_CLASS_KEEPS]
+            if any(ast.unparse(k.value).split(".")[-1] != "ABCMeta" for k in around.keywords):
+                problems.append((around.lineno, "what makes its class may put another function in its place"))
+            if self._given("__getattribute__", around):
+                problems.append((around.lineno, "its class decides what reading a member gives"))
+            named, around = around, self.parents[around]
+        problems.append((node.lineno, "it is written inside a function or a condition"))
+        return problems
+
+    def _given(self, name: str, scope) -> set:
+        """What gives ``name`` a value in ``scope``, a class or the file: each
+        place, and one for every import of one package."""
+        out = set()
+        for n in ast.walk(self.tree):
+            if isinstance(n, (ast.Import, ast.ImportFrom)):
+                names = {(a.asname or a.name.split(".")[0]): "" if a.asname or isinstance(n, ast.ImportFrom)
+                         else a.name.split(".")[0] for a in n.names}
+            elif isinstance(n, (*_FUNCTIONS, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+                names = {n.name: ""}
+            elif isinstance(n, ast.MatchMapping):
+                names = {n.rest: ""}
+            elif isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+                names = {n.id: ""}
+            else:
+                continue
+            if (name in names or "*" in names) and (self._scope(n) is scope or isinstance(
+                    scope, ast.Module) and self._shares(n, name)):
+                out.add(names.get(name) or n)
+                if "*" in names:                # it does not show what it brings
+                    out.add((n, "*"))
+        return out
+
+    def _scope(self, node):
+        node = self.parents[node]
+        while not isinstance(node, (*_SCOPES, ast.Module)):
+            node = self.parents[node]
+        return node
+
+    def changes(self, function: str, check: str) -> list:
+        names, between = _kept(function, check)
+        out = list(U.python_changes(self.tree, self.parents, names))
+        stored = [n.attr for n in ast.walk(self.tree) if isinstance(n, ast.Attribute)
+                  and not isinstance(n.ctx, ast.Load)]
+        return out + [(0, f"'{n}', which the check is read from, is given a value more than once")
+                      for n in sorted(between) if stored.count(n) > 1]
+
+    def answers_at_once(self, check: str, function: str) -> bool:
+        owner, _, leaf = check.rpartition(".")
+        if owner in ("self", "cls"):
+            owner = function.rpartition(".")[0]
+        found = [n for n in ast.walk(self.tree) if isinstance(n, (*_FUNCTIONS, ast.ClassDef)) and n.name == leaf
+                 and self._owner(n) == owner and not self._in_function(self.parents[n])]
+        if len(found) != 1 or not isinstance(found[0], ast.FunctionDef) or self._replaced(found[0]):
+            return False
+        return all(n.value is None or _settled(self._read(n.value)) for n in self._own(found[0])
+                   if isinstance(n, ast.Return))
+
     @staticmethod
     def _own(node) -> Iterator:
         """What a function holds, but not what the functions in it hold."""
@@ -258,31 +349,12 @@ class _PythonFile(SourceFile):
             return []
         if root in function.imported:
             return [] if function.bound.get(root) == 1 else [(0, "the function gives the check's name another value")]
-        count = 0
-        for n in ast.walk(self.tree):
-            if isinstance(n, (ast.Import, ast.ImportFrom)):
-                if self._in_function(n):
-                    continue
-                if any(a.name == "*" for a in n.names):
-                    return [(n.lineno, "an import that does not show what it brings may bring the check's name")]
-                count += sum((a.asname or a.name).split(".")[0] == root for a in n.names)
-            elif isinstance(n, (*_FUNCTIONS, ast.ClassDef)):
-                count += n.name == root and isinstance(self.parents[n], ast.Module)
-                if n.name == root and not isinstance(self.parents[n], (ast.Module, ast.ClassDef, *_FUNCTIONS)):
-                    count += 2
-            elif isinstance(n, ast.Name) and n.id == root and not isinstance(n.ctx, ast.Load) \
-                    and (not self._in_function(n) or self._shares(n, root)):
-                count += 1
-            elif isinstance(n, ast.Call) and ast.unparse(n.func) == "globals" and not isinstance(
-                    self.parents[n], ast.Attribute):
-                parent = self.parents[n]
-                if isinstance(parent, ast.Subscript) and not isinstance(parent.ctx, ast.Load):
-                    count += 2
-        if count != 1:
-            return [(0, f"the file gives the check's name '{root}' a value {count} times, not once")]
-        if "." not in check and any(isinstance(n, ast.AsyncFunctionDef) and n.name == root
-                                    for n in self.tree.body):
-            return [(0, ASYNC_CHECK)]
+        given = self._given(root, self.tree)
+        if len(given) != 1:
+            return [(0, f"the file gives the check's name '{root}' a value {len(given)} times, not once")]
+        if any(isinstance(n, (*_FUNCTIONS, ast.ClassDef)) and not isinstance(self.parents[n], ast.Module)
+               for n in given):
+            return [(0, f"the file gives the check's name '{root}' a value under a condition")]
         return []
 
     def _in_function(self, node) -> bool:
@@ -382,9 +454,6 @@ class _PythonFile(SourceFile):
         return Expression(UNREAD, _said(type(e).__name__), line=line)
 
 
-ASYNC_CHECK = "asynchronous"   # the check has to be waited for
-
-
 def _said(kind: str) -> str:
     """A node's type as words: a kind of code, never the code."""
     out = "".join(" " + c.lower() if c.isupper() else c for c in kind)
@@ -427,18 +496,17 @@ _TERNARY = frozenset({"ternary_expression", "conditional_expression", "condition
 _OPERATORS = {"!": NOT, "not": NOT, "&&": AND, "and": AND, "||": OR, "or": OR, "==": EQUAL, "===": EQUAL,
               "!=": UNEQUAL, "!==": UNEQUAL, "<>": UNEQUAL, "<": LESS, ">=": AT_LEAST, "??": EITHER, "?:": EITHER}
 #: Operators that run or change something.
-_ACTING = frozenset({"++", "--", "<-", "delete", "&mut", "=", "co_await", "co_yield"})
+_ACTING = frozenset({"++", "--", "<-", "delete", "&mut", "="})
 #: Lists of values written where they are used.
 _LISTS = frozenset({"array", "object", "pair", "hash", "tuple_expression", "array_expression", "array_literal",
                     "dictionary_literal", "tuple", "range_expression", "struct_expression", "keyword_argument",
-                    "hash_key_symbol", "field_initializer_list", "field_initializer", "initializer_list",
+                    "hash_key_symbol", "field_initializer_list", "field_initializer",
                     "array_creation_expression", "array_element_initializer"})
 _BLOCKS = frozenset({"statement_block", "block", "compound_statement", "statements", "statement_list",
                      "control_structure_body", "then", "function_body", "body_statement"})
 _DECLARES = frozenset({
     "lexical_declaration", "variable_declaration", "short_var_declaration", "var_declaration", "const_declaration",
-    "local_variable_declaration", "local_declaration_statement", "property_declaration", "let_declaration",
-    "declaration"})
+    "local_variable_declaration", "local_declaration_statement", "property_declaration", "let_declaration"})
 _ASSIGNS = frozenset({"assignment_expression", "assignment_statement", "assignment"})
 _IFS = frozenset({"if_statement", "if_expression", "if", "if_modifier"})
 _UNLESS = frozenset({"unless", "unless_modifier", "guard_statement"})
@@ -447,7 +515,7 @@ _RAISES = frozenset({"throw_statement", "throw_expression"})
 _TRIES = frozenset({"try_statement", "begin"})
 _CATCHES = frozenset({"catch_clause", "catch_block", "rescue"})
 _GENERATES = frozenset({"generator_function_declaration", "generator_function", "generator_function_expression",
-                        "yield_expression", "yield_statement", "yield", "co_yield_statement"})
+                        "yield_expression", "yield_statement", "yield"})
 #: What a function that always exists may be written in.
 _STANDS_IN = frozenset({
     "program", "source_file", "translation_unit", "compilation_unit", "export_statement", "lexical_declaration",
@@ -466,25 +534,37 @@ _KEEPS = {
     "kotlin": {"Throws", "JvmStatic", "JvmOverloads", "JvmName", "Deprecated", "Suppress", "VisibleForTesting"},
     "swift": {"discardableResult", "available", "inlinable", "MainActor", "objc", "usableFromInline"},
     "rust": {"inline", "must_use", "doc", "allow", "warn", "deny", "track_caller", "cold"},
-    "cpp": {"nodiscard", "noreturn", "maybe_unused", "deprecated"},
     "csharp": {"Obsolete", "MethodImpl", "Pure", "ExcludeFromCodeCoverage", "SuppressMessage"},
     "php": {"Override", "Deprecated", "Pure", "SensitiveParameter", "NoDiscard"},
 }
 _ATTRIBUTES = frozenset({"decorator", "annotation", "marker_annotation", "attribute", "attribute_item"})
 #: Checks a release build, or a run without assertions, leaves out.
 _LEFT_OUT = {
-    "c": {"assert", "static_assert"}, "cpp": {"assert", "static_assert", "DCHECK"},
     "swift": {"assert", "assertionFailure"}, "kotlin": {"assert"}, "php": {"assert"},
     "csharp": {"Debug.Assert", "Trace.Assert", "Debug.Fail"}, "javascript": {"console.assert"},
 }
 #: What makes a declaration more than a new name in this call.
-_DECLARED_OTHERWISE = frozenset({"using", "await", "static", "lazy", "extern", "thread_local", "_Thread_local",
-                                 "__thread"})
+_DECLARED_OTHERWISE = frozenset({"using", "await", "static", "lazy"})
 #: Names PHP gives every function the same value under.
 _PHP_EVERYWHERE = frozenset({"GLOBALS", "_SERVER", "_GET", "_POST", "_FILES", "_COOKIE", "_SESSION", "_REQUEST",
                              "_ENV"})
 _SCRIPTS = frozenset({"javascript", "typescript", "tsx"})
-_SELF = frozenset({"this", "self", "super", "base", "static"})
+_SELF = _OWN - {"cls"}
+_MEMBER_DEFINITIONS = frozenset({"method_definition", "field_definition", "public_field_definition"})
+#: Declared as giving one of these, a function gives no promise: the compiler,
+#: or PHP as it runs, holds it to that.
+_GIVEN_AT_ONCE = {
+    "java": {"void", "boolean", "Boolean", "int", "String"}, "csharp": {"void", "bool", "int", "string"},
+    "php": {"void", "bool", "int", "string", "never"},
+}
+#: Languages in which one name stands for as many functions as take different
+#: values: a class with a base may be given another, that another file holds.
+_OVERLOADED = frozenset({"java", "csharp"})
+#: Languages in which a preprocessor or a macro of a file that is not given may
+#: change what any line of the code says.
+_REWRITTEN = frozenset({"c", "cpp"})
+#: Languages in which a build may leave out a part of a file.
+_BUILT_BY_PARTS = frozenset({"rust", "swift", "csharp"})
 
 
 def _kids(node) -> list:
@@ -567,7 +647,7 @@ class _ParsedFile(SourceFile):
             raise Unread(f"the file defines no function '{name}'")
         if len(found) > 1:
             raise Unread(f"the file defines '{name}' {len(found)} times")
-        node = exact[0]
+        node = self.gate = exact[0]
         whole, body = self._body(node)
         if body is None:
             raise Unread(f"'{name}' has no block of statements to read")
@@ -575,7 +655,7 @@ class _ParsedFile(SourceFile):
         problems = [(line, text) for text in self._replaced(node, whole, leaf)]
         self.locals = self._parameters(whole)
         parameters = frozenset(self.locals)
-        self.handed, self.blank = parameters, set()
+        self.handed = parameters
         results, error_result = self._results(whole)
         self.names_results = any(r.child_by_field_name("name") is not None for r in results)
         bound = C.binding_counts(whole, self.table)
@@ -605,8 +685,6 @@ class _ParsedFile(SourceFile):
     def _held_elsewhere(self, name: str) -> bool:
         """Whether a store under this name may reach what is outside the
         function: the name may stand for a value its caller holds."""
-        if self.language == "cpp":      # a reference has a value where it is declared
-            return name not in self.blank
         if self.language == "php" and name in _PHP_EVERYWHERE:
             return True
         return self.language in ("csharp", "php", "swift") and name in self.handed
@@ -662,16 +740,56 @@ class _ParsedFile(SourceFile):
                 break
         if any(n.type.startswith("preproc") for n in walk(whole)):
             yield "a preprocessor line in it leaves some of it out, or puts something in"
-        if self.language in ("c", "cpp") and self._defined_as_text(leaf):
-            yield "a macro has its name"
         if whole.type in ("constructor_declaration", "init_declaration", "secondary_constructor") \
-                or leaf == "constructor" or self.language == "cpp" and self._named(node)[0].split(".")[-1] == leaf \
-                or any(c.type == "field_initializer_list" for c in whole.children):
+                or leaf == "constructor":
             yield "a constructor gives its members their first values before its own statements"
         if self._default_runs(whole):
             yield "the first value of a parameter may run something before its first statement"
-        if self.language in _SCRIPTS or self.language == "ruby":
-            yield from self._given_again(leaf)
+        owner = self._class_of(node)
+        if owner is not None and self.language in (*_SCRIPTS, "php") and sum(
+                n.type in self.grammar.classes and _node_name(n, self.language) == _node_name(owner, self.language)
+                for n in walk(self.root)) > 1:
+            yield "another class has the name of its own"
+        if self.language in _SCRIPTS:
+            scope = owner or self.root
+            for name, where in ((leaf, scope), *([(_node_name(owner, self.language), self.root)] if owner else [])):
+                times = self._declared(name, where)
+                if times != 1:
+                    yield f"'{name}' is declared {times} times, not once"
+            if owner is not None and any(
+                    n.type == "computed_property_name" and not node_text(n).startswith("[Symbol.")
+                    and self._class_of(n) == owner for n in walk(owner)):
+                yield "its class has a member under a name computed when the code runs"
+
+    def _class_of(self, node):
+        """The class a definition stands in, or ``None``."""
+        holder = node.parent
+        while holder is not None and holder.type not in self.grammar.classes:
+            holder = holder.parent
+        return holder
+
+    def _declared(self, name: str, scope) -> int:
+        """JavaScript: how many times ``name`` is declared in ``scope``, a
+        class or the file, whatever kind of thing is given it there."""
+        holds = self.functions | self.grammar.classes | {"object", "interface_declaration", "object_type"}
+        out = 0
+        for n in walk(scope):
+            if any(c.is_named for c in n.children) and n.type != "string" or n.parent is None \
+                    or node_text(n).strip("\"'") != name:
+                continue
+            parent = n.parent
+            named = any((parent.child_by_field_name(f) or parent).id == n.id for f in ("name", "property"))
+            if parent.type in ("function_signature", "method_signature", "abstract_method_signature",
+                               "interface_declaration", "type_alias_declaration"):
+                continue
+            if n.type == "string" and not (named and parent.type in _MEMBER_DEFINITIONS) \
+                    or n.type != "string" and U.use_of(n, self.table, self.language) != U.DECLARED:
+                continue
+            holder = parent.parent if named and parent.type in holds | _MEMBER_DEFINITIONS else parent
+            while holder is not None and holder.type not in holds:
+                holder = holder.parent
+            out += (holder if holder is not None else self.root) == scope
+        return out
 
     def _default_runs(self, whole) -> bool:
         """Whether a parameter's default may run something: it holds more
@@ -717,35 +835,86 @@ class _ParsedFile(SourceFile):
                 out.append(node_text(named) if named is not None else "?")
         return out
 
-    def _defined_as_text(self, name: str) -> bool:
-        return any(n.type in self.table.macro_definitions and node_text(n.child_by_field_name("name")) == name
-                   for n in walk(self.root))
+    def changes(self, function: str, check: str) -> list:
+        names, between = _kept(function, check)
+        out = list(U.changes(self.root, self.table, self.language, names))
+        stored = U.stores(self.root, self.table, self.language, between) if between else {}
+        return out + [(0, f"'{n}', which the check is read from, is given a value more than once")
+                      for n, times in sorted(stored.items()) if times > 1]
 
-    def _given_again(self, leaf: str) -> Iterator[str]:
-        """A store under the function's name, in a language where a function
-        is a value like any other."""
-        said = "its name is given another value"
-        for n in walk(self.root):
-            if n.type in _ASSIGNS:
-                target, value = n.child_by_field_name("left"), n.child_by_field_name("right")
-                if target is None:
-                    continue
-                key = target.child_by_field_name("index") or target.child_by_field_name("property")
-                name = written(node_text(key if key is not None else target)).strip('"')
-                if name == leaf and node_text(value) != leaf:
-                    yield said
-            elif self.language == "ruby":
-                if n.type in ("simple_symbol", "string", "alias", "undef") and leaf in node_text(n).replace(
-                        ":", " ").replace('"', " ").replace("'", " ").split():
-                    call = n.parent.parent if n.parent is not None else None
-                    named = node_text(call.child_by_field_name("method")) if call is not None \
-                        and call.type == "call" else ""
-                    if named not in ("private", "public", "protected", "module_function", "private_class_method",
-                                     "public_class_method"):
-                        yield said
-            elif n.type == "string" and written(node_text(n)) == json.dumps(leaf) and n.parent.type == "arguments" \
-                    and "define" in node_text(n.parent.parent.child_by_field_name("function")):
-                yield said
+    def _definition(self, check: str):
+        """The one definition in the file a call of the check runs, or
+        ``None`` where the file does not show which it is."""
+        owner, _, leaf = check.rpartition(".")
+        mine, own = self._class_of(self.gate), owner in ("this", "self", "static")
+        if self.language == "kotlin" or own and self.language == "csharp":
+            return None         # a function of another file is called where this one does not take the value
+        if self.language == "php" and sum(n.type == "namespace_definition" for n in walk(self.root)) > 1:
+            return None         # each holds functions of its own
+        if own or not owner and self.language in ("java", "csharp", "ruby"):
+            home = mine
+        elif not owner:
+            home = None
+        else:
+            home = [n for n in walk(self.root) if n.type in self.grammar.classes
+                    and _node_name(n, self.language) == owner and self._class_of(n) is None]
+            if len(home) != 1:
+                return None
+            home = home[0]
+        same = str.lower if self.table.folds else str
+        wanted = set(self.grammar.functions) | set(self.grammar.methods)
+        found = [n for n in walk(self.root) if _is_definition(n, self.language, self.grammar, wanted)
+                 and same(_node_name(n, self.language)) == same(leaf) and self._class_of(n) == home]
+        if len(found) != 1:
+            return None
+        node = found[0]
+        if home is not None and self.language in _OVERLOADED and (
+                any(c.type in ("superclass", "super_interfaces", "extends_interfaces", "base_list")
+                    for c in home.children)
+                or any(node_text(c) == "partial" for c in home.children)):
+            return None
+        if self.language in (*_SCRIPTS, "ruby") and self._shared(node) != (
+                self._shared(self.gate) if own or not owner else True):
+            return None
+        return node
+
+    @staticmethod
+    def _shared(node) -> bool:
+        """Whether a method is its class's own, not each value's."""
+        return node.type == "singleton_method" or any(node_text(c) == "static" for c in node.children)
+
+    def answers_at_once(self, check: str, function: str) -> bool:
+        node = self._definition(check)
+        if node is None:
+            return False
+        whole, body = self._body(node)
+        if body is None and whole.child_by_field_name("body") is None and not any(
+                c.type == "arrow_expression_clause" for c in whole.children):
+            return False            # only declared: what runs is written somewhere else
+        if any(word == "async" for n in (node, whole) for c in n.children if c.type not in _BLOCKS
+               for word in node_text(c).split()[:6]) \
+                or any(self._replaced(node, whole, check.rpartition(".")[2])):
+            return False
+        given = whole.child_by_field_name("return_type") or whole.child_by_field_name("returns") \
+            or whole.child_by_field_name("type")
+        if given is not None and node_text(given).strip(" :?") in _GIVEN_AT_ONCE.get(self.language, ()):
+            return True
+        if body is None:
+            value = whole.child_by_field_name("body")
+            return self.language in _SCRIPTS and value is not None and _settled(self._read(value))
+        self.locals = self._parameters(whole)
+        if self.language == "ruby" and not _tail_settled(self._block(body, tail=True)):
+            return False
+        return all(all(_settled(v) for v in s.values) and s.kind == RETURN
+                   for n in self._own_returns(body) for s in self._statement(n))
+
+    def _own_returns(self, body) -> Iterator:
+        stack = [body]
+        while stack:
+            n = stack.pop()
+            if n.type in _RETURNS and n.is_named or n.type == "jump_expression" and node_text(n).startswith("return"):
+                yield n
+            stack.extend(c for c in n.children if c.type not in self.functions)
 
     # -- the check's name -------------------------------------------------
     def check_problems(self, check: str, function: Function) -> list:
@@ -754,19 +923,27 @@ class _ParsedFile(SourceFile):
                 and "." not in check:
             return [(0, f"a release build may leave out '{check}'")]
         root = root_of(check)
-        if self.language in ("c", "cpp") and self._defined_as_text(check.split(".")[-1]):
-            return [(0, "the check is a macro")]
-        if root in _SELF or root.startswith("@"):
+        owner, _, leaf = check.rpartition(".")
+        if self.language in _BUILT_BY_PARTS and owner in ("", "self", "Self", "this"):
+            home = self._class_of(self.gate) if owner else None
+            wanted = set(self.grammar.functions) | set(self.grammar.methods)
+            found = [n for n in walk(self.root) if _is_definition(n, self.language, self.grammar, wanted)
+                     and _node_name(n, self.language) == leaf
+                     and (self.language == "csharp" or self._class_of(n) == home)]
+            if self.language != "csharp" and len(found) > 1 or any(self._left_to_the_build(n) for n in found):
+                return [(0, f"which function '{leaf}' is depends on how the file is built")]
+        if self.language in ("ruby", "php") and "." not in check:
+            defined = sum(node_text(n.child_by_field_name("name")) == check for n in walk(self.root)
+                          if n.type in self.grammar.functions and n.child_by_field_name("name") is not None)
+            if defined > 1:
+                return [(0, f"the file defines '{check}' {defined} times")]
+        if root in _SELF or root.startswith("@") or self.language not in _SCRIPTS:
             return []
-        count, stored, asynchronous = 0, 0, False
+        count = 0
         for n in walk(self.root):
-            if n.type in _ASSIGNS:
-                target = n.child_by_field_name("left")
-                if target is not None and node_text(target).lstrip("$") == root:
-                    stored += 1
-            elif self._within_function(n):
+            if self._within_function(n):
                 continue
-            elif n.type == "variable_declarator" and self.language in _SCRIPTS:
+            if n.type == "variable_declarator":
                 count += sum(node_text(i) == root for i in C._bound_in(n.child_by_field_name("name"), self.table))
             elif n.type in ("import_specifier", "namespace_import", "import_clause"):
                 if n.type == "import_specifier":
@@ -779,15 +956,24 @@ class _ParsedFile(SourceFile):
                         "program", "source_file", "translation_unit", "export_statement", "compilation_unit") \
                         and _node_name(n, self.language) == root:
                     count += 1
-                    asynchronous |= "." not in check and any(
-                        node_text(c).split(" ")[0] == "async" for c in n.children[:4])
-        if stored:
-            return [(0, f"the file gives the check's name '{root}' another value")]
-        if self.language in _SCRIPTS and count != 1:
+        if count != 1:
             return [(0, f"the file gives the check's name '{root}' a value {count} times, not once")]
-        if asynchronous and self.language != "kotlin":
-            return [(0, ASYNC_CHECK)]
         return []
+
+    def _left_to_the_build(self, node) -> bool:
+        """Whether a build may leave a definition out."""
+        if any(a in ("cfg", "cfg_attr") for a in self._attributes(node)):
+            return True
+        while node is not None:
+            before = node.prev_sibling if self.language == "swift" else None
+            while before is not None:
+                if "directive" in before.type or node_text(before).startswith("#if"):
+                    return True
+                before = before.prev_sibling
+            if node.type.startswith("preproc"):
+                return True
+            node = node.parent
+        return False
 
     def _within_function(self, node) -> bool:
         holder = node.parent
@@ -799,10 +985,10 @@ class _ParsedFile(SourceFile):
     def _block(self, node, tail: bool = False) -> tuple:
         """The statements of a block. ``tail``: what the last one gives is
         what the function gives."""
-        seen, blank = set(self.locals), set(self.blank)
+        seen = set(self.locals)
         read = self._block_of(node, tail)
         if not tail:                    # a name declared in a block is gone after it
-            self.locals, self.blank = seen, blank
+            self.locals = seen
         return read
 
     def _block_of(self, node, tail: bool) -> tuple:
@@ -941,24 +1127,15 @@ class _ParsedFile(SourceFile):
                         holder = holder.parent
                     if holder is not None and holder.id == node.id:
                         pairs.append((target, value))
-            if not pairs and node.type == "declaration":
-                made = node.child_by_field_name("type")
-                target = node.child_by_field_name("declarator")
-                if made is not None and target is not None and self._picks(target) is not None and (
-                        self.language == "c" or made.type == "primitive_type"):
-                    self.locals |= {name for name, _pick in self._picks(target)}
-                    self.blank |= {name for name, _pick in self._picks(target)}
-                    return (Statement(NOTHING, self._line(node)),)
         out = []
         for target, value in pairs:
             picks = self._picks(target) if target is not None else None
-            if picks is not None and value is None and self.language != "cpp":
+            if picks is not None and value is None:
                 self.locals |= {name for name, _pick in picks}
                 out.append(Statement(NOTHING, self._line(node)))
                 continue
-            if picks is None or value is None or value.type == "initializer_list":
+            if picks is None or value is None:
                 return self._unread(node)
-            self.blank -= {name for name, _pick in picks}
             out.append(self._bind(node, picks, value))
         return tuple(out) if out else self._unread(node)
 
@@ -1164,7 +1341,7 @@ class _ParsedFile(SourceFile):
         kids = [k for k in _kids(node) if node_text(k) != sign or k.type not in ("custom_operator",)]
         if node.type == "infix_expression" and (self.language != "swift" or sign not in _OPERATORS):
             return Expression(UNREAD, "an operator that may be a function", line=line)
-        if sign in ("<<", ">>") and self.language in ("ruby", "cpp") or sign in _ACTING or len(kids) != 2:
+        if sign in ("<<", ">>") and self.language == "ruby" or sign in _ACTING or len(kids) != 2:
             return Expression(UNREAD, "an operator that changes something", line=line)
         left, right = kids
         parts = (self._read(left), self._read(right))
@@ -1173,7 +1350,8 @@ class _ParsedFile(SourceFile):
                 p.kind == OPERATOR and p.text in (AND, OR) for p in parts):
             # A comparison binds closer than these: the tree is not the code's.
             return Expression(UNREAD, "a condition with no parentheses to show its order", line=line)
-        return Expression(OPERATOR, named, parts, line=line)
+        marks = frozenset({CONVERTED}) if self.language == "php" and sign in ("==", "!=", "<>") else frozenset()
+        return Expression(OPERATOR, named, parts, marks=marks, line=line)
 
     def _call(self, node) -> Expression:
         line, table = self._line(node), self.table
@@ -1214,8 +1392,6 @@ class _ParsedFile(SourceFile):
             if receiver is None or receiver.id == callee.id:
                 return name
             return Expression(MEMBER, name.text, (self._read(receiver),), line=line)
-        if self.language == "swift" and callee.type == "prefix_expression":
-            return self._read(callee)
         return self._read(callee)
 
     def _without_not(self, read: Expression) -> Optional[Expression]:
@@ -1258,7 +1434,7 @@ class _ParsedFile(SourceFile):
                         node_text(c) in ("ref", "out") for c in item.children)):
                     value = kids[0]
             spread = C._is_spread(item) or node_text(item).startswith(("*", "...")) and self.language not in (
-                "c", "cpp", "go", "rust", "csharp") or node_text(item).endswith("...") \
+                "go", "rust", "csharp") or node_text(item).endswith("...") \
                 or self.language == "go" and any(node_text(c) == "..." for c in lists[0].children)
             if spread:
                 held = _kids(value)
@@ -1267,10 +1443,26 @@ class _ParsedFile(SourceFile):
         return out
 
 
+def _tail_settled(body: tuple) -> bool:
+    """Whether what a block's last statement gives is there when it is read,
+    in a language where that is what the function gives."""
+    last = body[-1] if body else Statement(NOTHING)
+    if last.kind == RETURN:
+        return all(_settled(v) for v in last.values)
+    if last.kind == REFUSE_IF:
+        return _tail_settled(last.body)
+    if last.kind == TRY:
+        return _tail_settled(last.body) and all(_tail_settled(h) for h in last.handlers)
+    return last.kind in (RAISE, NOTHING) or last.kind == BIND and _settled(last.value)
+
+
 def read_file(language: str, content: str) -> SourceFile:
     """A file ready to have its functions read. Raises :class:`Unread`."""
     if language == "python":
         return _PythonFile(content)
+    if language in _REWRITTEN:
+        raise Unread("functions in C and C++ are not read: a macro in a file this check is not given may change "
+                     "what any line of the function says")
     if not language:
         raise Unread("the file's language is not known")
     return _ParsedFile(language, content)

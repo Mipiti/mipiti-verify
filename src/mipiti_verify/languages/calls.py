@@ -134,8 +134,6 @@ class CallTable(NamedTuple):
     aliases: frozenset             # import-alias node types: (source field, alias field) below
     alias_fields: tuple
     constants: frozenset           # declaration node types that may bind a named constant
-    constant_modifiers: frozenset  # modifier tokens required for a constant (empty = none)
-    constant_any_value: bool       # every binding of the kind is a constant, whatever its value (HDL parameters)
     parameters: frozenset          # parameter list node types under a definition
     escapes: dict                  # callee leaf -> index of the argument that must be a literal
     variable_callee: frozenset     # callee node types that are a variable (a call through a value)
@@ -143,6 +141,7 @@ class CallTable(NamedTuple):
     computed: dict = {}            # node type -> field holding a member's name as a value (``v[n]``)
     folds: bool = False            # the language reads callee names in any case as one
     bare: frozenset = frozenset()  # names in ``escapes`` that look nothing up when given no argument
+    callbacks: dict = {}           # callee leaf -> places (from the end if negative) of a function it will call
 
 
 def _t(
@@ -154,9 +153,9 @@ def _t(
     declarations=(), declaration_fields=(("name", "value"), ("pattern", "value"), ("declarator", "value")),
     instantiations=(), literals=(), templates=(), substitutions=(),
     concatenations=(), concat_operators=("+",), aggregates=(), identifiers=(), imports=(), aliases=(),
-    alias_fields=(("name", "alias"), ("path", "alias")), constants=(), constant_modifiers=(),
-    constant_any_value=False, parameters=(), escapes=None, variable_callee=(), hdl=False,
-    computed=None, folds=False, bare=(),
+    alias_fields=(("name", "alias"), ("path", "alias")), constants=(),
+    parameters=(), escapes=None, variable_callee=(), hdl=False,
+    computed=None, folds=False, bare=(), callbacks=None,
 ) -> CallTable:
     return CallTable(
         frozenset(calls), tuple(callee_fields), frozenset(constructors), tuple(constructor_fields),
@@ -167,10 +166,27 @@ def _t(
         frozenset(templates), frozenset(substitutions), frozenset(concatenations),
         frozenset(concat_operators), frozenset(aggregates),
         frozenset(identifiers), frozenset(imports), frozenset(aliases),
-        tuple(alias_fields), frozenset(constants), frozenset(constant_modifiers), constant_any_value,
+        tuple(alias_fields), frozenset(constants),
         frozenset(parameters), dict(escapes or {}), frozenset(variable_callee), hdl,
-        dict(computed or {}), folds, frozenset(bare),
+        dict(computed or {}), folds, frozenset(bare), dict(callbacks or {}),
     )
+
+
+# PHP's own functions that call what they are given, by name or not.
+_PHP_CALLBACKS = {
+    "array_map": (0,), "array_filter": (1,), "array_walk": (1,), "array_walk_recursive": (1,), "array_reduce": (1,),
+    "array_find": (1,), "array_find_key": (1,), "array_any": (1,), "array_all": (1,), "usort": (1,), "uasort": (1,),
+    "uksort": (1,), "preg_replace_callback": (1,), "preg_replace_callback_array": (0,),
+    "mb_ereg_replace_callback": (1,), "iterator_apply": (1,), "register_shutdown_function": (0,),
+    "register_tick_function": (0,), "header_register_callback": (0,), "set_error_handler": (0,),
+    "set_exception_handler": (0,), "spl_autoload_register": (0,), "forward_static_call": (0,),
+    "forward_static_call_array": (0,), "fromcallable": (0,), "ob_start": (0,),
+    "array_udiff": (-1,), "array_udiff_assoc": (-1,), "array_diff_uassoc": (-1,), "array_diff_ukey": (-1,),
+    "array_uintersect": (-1,), "array_uintersect_assoc": (-1,), "array_intersect_uassoc": (-1,),
+    "array_intersect_ukey": (-1,), "array_udiff_uassoc": (-1, -2), "array_uintersect_uassoc": (-1, -2),
+    "curl_setopt": (2,), "sqlitecreatefunction": (1,), "createfunction": (1,), "createaggregate": (1, 2),
+    "session_set_save_handler": tuple(range(9)), "pcntl_signal": (1,), "xml_set_element_handler": (1, 2),
+    "xml_set_character_data_handler": (1,), "xml_set_default_handler": (1,), "stream_wrapper_register": (1,)}
 
 
 _JS_TABLE = _t(
@@ -189,7 +205,6 @@ _JS_TABLE = _t(
     imports=("import_statement",),
     aliases=("import_specifier", "namespace_import"),
     constants=("lexical_declaration",),
-    constant_modifiers=("const",),
     parameters=("formal_parameters",),
     escapes={"eval": 0, "Function": 0},
     computed={"subscript_expression": "index", "computed_property_name": ""},
@@ -248,7 +263,6 @@ _TS_TABLES: dict[str, CallTable] = {
         identifiers=("identifier", "type_identifier"),
         imports=("import_declaration",),
         constants=("field_declaration",),
-        constant_modifiers=("final",),
         parameters=("formal_parameters",),
         escapes={"forName": 0, "getMethod": 0, "getDeclaredMethod": 0, "loadClass": 0, "invoke": 0,
                  "getMethods": ANY_ARGUMENT, "getDeclaredMethods": ANY_ARGUMENT, "getField": 0,
@@ -273,7 +287,6 @@ _TS_TABLES: dict[str, CallTable] = {
         aliases=("import_header",),
         alias_fields=(),
         constants=("property_declaration",),
-        constant_modifiers=("const", "val"),
         parameters=("function_value_parameters",),
         escapes={"forName": 0, "getMethod": 0, "getDeclaredMethod": 0, "invoke": 0,
                  "getMethods": ANY_ARGUMENT, "getDeclaredMethods": ANY_ARGUMENT, "callBy": ANY_ARGUMENT,
@@ -290,7 +303,6 @@ _TS_TABLES: dict[str, CallTable] = {
         identifiers=("identifier", "field_identifier", "type_identifier"),
         imports=("preproc_include",),
         constants=("declaration", "preproc_def"),
-        constant_modifiers=("const",),
         parameters=("parameter_list",),
         escapes={"dlsym": 1},
     ),
@@ -307,7 +319,6 @@ _TS_TABLES: dict[str, CallTable] = {
         identifiers=("identifier", "field_identifier", "type_identifier", "namespace_identifier"),
         imports=("preproc_include", "using_declaration"),
         constants=("declaration", "preproc_def"),
-        constant_modifiers=("const", "constexpr"),
         parameters=("parameter_list",),
         escapes={"dlsym": 1},
     ),
@@ -330,7 +341,6 @@ _TS_TABLES: dict[str, CallTable] = {
         aliases=("using_directive",),
         alias_fields=(),
         constants=("field_declaration",),
-        constant_modifiers=("const", "readonly"),
         parameters=("parameter_list",),
         escapes={"GetType": 0, "Load": 0, "GetMethod": 0, "Invoke": 0, "GetMethods": ANY_ARGUMENT,
                  "GetMembers": ANY_ARGUMENT, "GetMember": 0, "GetRuntimeMethod": 0,
@@ -359,6 +369,7 @@ _TS_TABLES: dict[str, CallTable] = {
                  "public_instance_method": 0, "alias_method": 1},
         # ``request.method`` reads a value of that name.
         bare=("method", "send"),
+        callbacks={"try": (0,), "try!": (0,), "inject": (-1,), "reduce": (-1,)},
     ),
     "php": _t(
         calls=("function_call_expression", "member_call_expression", "scoped_call_expression",
@@ -388,6 +399,7 @@ _TS_TABLES: dict[str, CallTable] = {
                          "binary_expression", "array_creation_expression", "parenthesized_expression",
                          "encapsed_string", "dynamic_variable_name"),
         folds=True,
+        callbacks=_PHP_CALLBACKS,
     ),
     "swift": _t(
         calls=("call_expression",),
@@ -406,7 +418,6 @@ _TS_TABLES: dict[str, CallTable] = {
         identifiers=("simple_identifier", "type_identifier"),
         imports=("import_declaration",),
         constants=("property_declaration",),
-        constant_modifiers=("let",),
         parameters=("parameter",),
         escapes={"NSClassFromString": 0, "NSSelectorFromString": 0, "perform": 0},
     ),
@@ -427,7 +438,6 @@ _TS_TABLES: dict[str, CallTable] = {
                      "net_identifier", "hierarchical_variable_identifier", "hierarchical_net_identifier"),
         imports=("package_import_declaration", "package_import_item"),
         constants=("param_assignment", "specparam_assignment"),
-        constant_any_value=True,
         parameters=("tf_port_list", "tf_port_item"),
         escapes={"$system": 0, "$readmemh": 0, "$readmemb": 0, "$fopen": 0, "$sdf_annotate": 0},
         hdl=True,
@@ -451,7 +461,6 @@ _TS_TABLES: dict[str, CallTable] = {
         identifiers=("identifier", "simple_name", "selected_name"),
         imports=("use_clause", "library_clause", "context_clause"),
         constants=("constant_declaration",),
-        constant_any_value=True,
         parameters=("parameter_list", "interface_list"),
         escapes={},
         hdl=True,
@@ -1282,6 +1291,68 @@ def computed_members(root, table: CallTable) -> Iterator:
             yield node
 
 
+# A function written where it is handed over, whose body is read there.
+_WRITTEN_FUNCTIONS = frozenset({"anonymous_function", "anonymous_function_creation_expression", "arrow_function",
+                                "lambda", "null", "nil"})
+
+
+def _is_shown_text(node, table: CallTable) -> bool:
+    return (node.type in table.literals or node.type in table.templates) and not any(
+        n.type in table.substitutions for n in walk(node) if n.id != node.id)
+
+
+def _is_shown_function(node, table: CallTable) -> bool:
+    """Whether a function handed over is written there: its body, or its name
+    as one piece of text, which ``text_naming`` reads."""
+    node = _unwrap(node, table)
+    if node.type in _WRITTEN_FUNCTIONS or _is_shown_text(node, table):
+        return True
+    if node.type == "array_creation_expression":
+        held = named_children(node)
+        return bool(held) and _is_shown_text(_unwrap(named_children(held[-1])[-1], table), table)
+    # ``name(...)``: the function of that name, which the call itself shows.
+    return node.type in table.calls and any(n.type == "variadic_placeholder" for n in walk(node))
+
+
+def unseen_callback(node, leaf: str, table: CallTable) -> bool:
+    """Whether a call hands a function it will run to one of the language's
+    own, without showing which."""
+    if leaf == "to_proc" and table.callbacks:
+        given = field(node, "receiver")
+        # A function made from a name: which one is shown by a symbol, or by
+        # the call that made what is asked.
+        return given is not None and given.type != "simple_symbol" and not (
+            given.type in ("lambda", "call") and text(field(given, "method") or given).startswith(
+                ("lambda", "proc", "method", "->")))
+    places = table.callbacks.get(leaf.lower() if table.folds else leaf)
+    if places is None or any(c.type in ("block", "do_block") for c in node.children):
+        return False
+    args = arguments_of(node, table)
+    if any(a.spread for a in args):
+        return True
+    if any(a.name for a in args):
+        return not all(_is_shown_function(a.node, table) for a in args if "call" in a.name or not a.name)
+    held = [args[p] for p in places if -len(args) <= p < len(args)]
+    if leaf.lower() == "preg_replace_callback_array":
+        held = [e for a in held for e in named_children(a.node)] if all(
+            a.node.type == "array_creation_expression" for a in held) else held
+        return not all(_is_shown_function(named_children(e)[-1] if named_children(e) else e, table) for e in held)
+    return not all(_is_shown_function(a.node, table) for a in held)
+
+
+def functions_from_pieces(root, table: CallTable) -> Iterator:
+    """Every ``[object, name]`` whose name is text put together there: in PHP
+    a function anything may be handed and call."""
+    for node in walk(root) if "array_map" in table.callbacks else ():
+        held = named_children(node) if node.type == "array_creation_expression" else []
+        if len(held) != 2:
+            continue
+        last = _unwrap(named_children(held[1])[-1], table) if named_children(held[1]) else held[1]
+        if last.type in table.concatenations and any(text(c) == "." for c in last.children) \
+                or last.type in table.templates and not _is_shown_text(last, table):
+            yield node
+
+
 # Functions that store into the members of what they are given.
 _STORING = ("Object.assign", "Object.defineProperty", "Object.defineProperties", "Reflect.set")
 
@@ -1374,32 +1445,6 @@ def line_of(node) -> int:
 # ---------------------------------------------------------------------------
 # Constants and aliases
 # ---------------------------------------------------------------------------
-
-def _has_modifier(node, table: CallTable) -> bool:
-    """Whether a declaration carries one of the table's constant modifiers
-    (``const``, ``final``, ``let``...), read from the tokens of the node
-    and its declaration ancestors up to the statement."""
-    if not table.constant_modifiers:
-        return True
-    probe = node
-    for _ in range(4):
-        if probe is None:
-            break
-        for n in walk(probe):
-            if (not n.is_named or n.type in ("modifiers", "modifier", "property_modifier",
-                                             "type_qualifier", "binding_pattern_kind",
-                                             "value_binding_pattern")) \
-                    and text(n).strip() in table.constant_modifiers:
-                return True
-            if n.type in table.constant_modifiers:
-                return True
-        probe = probe.parent
-        if probe is not None and probe.type in ("class_body", "declaration_list", "block",
-                                                "statement_list", "program", "source_file",
-                                                "translation_unit", "compilation_unit"):
-            break
-    return False
-
 
 def _is_top_level(node) -> bool:
     """Whether a declaration sits at module, class or package scope rather
@@ -1544,10 +1589,15 @@ def binding_counts(root, table: CallTable) -> dict:
     return {name: len(places) for name, places in bound.items()}
 
 
-def constant_bindings(root, table: CallTable, classify) -> dict:
-    """``{name: Form}`` for every name bound once, at module / class /
-    package scope, to a literal (or, for an HDL parameter / constant, to
-    anything: a parameter is a compile-time value by construction)."""
+def nothing_known(_node) -> Optional[Form]:
+    """For :func:`classify_value`: no name stands for a value."""
+    return None
+
+
+def constant_bindings(root, table: CallTable) -> dict:
+    """``{name: Form}`` for every parameter or constant of a hardware
+    description bound once, whatever its value: it is a compile-time value by
+    construction. Every other language is read by ``languages.constants``."""
     counts = binding_counts(root, table)
     out: dict = {}
     for node in walk(root):
@@ -1556,25 +1606,9 @@ def constant_bindings(root, table: CallTable, classify) -> dict:
         found = declaration_of(node, table)
         if found is None:
             continue
-        name_node, value = found
-        name = leaf_name(name_node, table)
-        if not name or counts.get(name, 0) != 1 or not _is_top_level(node):
-            continue
-        if node.type == "preproc_def":
-            raw = text(value).strip()
-            if not (raw.startswith(('"', "'")) or raw.replace(".", "", 1).lstrip("-").isdigit()
-                    or raw.lower().startswith("0x")):
-                continue
-            out[name] = Form(FORM_NAMED_CONSTANT, f"'#define {name}' with a literal body", "")
-            continue
-        if not _has_modifier(node, table):
-            continue
-        if table.constant_any_value:
+        name = leaf_name(found[0], table)
+        if name and counts.get(name, 0) == 1 and _is_top_level(node):
             out[name] = Form(FORM_NAMED_CONSTANT, f"'{name}' is a declared parameter / constant", "")
-            continue
-        form = classify(_unwrap(value, table), {})
-        if form.form == FORM_LITERAL:
-            out[name] = Form(FORM_NAMED_CONSTANT, f"'{name}' is bound once to a literal", "")
     return out
 
 
@@ -1666,12 +1700,14 @@ def _is_member_reference(node, table: CallTable) -> bool:
 # Classifying a value
 # ---------------------------------------------------------------------------
 
-def classify_value(node, table: CallTable, constants: dict, boundary: dict) -> Form:
+def classify_value(node, table: CallTable, constants, boundary: dict) -> Form:
     """The static form of a value node.
 
-    ``boundary`` is ``{"type": T, "constructors": {...}, "bound": {name: T}}``
-    for a typed-boundary check (empty otherwise): a call to a declared
-    constructor, or a name bound once to one, is ``constructed:<T>``.
+    ``constants`` gives the form of the constant a name read at one place is,
+    or nothing. ``boundary`` is ``{"type": T, "constructors": {...}, "bound":
+    f}`` for a typed-boundary check (empty otherwise): a call to a declared
+    constructor, or a name ``f`` says can only hold what one made, is
+    ``constructed:<T>``.
     """
     node = _unwrap(node, table)
     if node is None:
@@ -1706,7 +1742,7 @@ def classify_value(node, table: CallTable, constants: dict, boundary: dict) -> F
     if boundary and (t in table.calls or t in table.constructors):
         callee = callee_of(node, table)
         leaf = leaf_name(callee, table)
-        path = path_name(callee, table)
+        path = called_path(node, callee, table)
         if leaf in boundary.get("constructors", set()) or path in boundary.get("constructors", set()):
             return Form(FORM_CONSTRUCTED, f"built through {path or leaf}", boundary.get("type", ""))
     if t in table.aggregates:
@@ -1721,10 +1757,11 @@ def classify_value(node, table: CallTable, constants: dict, boundary: dict) -> F
     return Form(FORM_VIOLATION, f"{t} expression", "")
 
 
-def _classify_identifier(node, table: CallTable, constants: dict, boundary: dict) -> Form:
+def _classify_identifier(node, table: CallTable, constants, boundary: dict) -> Form:
     name = leaf_name(node, table)
-    if name in constants:
-        return constants[name]
-    if boundary and name in boundary.get("bound", {}):
+    known = constants(node)
+    if known is not None:
+        return known
+    if boundary and boundary["bound"](node):
         return Form(FORM_CONSTRUCTED, f"'{name}' is bound once to a construction", boundary.get("type", ""))
     return Form(FORM_VIOLATION, f"identifier '{name}' is not a named constant", "")

@@ -6,7 +6,8 @@
 (* A function is a set of places and of steps between them. A step out of  *)
 (* a check is taken because the check passed on the declared value, or     *)
 (* because it refused. A step may also be out of a check of some other     *)
-(* value, or of no check at all. ``steps`` is what the code can do;        *)
+(* value, out of one that may not have answered yet (a promise nothing     *)
+(* waits for), or of no check at all. ``steps`` is what the code can do;   *)
 (* ``seen`` is what the reader found. The reader refuses a function        *)
 (* holding anything it cannot follow, so where it does not refuse it has   *)
 (* seen every step.                                                        *)
@@ -51,7 +52,7 @@ VARIABLES
 
 vars == <<steps, seen, open, verdict, at, checked>>
 
-Kinds == {"plain", "passed", "turned_down", "other_value"}
+Kinds == {"plain", "passed", "turned_down", "other_value", "unwaited"}
 Steps == [from : Places, to : Places, kind : Kinds]
 
 \* The model checker is given functions of at most three steps.
@@ -72,6 +73,7 @@ Unchecked(s) ==
     \/ s.kind = "plain"
     \/ s.kind = "turned_down" /\ Mutant # "refusal_ignored"
     \/ s.kind = "other_value" /\ Mutant # "any_value_counts"
+    \/ s.kind = "unwaited" /\ Mutant # "unwaited_counts"
 
 \* The ends the reader takes for a refusal.
 Taken == IF Mutant = "unread_is_stated" THEN Refusals \cup Unread ELSE Refusals \ Unread

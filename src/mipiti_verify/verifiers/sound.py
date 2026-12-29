@@ -82,6 +82,8 @@ from . import (
 from ..code_refs import SITE
 from ..file_access import digest_lines
 from ..languages import calls as C
+from ..languages import uses
+from ..languages.constants import Constants
 from ..languages.definitions import hash_of, language_of
 
 MODE_DEFAULT_DENY = "sink_default_deny"
@@ -309,12 +311,18 @@ _PLAIN_NAME = re2.compile(r"^[\w$#]+[!?]?$")
 # Languages that write a mark at a name that is no part of it.
 _MARK_BEFORE = frozenset({"php", "ruby"})
 _MARK_AFTER = frozenset({"rust"})
+# Languages where a value of a type is made with no call written: by declaring
+# it, by handing another value to a function that takes one, by returning one.
+_MADE_UNSEEN = frozenset({"c", "cpp"})
+_UNSEEN_CONSTRUCTION = "C++ may construct a value of this type where no call is written"
 
 
-def _unmatched_name(callee: str, languages: set) -> str:
-    """Why no call in a scope of ``languages`` could match a declared name,
-    or nothing. A name nothing matches would leave its calls unjudged."""
-    leaf = callee.rsplit(".", 1)[-1]
+def _unmatched_name(sink: SinkSpec, languages: set) -> str:
+    """Why no call in a scope of ``languages`` could match a declared sink,
+    or nothing. A sink nothing matches would leave its calls unjudged."""
+    if sink.kind == C.KIND_CONSTRUCTOR and languages & _MADE_UNSEEN:
+        return f"cannot be a constructor here: {_UNSEEN_CONSTRUCTION}; name a function that makes one"
+    leaf = sink.callee.rsplit(".", 1)[-1]
     if not _PLAIN_NAME.match(leaf):
         return "is not the name of a function, a class or a place"
     if leaf.startswith("$") and languages & _MARK_BEFORE:
@@ -617,6 +625,14 @@ def _py_is_literal(node) -> bool:
     return False
 
 
+def _py_is_fixed(node) -> bool:
+    """A literal nothing changes in place: a list, a set or a dictionary may
+    be added to by any code that holds it."""
+    if isinstance(node, ast.Tuple):
+        return all(_py_is_fixed(e) for e in node.elts)
+    return isinstance(node, (ast.Constant, ast.JoinedStr)) and _py_is_literal(node)
+
+
 _PY_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 
 
@@ -651,6 +667,7 @@ class _PythonBackend(_Places):
     def _index(self) -> None:
         """What every round over the scope asks of the file, read once."""
         self.nodes = list(ast.walk(self.tree))
+        self.elsewhere: set = set()     # names other files of the scope may change
         self.bindings = self._binding_counts()
         self.constants = self._constants()
         # (new name, the name it is bound to, whether other files may use it):
@@ -784,33 +801,42 @@ class _PythonBackend(_Places):
         return self.bindings.get(home, 0) == 1 and (
             home[0] is not self.tree or target.lineno > self.last_star_import)
 
-    def _scope_level(self, node) -> bool:
-        parent = self.parents.get(node)
-        while parent is not None:
-            if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                return False
-            if isinstance(parent, (ast.Module, ast.ClassDef)):
-                return True
-            parent = self.parents.get(parent)
-        return True
-
     def _constants(self) -> dict:
+        """The file's own names given once a value nothing changes in place."""
         out: dict = {}
-        for node in ast.walk(self.tree):
-            targets: list = []
-            value = None
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                targets, value = [node.targets[0]], node.value
-            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-                targets, value = [node.target], node.value
-            if not targets or value is None or not self._scope_level(node):
+        for node in self.tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target = node.targets[0]
+            elif isinstance(node, ast.AnnAssign):
+                target = node.target
+            else:
                 continue
-            name = targets[0].id
-            if not self._bound_once(targets[0]):
-                continue
-            if _py_is_literal(value):
-                out[self._home(targets[0])] = C.Form(C.FORM_NAMED_CONSTANT, f"'{name}' is bound once to a literal", "")
+            if isinstance(target, ast.Name) and node.value is not None and self._bound_once(target) \
+                    and _py_is_fixed(node.value) and self._is_kept(target.id):
+                out[self._home(target)] = C.Form(C.FORM_NAMED_CONSTANT, f"'{target.id}' is bound once to a literal", "")
         return out
+
+    def _is_kept(self, name: str) -> bool:
+        """Whether nothing in the file may give one of its own names another
+        value by a way that does not write it as a target."""
+        names = uses.Names(frozenset({name}), frozenset())
+        return not any(True for _ in uses.python_changes(self.tree, self.parents, names))
+
+    def changed_for_others(self) -> set:
+        """Names this file stores into another value by, which may be a file
+        of the scope: ``module.NAME = v``, ``setattr(module, "NAME", v)``."""
+        out: set = set()
+        for node in self.nodes:
+            if isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load):
+                out.add(node.attr)
+            elif isinstance(node, ast.Call) and _py_leaf(node.func) in ("setattr", "__setattr__", "patch", "delattr"):
+                out |= {a.value.rsplit(".", 1)[-1] for a in node.args
+                        if isinstance(a, ast.Constant) and isinstance(a.value, str)}
+        return out
+
+    def told_of_others(self, changed: set) -> None:
+        self.elsewhere = changed
+        self.constants = {home: form for home, form in self.constants.items() if home[1] not in changed}
 
     def aliases(self, leaves: set) -> dict:
         if FEATURE_ALIASES in self.features:
@@ -890,9 +916,21 @@ class _PythonBackend(_Places):
             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) \
                     and isinstance(node.value, ast.Call):
                 leaf, path = _py_leaf(node.value.func), _py_path(node.value.func)
-                if (leaf in ctors or path in ctors) and self._bound_once(node.targets[0]):
-                    bound[self._home(node.targets[0])] = True
+                target = node.targets[0]
+                # A class keeps its names to itself, and the file's own may be
+                # changed from outside a function.
+                whole = self.parents[node] is self.tree and self._is_kept(target.id) \
+                    and target.id not in self.elsewhere
+                if (leaf in ctors or path in ctors) and self._bound_once(target) and (
+                        whole or self._home(target)[0] is not self.tree and self._in_own_scope(node)):
+                    bound[self._home(target)] = True
         return bound
+
+    def _in_own_scope(self, node) -> bool:
+        """Whether a statement in a function is in no class inside it."""
+        while not isinstance(node, _PY_FUNCTIONS + (ast.ClassDef, ast.Module)):
+            node = self.parents[node]
+        return not isinstance(node, ast.ClassDef)
 
     def _arguments(self, call) -> list:
         args: list = []
@@ -1238,8 +1276,10 @@ class _TreeSitterBackend(_Places):
         self.root = root
         self.table = table
         self.features = features
-        self.constants = C.constant_bindings(root, table, lambda n, b: C.classify_value(n, table, {}, b))
-        self.counts = C.binding_counts(root, table)
+        # What a name read at one place can only be: a constant, or nothing.
+        self.kept = None if table.hdl else Constants(root, table, language)
+        parameters = C.constant_bindings(root, table) if table.hdl else {}
+        self.constants = self.kept.constant if self.kept else lambda n: parameters.get(C.leaf_name(n, table))
         self.renamings: Optional[list] = None
         self.lookups: dict = {}
 
@@ -1282,37 +1322,24 @@ class _TreeSitterBackend(_Places):
                 count += 1
         return count
 
-    def _bound_constructions(self, ctors: set) -> dict:
-        bound: dict = {}
-        t = self.table
-        for node in C.walk(self.root):
-            found = None
-            if node.type in t.declarations:
-                found = C.declaration_of(node, t)
-            elif node.type in t.assignments:
-                pair = C.assignment_of(node, t)
-                found = (pair[0], pair[1][0]) if pair and pair[1] else None
-            if found is None:
-                continue
-            name_node, value = found
-            value = C._unwrap(value, t)
-            if value.type in t.calls or value.type in t.constructors:
-                callee = C.callee_of(value, t)
-                leaf, path = C.leaf_name(callee, t), C.path_name(callee, t)
-                name = C.leaf_name(name_node, t)
-                if (leaf in ctors or path in ctors) and self.counts.get(name, 0) == 1:
-                    bound[name] = True
-        return bound
+    def changed_for_others(self) -> set:
+        return self.kept.changed_for_others() if self.kept else set()
+
+    def told_of_others(self, changed: set) -> None:
+        """Names the other files of the scope may give another value."""
+        if self.kept:
+            self.kept.elsewhere = changed
 
     def analyse(self, sinks: dict, boundary: dict) -> FileReport:
         t = self.table
         report = FileReport(self.rel, self.language, self.parser)
         boundary = dict(boundary)
+        leaves = {s.leaf for s in sinks.values()}
         if boundary:
-            boundary["bound"] = self._bound_constructions(boundary.get("constructors", set()))
+            made = boundary.get("constructors", set())
+            boundary["bound"] = lambda node: self.kept is not None and self.kept.construction(node, made, leaves)
         callee_ids: set = set()
         alias_sources: set = set()
-        leaves = {s.leaf for s in sinks.values()}
         for node in C.walk(self.root):
             nt = node.type
             if nt in t.calls or nt in t.constructors or nt in t.macros:
@@ -1403,7 +1430,7 @@ class _TreeSitterBackend(_Places):
                         for n in C.walk(value):
                             alias_sources.add(n.id)
         if FEATURE_ESCAPES not in self.features:
-            self._value_escapes(sinks, callee_ids, alias_sources, report)
+            self._value_escapes(sinks, boundary.get("constructors", set()), callee_ids, alias_sources, report)
         report.references = self.references(leaves)
         if boundary:
             report.constructor_references = self.references(
@@ -1431,6 +1458,9 @@ class _TreeSitterBackend(_Places):
                 args=[ArgRecord(0, "", True, C.FORM_VIOLATION, "call through a variable")]))
             return
         leaf = self.lookups.get(leaf, leaf)
+        if C.unseen_callback(node, leaf, t):
+            self._flag(report, node, leaf, "a function handed over to be called is not shown")
+            return
         index = t.escapes.get(leaf)
         if index is None and t.folds:
             index = t.escapes.get(leaf.lower())
@@ -1450,7 +1480,8 @@ class _TreeSitterBackend(_Places):
                 note=f"{path or leaf} with a non-literal argument ({form.reason})",
                 args=[ArgRecord(index, "", True, C.FORM_VIOLATION, form.reason)]))
 
-    def _value_escapes(self, sinks: dict, callee_ids: set, alias_sources: set, report: FileReport) -> None:
+    def _value_escapes(self, sinks: dict, made: set, callee_ids: set, alias_sources: set,
+                       report: FileReport) -> None:
         t = self.table
         for n in C.quoted_names(self.root, t, {s.leaf for s in sinks.values()}):
             self._flag(report, n, C.text(n).strip(), "the sink's name is written with marks around it")
@@ -1467,10 +1498,14 @@ class _TreeSitterBackend(_Places):
         if t.folds:
             leaves = {n.lower() for n in leaves}
         constructed = {s.leaf for s in sinks.values() if s.kind == C.KIND_CONSTRUCTOR}
+        types = {c.rsplit(".", 1)[-1] for c in made} | leaves if self.language in _MADE_UNSEEN else set()
         for n in C.walk(self.root):
             if n.type not in t.identifiers or any(c.is_named for c in n.children):
                 continue
             name = C.text(n).strip()
+            if n.type == "type_identifier" and name in types and n.id not in callee_ids:
+                self._flag(report, n, name, _UNSEEN_CONSTRUCTION)
+                continue
             if (name.lower() if t.folds else name) not in leaves or n.id in callee_ids or n.id in alias_sources:
                 continue
             if C.is_import_context(n, t):
@@ -1526,6 +1561,8 @@ class _TreeSitterBackend(_Places):
                 self._flag(report, n, "##", "a macro joins pieces into a name")
         for n in C.computed_members(self.root, t):
             self._flag(report, n, C.leaf_name(n, t), "a member is taken by a name computed when the code runs")
+        for n in C.functions_from_pieces(self.root, t):
+            self._flag(report, n, "[]", "a function is named by text put together when the code runs")
         for n in C.written_in_codes(self.root, t):
             self._flag(report, n, C.text(n), "a name is written with a letter's code")
 
@@ -1816,6 +1853,10 @@ class SinkEngine:
             backends.append(backend)
             facts["parser_by_file"][rel] = backend.parser
         facts["files"] = len(files)
+        changed = [backend.changed_for_others() for backend in backends]
+        for i, backend in enumerate(backends):
+            backend.told_of_others(set().union(*(
+                names for j, names in enumerate(changed) if j != i and backends[j].parser == backend.parser)))
 
         # Sinks: declared, declared wrappers, then discovered wrappers to a
         # fixed point across the scope; aliases are per file.
@@ -1826,7 +1867,7 @@ class SinkEngine:
             _add_sink(sinks, SinkSpec(w, C.KIND_CALL, None, declared=True, origin="declared_wrapper"))
         languages = {language for _rel, language, _content in files}
         problem = "; ".join(f"'{s.callee}' {why}" for s in sinks.values()
-                            for why in [_unmatched_name(s.callee, languages)] if why)
+                            for why in [_unmatched_name(s, languages)] if why)
         if problem:
             return EngineReport(False, _within_details_bound(f"{spec.mode} FAIL: {problem}"),
                                 facts, evidence_hash, [], [problem], spec)

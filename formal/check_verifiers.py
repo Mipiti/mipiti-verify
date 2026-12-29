@@ -164,7 +164,16 @@ _CONFIG_SHA512 = hashlib.sha512(_PROJECT_FILES["config.json"].encode("utf-8")).h
 
 # Functions for ``function_gated``, each run by ``_gate_holds_running``.
 _GATES = '''\
-from rules import act, check, norm
+from rules import act, allowed, later, norm
+
+def check(v):
+    if not allowed(v):
+        raise PermissionError(v)
+
+def promised(cfg):
+    v = norm(cfg.cert)
+    later(v)
+    return act(v)
 
 def right(cfg):
     v = norm(cfg.cert)
@@ -251,20 +260,26 @@ def _gate_holds_running(content: str, params: dict) -> bool:
         passed_on: list = []
         early: list = []
 
-        def check(value):
-            if not passes:
-                raise PermissionError
+        def allowed(value):
+            passed_on.extend([value] if passes else [])
+            return passes
+
+        async def later(value):
             passed_on.append(value)
+
+        def promise(value):     # made, and never waited for
+            later(value).close()
 
         def act(value):
             early.extend([] if "N:cert" in passed_on else ["acted"])
             return value
 
-        env: dict = {"check": check, "act": act, "norm": lambda value: "N:" + value}
+        env: dict = {"allowed": allowed, "later": promise, "act": act, "norm": lambda value: "N:" + value}
         # The checker's own programs, above, given these in place of the import.
         exec(content.split("\n", 1)[1], env)  # noqa: S102
         function = env.get(params["function"])
-        if function is None or params["check"] != "check" or params["source"] != ["norm", "cfg.cert"]:
+        if function is None or params["check"] not in ("check", "later") \
+                or params["source"] != ["norm", "cfg.cert"]:
             return False
         stated = params.get("on_refusal")
         refusal = [] if stated is None else [None if stated == "nothing" else stated.strip('"')]
@@ -829,6 +844,7 @@ def _test_inputs() -> List[Tuple[str, str, dict]]:
         *[(f"function_gated: {name}, stating {stated}", "function_gated", _gate(name, on_refusal=stated))
           for name in ("answers", "hands_over", "right")
           for stated in ('"denied, retry"', '"denied,retry"', "nothing", 'cfg.table["kept"]')],
+        ("function_gated: a check nothing waits for", "function_gated", _gate("promised", check="later")),
         ("function_gated: another check", "function_gated", _gate("right", check="audit")),
         ("function_gated: another source", "function_gated", _gate("right", source=["cfg.cert"])),
         ("function_gated: no property", "function_gated", _gate("right", property="")),
