@@ -23,7 +23,30 @@ def _judge(tmp_path, files: dict, made=(), **sink):
         params["safe_forms"] = ["literal", "named_constant", "literal_concat"]
     report = run_engine(params, tmp_path, MODE_TYPED_BOUNDARY if made else MODE_DEFAULT_DENY)
     assert "unparsed" not in report.details and "unreadable" not in report.details, report.details
+    ext = sorted(files)[0].rsplit(".", 1)[-1]
+    if not report.passed and not made and not sink and ext in BESIDE:
+        # A scope with no use of the sink is refused whatever it holds. Beside
+        # one harmless use, only what the files hold is left to refuse it.
+        (tmp_path / f"zz.{ext}").write_text(BESIDE[ext], encoding="utf-8")
+        params["scope"].append(f"zz.{ext}")
+        assert not run_engine(params, tmp_path, MODE_DEFAULT_DENY).passed, "refused only for having no use of the sink"
     return report
+
+
+#: Per language, a file whose one use of the sink is harmless.
+BESIDE = {
+    "py": "def zz():\n    db.execute('a')\n", "js": "function zz() { db.execute('a'); }\n",
+    "ts": "function zz() { db.execute('a'); }\n", "go": "package p\n\nfunc zz() { db.execute(\"a\") }\n",
+    "rs": "fn zz() { db.execute(\"a\"); }\n", "java": "class Zz { void zz() { db.execute(\"a\"); } }\n",
+    "cs": "class Zz { void zz() { db.execute(\"a\"); } }\n", "kt": "fun zz() { db.execute(\"a\") }\n",
+    "swift": "func zz() { db.execute(\"a\") }\n", "rb": "def zz\n  db.execute('a')\nend\n",
+    "php": "<?php\nfunction zz() { $db->execute('a'); }\n", "c": "void zz() { execute(\"a\"); }\n",
+    "cpp": "void zz() { execute(\"a\"); }\n"}
+
+
+@pytest.mark.parametrize("ext", sorted(BESIDE))
+def test_the_use_beside_is_harmless(tmp_path, ext):
+    assert _judge(tmp_path, {f"a.{ext}": BESIDE[ext]}).passed
 
 
 #: Per language: a whole file with ``@D`` where the constant is declared,
@@ -216,6 +239,20 @@ def test_the_same_name_of_something_else_is_no_constant(tmp_path, ext, use):
 ])
 def test_a_word_of_the_language_given_another_meaning_is_no_literal(tmp_path, files):
     assert not _judge(tmp_path, files).passed
+
+
+@pytest.mark.parametrize("ext, before, value", [
+    ("js", "", "undefined"), ("go", "package p\n", "nil"), ("rb", "", "'a' + 'b'"),
+    ("swift", "", "\"a\" + \"b\""), ("kt", "", "\"a\" + \"b\"")])
+def test_a_place_written_to_is_judged_by_the_same_words(tmp_path, ext, before, value):
+    whole = {"js": "function f() { el.html = @; }\n", "rb": "def f\n  el.html = @\nend\n",
+             "kt": "fun f() { el.html = @ }\n"}.get(ext, "func f() { el.html = @ }\n").replace("@", value)
+    anew = {"js": "function g(undefined) { }\n", "go": "var nil = x\n", "kt": "import q.plus\n",
+            "rb": "class String\n  def +(o)\n    x\n  end\nend\n",
+            "swift": "func + (a: String, b: String) -> String { return x }\n"}[ext]
+    place = {"callee": "el.html", "kind": "assign"}
+    assert _judge(tmp_path, {f"a.{ext}": before + whole}, **place).passed
+    assert not _judge(tmp_path, {f"a.{ext}": before + anew + whole}, **place).passed
 
 
 @pytest.mark.parametrize("files", [

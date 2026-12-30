@@ -1489,6 +1489,9 @@ class _TreeSitterBackend(_Places):
             # In a hardware description every occurrence of a name is a read
             # of the thing it names; there is no value to pass on.
             return
+        # Whatever kind the sinks are, what is handed to them is read by these.
+        for n in uses.meanings_changed(self.root, self.language, t):
+            self._flag(report, n, "", "a word or an operator of the language is given another meaning")
         stored = {s.leaf for s in sinks.values() if s.kind == C.KIND_ASSIGN}
         for n, note in C.stores_by_name(self.root, t, stored) if stored else ():
             self._flag(report, n, C.leaf_name(n, t), note)
@@ -1563,8 +1566,6 @@ class _TreeSitterBackend(_Places):
             self._flag(report, n, C.leaf_name(n, t), "a member is taken by a name computed when the code runs")
         for n in C.functions_from_pieces(self.root, t):
             self._flag(report, n, "[]", "a function is named by text put together when the code runs")
-        for n in uses.meanings_changed(self.root, self.language, t):
-            self._flag(report, n, "", "a word or an operator of the language is given another meaning")
         for n in C.written_in_codes(self.root, t):
             self._flag(report, n, C.text(n), "a name is written with a letter's code")
 
