@@ -19,7 +19,8 @@ record gives. Nothing here trusts the strength the platform served: a package
 whose stated strength its edges do not give is internally inconsistent.
 
 The rules are kept equal to the platform's by a table of cases the platform's
-composition produced (``tests/fixtures/strength_cases.json``).
+composition produced (``tests/fixtures/strength_cases.json``, and
+``strength_function_cases.json`` for evidence about one function).
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ TIER_ORDER = {TIER_NONE: 0, TIER_CLAIMED: 1, TIER_WITNESSED: 2, TIER_SOUND: 3,
 PRESENCE = "presence"
 UNDER_APPROXIMATING_SCAN = "under_approximating_scan"
 EXISTENTIAL_WITNESS = "existential_witness"
+FUNCTION_INVARIANT = "function_invariant"
 SOUND_OVER_APPROXIMATION = "sound_over_approximation"
 BY_CONSTRUCTION = "by_construction"
 OPERATOR_CLAIM = "operator_claim"
@@ -59,11 +61,14 @@ def _enumeration_stands(edge: dict) -> bool:
     return total > listed >= 0
 
 
-def _sound_guard(edge: dict) -> bool:
+def _decided(edge: dict) -> bool:
     return bool(edge.get("passes_now")) and edge.get("tier2") == PASS \
         and edge.get("origin") in ("declared", "structural") \
-        and edge.get("scope_covers") is True and bool(edge.get("run_attested")) \
-        and _enumeration_stands(edge)
+        and bool(edge.get("run_attested")) and _enumeration_stands(edge)
+
+
+def _sound_guard(edge: dict) -> bool:
+    return _decided(edge) and edge.get("scope_covers") is True
 
 
 def class_tier(edge: dict) -> str:
@@ -92,6 +97,8 @@ def class_tier(edge: dict) -> str:
                 and (edge.get("statement_provenance") or "") in SIGNED_PROVENANCE:
             return TIER_WITNESSED
         return TIER_CLAIMED
+    if cls == FUNCTION_INVARIANT:
+        return TIER_WITNESSED if _decided(edge) else TIER_NONE
     if cls == SOUND_OVER_APPROXIMATION:
         return TIER_SOUND if _sound_guard(edge) else TIER_NONE
     if cls == BY_CONSTRUCTION:

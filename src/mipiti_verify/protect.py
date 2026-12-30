@@ -54,7 +54,7 @@ _ASSERTION = frozenset({"type", "params", "description", "repo", "covers", "appr
 CHECK_TYPES = frozenset({
     "class_exists", "config_key_exists", "config_value_matches", "decorator_present",
     "dependency_exists", "dependency_version", "env_var_referenced", "error_handled",
-    "file_exists", "file_hash", "function_calls", "function_exists", "http_header_set",
+    "file_exists", "file_hash", "function_calls", "function_exists", "function_gated", "http_header_set",
     "import_present", "middleware_registered", "module_exists", "module_instantiated",
     "no_plaintext_secret", "parameter_defined", "parameter_validated", "pattern_absent",
     "pattern_matches", "port_exists", "register_reset", "signal_exists", "sink_default_deny",

@@ -172,12 +172,15 @@ jobs:
       - name: Install parsers for the definition locators
         # The formal checkers over definition location (formal/check_adapters.py,
         # A2/A5 parser arms) and the type checker's catalogue properties need the
-        # optional parser pack and the assertion catalogue; both hash-pinned via
-        # requirements-all.lock / requirements-dev.lock.
+        # optional parser binding and the assertion catalogue; both hash-pinned
+        # via requirements-all.lock / requirements-dev.lock.
         run: pip install --require-hashes -r requirements-all.lock
 
       - name: Install package and dev extras
         run: pip install --no-deps -e . && pip install --require-hashes -r requirements-dev.lock
+
+      - name: Install the grammars languages/parsers.json names, by hash
+        run: mipiti-verify parsers install && mipiti-verify parsers check
 
       # The HDL toolchains, and only those. Every other language a source
       # mutation checks is checked with the tool that also runs that
@@ -216,6 +219,14 @@ jobs:
         env:
           MIPITI_TEST_REQUIRE_TOOLCHAINS: "iverilog vvp verilator ghdl go cc javac"
         run: python -m pytest -v --ignore=tests/test_spec_invariants.py
+
+      - name: The action image reads every language with the network off
+        # The image as the release builds it, holding every parser a run
+        # loads. Run as the action runs it, with no network at all.
+        if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.docs_only != 'true' }}
+        run: |
+          docker build --quiet --tag mipiti-verify:pr .
+          docker run --rm --network none --entrypoint mipiti-verify mipiti-verify:pr parsers check
 
       - name: Log in to GHCR
         if: ${{ needs.detect-changes.result != 'success' || needs.detect-changes.outputs.docs_only != 'true' }}
@@ -440,6 +451,75 @@ jobs:
             sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' OneMachineKey.cfg > mk_check.cfg
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> mk_check.cfg
             expect_violation mk_check.cfg OneMachineKey.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: ParserLoad (OnlyPinnedOpened, OnlyPinnedLoaded, RunsFetchNothing, AbsenceIsSaid) ---"
+          tlc -config ParserLoad.cfg ParserLoad.tla
+          for pair in archive_unchecked:OnlyPinnedOpened file_unchecked:OnlyPinnedLoaded \
+                      run_fetches:RunsFetchNothing absence_unsaid:AbsenceIsSaid \
+                      none:WitLoaded none:WitSaid none:WitInstalled; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' ParserLoad.cfg > pl_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> pl_check.cfg
+            expect_violation pl_check.cfg ParserLoad.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: GateRead (OnlyChecked) ---"
+          tlc -config GateRead.cfg GateRead.tla
+          for pair in refusal_ignored:OnlyChecked acts_first:OnlyChecked any_value_counts:OnlyChecked \
+                      stops_early:OnlyChecked unread_accepted:OnlyChecked unread_is_stated:OnlyChecked \
+                      unwaited_counts:OnlyChecked none:WitGiven none:WitActed none:WitTurnedDown none:WitRefused; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' GateRead.cfg > gr_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> gr_check.cfg
+            expect_violation gr_check.cfg GateRead.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: KeptNames (OnlyDeclared) ---"
+          tlc -config KeptNames.cfg KeptNames.tla
+          for pair in unknown_is_read:OnlyDeclared declared_twice:OnlyDeclared stores_ignored:OnlyDeclared \
+                      nearer_unasked:OnlyDeclared none:WitRead none:WitRefused; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' KeptNames.cfg > kn_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> kn_check.cfg
+            expect_violation kn_check.cfg KeptNames.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: SinkCalls (NoneReaches, SomethingJudged) ---"
+          tlc -config SinkCalls.cfg SinkCalls.tla
+          for pair in excused_unfollowed:NoneReaches renamed_unfollowed:NoneReaches \
+                      hidden_unflagged:NoneReaches parameter_unflagged:NoneReaches \
+                      place_compared:NoneReaches none_is_enough:SomethingJudged \
+                      stops_early:NoneReaches none:WitFollowed none:WitFailed none:WitUnderWay; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' SinkCalls.cfg > sc_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> sc_check.cfg
+            expect_violation sc_check.cfg SinkCalls.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: SourceText (NoneUnseen) ---"
+          tlc -config SourceText.cfg SourceText.tla
+          for pair in odd_read:NoneUnseen left_out_read:NoneUnseen none:WitFound none:WitHidden none:WitRefused; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' SourceText.cfg > st_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> st_check.cfg
+            expect_violation st_check.cfg SourceText.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: HardwareNames (NoneGiven, EachJudged) ---"
+          tlc -config HardwareNames.cfg HardwareNames.tla
+          tlc -config HardwareNames_two.cfg HardwareNames.tla
+          for pair in pieces_unchecked:NoneGiven unread_ignored:NoneGiven copy_of_any:NoneGiven \
+                      one_setting:NoneGiven none_is_enough:EachJudged none:WitFailed none:WitElsewhere \
+                      two:WitCopied; do
+            m=${pair%%:*}; p=${pair##*:}; from=HardwareNames.cfg
+            if [ "$m" = two ]; then m=none; from=HardwareNames_two.cfg; fi
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' "$from" > hn_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> hn_check.cfg
+            expect_violation hn_check.cfg HardwareNames.tla "$p" "$m" || exit 1
+          done
+          echo "--- TLC: ExceptionPlace (OnlyRead, MovedPasses) ---"
+          tlc -config ExceptionPlace.cfg ExceptionPlace.tla
+          for pair in by_line:OnlyRead by_line:MovedPasses by_callee:OnlyRead takes_all:OnlyRead \
+                      none:WitMoved none:WitTwice none:WitFailed; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' ExceptionPlace.cfg > ep_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> ep_check.cfg
+            expect_violation ep_check.cfg ExceptionPlace.tla "$p" "$m" || exit 1
           done
         working-directory: formal
 

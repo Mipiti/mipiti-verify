@@ -157,6 +157,17 @@ def safe_read_file(project_root: Path, file_param: str, max_size: int = 2 * 1024
     Returns file content as string, or None if file not found.
     Raises PathTraversalError if the path escapes the project root.
     """
+    path = _readable(project_root, file_param, max_size)
+    return path.read_text(encoding="utf-8", errors="replace") if path is not None else None
+
+
+def safe_read_bytes(project_root: Path, file_param: str, max_size: int = 2 * 1024 * 1024) -> bytes | None:
+    """``safe_read_file`` for a reader to which each byte matters."""
+    path = _readable(project_root, file_param, max_size)
+    return path.read_bytes() if path is not None else None
+
+
+def _readable(project_root: Path, file_param: str, max_size: int) -> Path | None:
     resolved = safe_resolve_path(project_root, file_param)
     if not resolved.is_file():
         return None
@@ -167,7 +178,7 @@ def safe_read_file(project_root: Path, file_param: str, max_size: int = 2 * 1024
     size = resolved.stat().st_size
     if size > max_size:
         raise PathTraversalError(f"File too large ({size} bytes, max {max_size}): {file_param}")
-    return resolved.read_text(encoding="utf-8", errors="replace")
+    return resolved
 
 
 # Bounds on a scope enumeration. A check that must read EVERY file a scope
@@ -182,8 +193,41 @@ SCOPE_MAX_FILE_SIZE = 2 * 1024 * 1024
 # closed over the whole scope. Without a bound on the total, a scope well
 # inside both other caps exhausts the machine and the job dies with no
 # verdict at all -- the one outcome a check that must refuse rather than
-# sample cannot produce.
-SCOPE_MAX_TOTAL_SIZE = 16 * 1024 * 1024
+# sample cannot produce. A run holds about 40 times the size of the Python it
+# reads, so this bound keeps it under 1.5 GB.
+SCOPE_MAX_TOTAL_SIZE = 32 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class ScopeLimit:
+    """One bound on a scope, which whoever runs the check may set for the
+    machine it runs on, by its option or its environment variable. Nothing an
+    assertion or the server says is read as one, and each stands on its own.
+    A scope past a bound is refused, so no setting makes a pass cover less
+    than the scope."""
+
+    option: str
+    env: str
+    default: int    # in units
+    unit: int       # what one of them counts: a file, or the bytes of a MiB
+
+    def value(self) -> int:
+        given = os.environ.get(self.env, "").strip()
+        if not given:
+            return self.default * self.unit
+        if not (given.isascii() and given.isdigit() and int(given) > 0):
+            raise ValueError(f"{self.env} must be a whole number, 1 or more")
+        return int(given) * self.unit
+
+
+_MIB = 1024 * 1024
+LIMIT_FILES = ScopeLimit("--scope-max-files", "MIPITI_SCOPE_MAX_FILES", SCOPE_MAX_FILES, 1)
+LIMIT_FILE_SIZE = ScopeLimit(
+    "--scope-max-file-mib", "MIPITI_SCOPE_MAX_FILE_MIB", SCOPE_MAX_FILE_SIZE // _MIB, _MIB)
+LIMIT_TOTAL_SIZE = ScopeLimit(
+    "--scope-max-total-mib", "MIPITI_SCOPE_MAX_TOTAL_MIB", SCOPE_MAX_TOTAL_SIZE // _MIB, _MIB)
+SCOPE_LIMITS = (LIMIT_FILES, LIMIT_FILE_SIZE, LIMIT_TOTAL_SIZE)
+
 
 _GLOB_CHARS = ("*", "?", "[")
 
@@ -283,9 +327,9 @@ def resolve_scope_files(
     project_root: Path,
     entries: list,
     *,
-    max_files: int = SCOPE_MAX_FILES,
-    max_size: int = SCOPE_MAX_FILE_SIZE,
-    max_total_size: int = SCOPE_MAX_TOTAL_SIZE,
+    max_files: int | None = None,
+    max_size: int | None = None,
+    max_total_size: int | None = None,
 ) -> list[Path]:
     """Every regular file inside ``project_root`` that a list of scope
     entries names, sorted and de-duplicated, each safe to read.
@@ -314,6 +358,9 @@ def resolve_scope_files(
     """
     from ..file_access import listed, vcs_view
 
+    max_files = LIMIT_FILES.value() if max_files is None else max_files
+    max_size = LIMIT_FILE_SIZE.value() if max_size is None else max_size
+    max_total_size = LIMIT_TOTAL_SIZE.value() if max_total_size is None else max_total_size
     root = project_root.resolve()
     view = vcs_view(root)
     out: dict[Path, None] = {}
@@ -356,19 +403,22 @@ def resolve_scope_files(
             if size > max_size:
                 raise ValueError(
                     f"File in scope too large to read: {resolved.relative_to(root).as_posix()} "
-                    f"(> {max_size} bytes); narrow the scope"
+                    f"(> {max_size} bytes); narrow the scope, or raise "
+                    f"{LIMIT_FILE_SIZE.option} where the check is run"
                 )
             if resolved not in out:
                 total += size
             out[resolved] = None
             if len(out) > max_files:
                 raise ValueError(
-                    f"Scope names more than {max_files} files; narrow it"
+                    f"Scope names more than {max_files} files; narrow it, or raise "
+                    f"{LIMIT_FILES.option} where the check is run"
                 )
             if total > max_total_size:
                 raise ValueError(
                     f"Scope names more than {max_total_size} bytes of source "
-                    f"({len(out)} file(s) so far); narrow it"
+                    f"({len(out)} file(s) so far); narrow it, or raise "
+                    f"{LIMIT_TOTAL_SIZE.option} where the check is run"
                 )
     return sorted(out)
 
@@ -518,6 +568,9 @@ _ALL_LOADED = False
 # ``existential_witness``       a signed statement that a named execution ran
 #                               and passed at this commit. It proves the path
 #                               it drove, nothing about any other path.
+# ``function_invariant``        every way through one named function was read
+#                               and the stated order holds on all of them, for
+#                               any caller; nothing about any other function.
 # ``sound_over_approximation``  every site in a declared scope that could
 #                               violate the property was enumerated and each
 #                               is a declared safe form or a reviewed
@@ -535,6 +588,7 @@ _ALL_LOADED = False
 SOUNDNESS_PRESENCE = "presence"
 SOUNDNESS_SCAN = "under_approximating_scan"
 SOUNDNESS_WITNESS = "existential_witness"
+SOUNDNESS_FUNCTION = "function_invariant"
 SOUNDNESS_OVER_APPROXIMATION = "sound_over_approximation"
 SOUNDNESS_BY_CONSTRUCTION = "by_construction"
 
@@ -542,6 +596,7 @@ _FALLBACK_EVIDENCE_CLASSES: tuple[str, ...] = (
     SOUNDNESS_PRESENCE,
     SOUNDNESS_SCAN,
     SOUNDNESS_WITNESS,
+    SOUNDNESS_FUNCTION,
     SOUNDNESS_OVER_APPROXIMATION,
     SOUNDNESS_BY_CONSTRUCTION,
 )
@@ -658,5 +713,5 @@ def _load_all() -> None:
     global _ALL_LOADED
     if _ALL_LOADED:
         return
-    from . import file_based, code_structure, config, dependencies, tests, semantic, rtl, sound  # noqa: F401
+    from . import file_based, code_structure, config, dependencies, tests, semantic, rtl, sound, gate  # noqa: F401
     _ALL_LOADED = True

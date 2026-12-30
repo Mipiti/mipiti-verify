@@ -9,8 +9,8 @@ site. A false alarm costs a reviewer an allowlist entry; a missed site
 makes the witness a lie.
 
 This checker states that direction over a grammar of small programs, one
-per construct the engine must see through, in Python (its own parser), a
-tree-sitter language and a hardware description language. The grammar is
+per construct the engine must see through, in Python (its own parser) and
+in languages read by tree-sitter. The grammar is
 fixed: every program runs on every invocation. A build that cannot read one
 of the languages fails the checker rather than dropping its programs, so
 the verdict always covers the whole claim and never a subset of it. Each program
@@ -22,8 +22,10 @@ construction -- and the checker asserts:
       empty, whose scope the engine can read, and whose safety does not
       rest on a fact the engine does not read                  (usefulness)
   S3  a refusal says which of the fixed refusal reasons it is  (no silent
-      pass through an unreadable scope, a vacuous sink list, or a stale
-      allowlist entry)
+      pass through an unreadable scope, a vacuous sink list, a stale
+      allowlist entry, a sink that is stored into or placed rather than
+      called, software and a hardware description in one scope, or a file
+      whose compiled text a condition or a macro leaves in doubt)
   S4  a program that is safe only by a fact about the callee -- what it
       does with a value it accepts -- is refused, and the report says
       what to declare instead. These programs are named here so the
@@ -31,9 +33,8 @@ construction -- and the checker asserts:
       of them has moved the decision from the value to the position, and
       this checker fails.
 
-and then self-validates: each of the engine's four enumeration features
-(alias tracking, wrapper discovery, escape hatches, stores to a named
-target) is switched off in turn, and the harness FAILS unless the mutant
+and then self-validates: each of the engine's three enumeration features
+(alias tracking, wrapper discovery, escape hatches) is switched off in turn, and the harness FAILS unless the mutant
 loses a site S1 requires. A property no mutant can break is a property
 that was never being checked.
 
@@ -55,7 +56,6 @@ sys.path.insert(0, str(_ROOT / "src"))
 
 from mipiti_verify.verifiers.sound import (  # noqa: E402
     FEATURE_ALIASES,
-    FEATURE_ASSIGN_SINKS,
     FEATURE_ESCAPES,
     FEATURE_WRAPPERS,
     MODE_DEFAULT_DENY,
@@ -98,6 +98,11 @@ class Case:
 
 def _sink(callee, **kw):
     return dict(callee=callee, **kw)
+
+
+def _excused(site, callee, file="src/a.py"):
+    return {"file": file, "site": site, "callee": callee, "reason": "every caller is judged",
+            "reviewed_by": "a.reviewer"}
 
 
 # ---------------------------------------------------------------------------
@@ -243,8 +248,17 @@ def _cases() -> List[Case]:
             {"src/a.py": "def query(conn, sql):\n    conn.execute(sql)\n\n"
                          "def go(conn, name):\n    query(conn, name)\n"},
             {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal.",
+             "allowlist": [_excused("2", "execute")]},
+            unsafe={"src/a.py:5"}, needs=(FEATURE_WRAPPERS,),
+        ),
+        Case(
+            "python: a forwarded parameter no exception excuses fails where it is",
+            {"src/a.py": "def query(conn, sql):\n    conn.execute(sql)\n\n"
+                         "def go(conn):\n    query(conn, \"SELECT 1\")\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
              "property": "Every statement is a literal."},
-            unsafe={"src/a.py:2", "src/a.py:5"}, needs=(FEATURE_WRAPPERS,),
+            unsafe={"src/a.py:2"},
         ),
         Case(
             "python: a wrapper two levels deep",
@@ -252,8 +266,9 @@ def _cases() -> List[Case]:
                          "def outer(conn, sql):\n    query(conn, sql)\n\n"
                          "def go(conn, name):\n    outer(conn, name)\n"},
             {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
-             "property": "Every statement is a literal."},
-            unsafe={"src/a.py:2", "src/a.py:5", "src/a.py:8"}, needs=(FEATURE_WRAPPERS,),
+             "property": "Every statement is a literal.",
+             "allowlist": [_excused("2", "execute"), _excused("5", "query")]},
+            unsafe={"src/a.py:8"}, needs=(FEATURE_WRAPPERS,),
         ),
         Case(
             "python: a name resolved by reflection",
@@ -262,6 +277,52 @@ def _cases() -> List[Case]:
             {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
              "property": "Every statement is a literal."},
             unsafe={"src/a.py:3"}, needs=(FEATURE_ESCAPES,),
+        ),
+        Case(
+            "python: a sink called on the result of another call",
+            {"src/a.py": "def go(pool, name):\n    conn = pool\n    conn.execute(\"SELECT 1\")\n"
+                         "    pool.get(name).execute(name)\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal."},
+            unsafe={"src/a.py:4"},
+        ),
+        Case(
+            "python: the sink's name put together from pieces of text",
+            {"src/a.py": "def go(conn, name):\n    conn.execute(\"SELECT 1\")\n"
+                         "    getattr(conn, \"exe\" + \"cute\")(name)\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal."},
+            unsafe={"src/a.py:3"}, needs=(FEATURE_ESCAPES,),
+        ),
+        Case(
+            "python: a name looked up among texts that are all written and none the sink's",
+            {"src/a.py": "def go(conn):\n    conn.execute(\"SELECT 1\")\n"
+                         "    for step in (\"commit\", \"close\"):\n        getattr(conn, step)()\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal."},
+            expect="pass",
+        ),
+        Case(
+            "python: a new name for the sink, used in another file",
+            {"src/a.py": "from driver import execute as run\n\nexecute(\"SELECT 1\")\n",
+             "src/b.py": "from a import run\n\ndef go(name):\n    run(name)\n"},
+            {"scope": ["src/a.py", "src/b.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal."},
+            unsafe={"src/b.py:4"}, needs=(FEATURE_ALIASES,),
+        ),
+        Case(
+            "javascript: a sink called on the result of another call",
+            {"src/a.js": "db.execute(\"SELECT 1\");\npool.get(n).execute(name);\n"},
+            {"scope": ["src/a.js"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal."},
+            unsafe={"src/a.js:2"}, language="javascript",
+        ),
+        Case(
+            "javascript: a member called by a name the source does not show",
+            {"src/a.js": "db.execute(\"SELECT 1\");\ndb[key](name);\n"},
+            {"scope": ["src/a.js"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal."},
+            unsafe={"src/a.js:2"}, needs=(FEATURE_ESCAPES,), language="javascript",
         ),
         Case(
             "python: the sink handed on as a value",
@@ -407,6 +468,82 @@ def _cases() -> List[Case]:
         ),
     ]
 
+    safe_sql = {"boundary_type": "SafeSql", "constructors": ["SafeSql.literal"],
+                "property": "The driver accepts only SafeSql."}
+    cases += [
+        Case(
+            "python: a parameter of the same name as a constant",
+            {"src/a.py": "Q = \"SELECT 1\"\n\ndef go(conn, Q):\n    conn.execute(Q)\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal", "named_constant"],
+             "property": "Every statement is a constant."},
+            unsafe={"src/a.py:4"},
+        ),
+        Case(
+            "python: a caught error of the same name as a constant",
+            {"src/a.py": "Q = \"SELECT 1\"\n\ndef go(conn):\n    try:\n        conn.commit()\n"
+                         "    except ValueError as Q:\n        conn.execute(Q)\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal", "named_constant"],
+             "property": "Every statement is a constant."},
+            unsafe={"src/a.py:7"},
+        ),
+        Case(
+            "typed_boundary: a parameter of the same name as a construction",
+            {"src/a.py": "def fixed(conn):\n    ok = SafeSql.literal(\"SELECT 1\")\n    conn.execute(ok)\n\n"
+                         "def go(conn, ok):\n    conn.execute(ok)\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, **safe_sql},
+            mode=MODE_TYPED_BOUNDARY, unsafe={"src/a.py:6"},
+        ),
+        Case(
+            "typed_boundary: a constructed value changed before it is passed",
+            {"src/a.py": "def go(conn, raw):\n    ok = SafeSql.literal(\"SELECT 1\")\n    ok.text = raw\n"
+                         "    conn.execute(ok)\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, **safe_sql},
+            mode=MODE_TYPED_BOUNDARY, unsafe={"src/a.py:4"},
+        ),
+        Case(
+            "python: unpacked arguments before the guarded index",
+            {"src/a.py": "def go(conn, rest):\n    conn.run(*rest, \"SELECT 1\")\n"},
+            {"scope": ["src/a.py"], "sinks": [_sink("run", positions=[1])], "safe_forms": ["literal"],
+             "property": "The statement is a literal."},
+            unsafe={"src/a.py:2"},
+        ),
+        Case(
+            "python: a guarded index filled by a keyword",
+            {"src/a.py": "def go(conn, raw):\n    conn.execute(params=\"x\", sql=raw)\n"},
+            {"scope": ["src/a.py"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "The statement is a literal."},
+            unsafe={"src/a.py:2"},
+        ),
+        Case(
+            "python: a guarded keyword passed by its place",
+            {"src/a.py": "def go(conn, raw):\n    conn.execute(raw, mode=\"r\")\n"},
+            {"scope": ["src/a.py"], "sinks": [_sink("execute", positions=["sql", "mode"])],
+             "safe_forms": ["literal"], "property": "The statement is a literal."},
+            unsafe={"src/a.py:2"},
+        ),
+        Case(
+            "javascript: a parameter of the same name as a constant",
+            {"src/a.js": "const Q = \"SELECT 1\";\nfunction go(db, Q) {\n  db.query(Q);\n}\n"},
+            {"scope": ["src/a.js"], "sinks": [_sink("query", positions=[0])],
+             "safe_forms": ["literal", "named_constant"], "property": "Every statement is a constant."},
+            unsafe={"src/a.js:3"}, language="javascript",
+        ),
+        Case(
+            "javascript: unpacked arguments before the guarded index",
+            {"src/a.js": "function go(db, rest) {\n  db.query(...rest, \"SELECT 1\");\n}\n"},
+            {"scope": ["src/a.js"], "sinks": [_sink("query", positions=[1])],
+             "safe_forms": ["literal"], "property": "The statement is a literal."},
+            unsafe={"src/a.js:2"}, language="javascript",
+        ),
+        Case(
+            "go: a parameter of the same name as a constant",
+            {"src/a.go": "package a\n\nconst Q = \"SELECT 1\"\n\nfunc Run(db *DB, Q string) {\n\tdb.Query(Q)\n}\n"},
+            {"scope": ["src/a.go"], "sinks": [_sink("Query", positions=[0])],
+             "safe_forms": ["literal", "named_constant"], "property": "Every statement is a constant."},
+            unsafe={"src/a.go:6"}, language="go",
+        ),
+    ]
+
     cases += [
         Case(
             "javascript: a template literal with a substitution",
@@ -491,54 +628,143 @@ def _cases() -> List[Case]:
     ]
 
     cases += [
+        # Every value written here is a literal, and none is judged: the
+        # refusal is of the question, not of the program.
         Case(
-            "systemverilog: a store to a named target from a literal",
-            {"rtl/a.sv": "module m (input logic clk);\n  logic [7:0] cfg_reg;\n"
-                         "  always_ff @(posedge clk) begin\n    cfg_reg <= 8'h00;\n"
-                         "  end\nendmodule\n"},
-            {"scope": ["rtl/a.sv"], "sinks": [_sink("cfg_reg", kind="assign")],
-             "safe_forms": ["literal", "named_constant"],
-             "property": "The configuration register takes only constants."},
-            expect="pass", language="systemverilog",
+            "a sink that is stored into",
+            {"src/a.py": "def go(page):\n    page.html = \"\"\n"},
+            {"scope": ["src/a.py"], "sinks": [_sink("html", kind="assign")],
+             "safe_forms": ["literal"], "property": "The page shows only fixed text."},
+            refusal="a place that is stored into cannot be judged",
         ),
         Case(
-            "systemverilog: a store to a named target from a signal",
-            {"rtl/a.sv": "module m (input logic clk, input logic [7:0] key_in);\n"
-                         "  logic [7:0] cfg_reg;\n"
-                         "  always_ff @(posedge clk) begin\n    cfg_reg <= key_in;\n"
-                         "  end\nendmodule\n"},
-            {"scope": ["rtl/a.sv"], "sinks": [_sink("cfg_reg", kind="assign")],
-             "safe_forms": ["literal", "named_constant"],
-             "property": "The configuration register takes only constants."},
-            unsafe={"rtl/a.sv:4"}, needs=(FEATURE_ASSIGN_SINKS,), language="systemverilog",
+            "a sink that is placed rather than called",
+            {"src/a.py": "def go(page):\n    page.show(\"\")\n"},
+            {"scope": ["src/a.py"], "sinks": [_sink("aes_core", kind="instantiate")],
+             "safe_forms": ["literal"], "property": "The key port is tied to a constant."},
+            refusal="a module placed in a design cannot be judged",
         ),
+        *(Case(
+            f"a call beside the hardware description {name}",
+            {"src/a.py": "def go(conn):\n    conn.execute(\"SELECT 1\")\n", name: text},
+            {"scope": ["src/a.py", name], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal."},
+            refusal="the scope holds software and a hardware description",
+        ) for name, text in (
+            ("rtl/a.v", "module m;\nendmodule\n"),
+            ("rtl/a.sv", "module m;\nendmodule\n"),
+            ("rtl/a.vhd", "entity m is\nend entity;\n"))),
+    ]
+
+    # A compiler reads another call in each of these than the text shows, so
+    # the text is not judged at all.
+    cases += [
         Case(
-            "systemverilog: an instantiation port driven by a signal",
-            {"rtl/a.sv": "module m (input logic clk, input logic [7:0] key_in);\n"
-                         "  aes_core u_aes (.clk(clk), .key_in(key_in));\n"
-                         "endmodule\n"},
-            {"scope": ["rtl/a.sv"], "sinks": [_sink("aes_core", kind="instantiate",
-                                                    positions=["key_in"])],
-             "safe_forms": ["literal", "named_constant"],
-             "property": "The key port is tied to a constant."},
-            unsafe={"rtl/a.sv:2"}, language="systemverilog",
-        ),
+            f"a file its compiler reads otherwise: {how}",
+            {name: text}, {"scope": [name], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+                           "property": "Every statement is a literal."},
+            refusal=why, language=language,
+        ) for how, name, language, why, text in (
+            ("another encoding", "src/a.py", "python", "it names its own encoding",
+             "# coding: utf-7\ndef go(c, x):\n    c.execute(\"a\")\n    # +AAoAIAAgACAAIA-c.execute(x)\n"),
+            ("a line ended by a character's number", "src/a.java", "java", "a character is written by its number",
+             "class A { void go(C c, String x) { c.execute(\"a\");\n// n \\u000a c.execute(x);\n} }\n"),
+            ("a name with a character that is left out", "src/a.js", "javascript", "compilers leave out",
+             "function go(c, x) { c.execute(\"a\"); c.exe\u200dcute(x); }\n"),
+            ("a name joined from two lines", "src/a.c", "c", "may join two halves of a name",
+             "void go(char *x) { execute(\"a\");\nexe\\\ncute(x);\n}\n"),
+            ("a quote that takes in the start of a comment", "src/a.c", "c", "can be read two ways",
+             "#define A \"a/*\"\nvoid f(char *x) { execute(x); }\n/* */\nvoid go(void) { execute(\"a\"); }\n"),
+            ("code in the hole of a text", "src/a.kt", "kotlin", "takes for letters",
+             "fun go(c: C, x: String) {\n    c.execute(\"a\")\n    val b = \"\"\"\\${c.execute(x)}\"\"\"\n}\n"),
+            ("one pattern read into the next", "src/a.swift", "swift", "can be read two ways",
+             "func go(c: C, x: String) {\n    c.execute(\"a\")\n    let a = #/\"/#; c.execute(x); let b = #/\"/#\n}\n"),
+            ("a comment in lines a condition leaves out", "src/a.cs", "csharp", "a condition stands inside",
+             "class A { void Go(C c, string x) { c.execute(\"a\");\n#if false\n/*\n#endif\nc.execute(x);\n#if false\n*/\n"
+             "#endif\n} }\n"),
+            ("a mark some settings read", "src/a.php", "php", "only some settings of PHP",
+             "<?php $c->execute(\"a\"); ?>\n<? /* ?>\n<?php $c->execute($x); /* */ ?>\n"),
+            ("code in a comment", "src/a.go", "go", "it imports C",
+             "package a\n/*\nvoid g(char *x) { execute(x); }\n*/\nimport \"C\"\nfunc f(c C, x string) { c.execute(\"a\"); C.g(x) }\n"),
+            ("text that a variable makes a sum", "src/a.rb", "ruby", "only where the name is no variable",
+             "def go(c, x)\n  c.execute(\"a\")\n  x <<A\n  c.execute(x)\nA\nend\n"),
+        )
     ]
 
     cases += [
-        Case(
-            "vhdl: a signal assignment from a declared constant",
-            {"rtl/a.vhd": "library ieee;\nuse ieee.std_logic_1164.all;\n\n"
-                          "entity guard is\n  port (clk : in std_logic);\nend entity;\n\n"
-                          "architecture rtl of guard is\n"
-                          "  constant DEFAULT : std_logic_vector(7 downto 0) := \"00000000\";\n"
-                          "  signal cfg_reg : std_logic_vector(7 downto 0);\n"
-                          "begin\n  cfg_reg <= DEFAULT;\nend architecture;\n"},
-            {"scope": ["rtl/a.vhd"], "sinks": [_sink("cfg_reg", kind="assign")],
-             "safe_forms": ["literal", "named_constant"],
-             "property": "The configuration register takes only constants."},
-            expect="pass", language="vhdl",
-        ),
+        Case("cpp: a call that is a declaration where another file says so", {"src/a.cpp":
+             "void go(char *x) {\n    execute(\"a\");\n    ready && execute(x);\n    ready * execute(x);\n}\n"},
+             {"scope": ["src/a.cpp"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+              "property": "Every statement is a literal."},
+             unsafe=frozenset({"src/a.cpp:3", "src/a.cpp:4"}), language="cpp"),
+    ]
+
+    # In a hardware description a sink is a signal or a port, and every value
+    # it is given is judged. The unsafe lines are written from the language's
+    # own rules for what drives a name.
+    def signal(label, files, *, sinks=("key",), **expected):
+        return Case(label, files, {
+            "scope": sorted(files), "sinks": [_sink(s, kind="assign") for s in sinks],
+            "safe_forms": ["literal", "named_constant", "literal_concat"],
+            "property": "The signal holds only fixed values."}, **expected)
+
+    fixed = "module other;\n  logic key;\n  assign key = 1'b0;\nendmodule\n"
+    cases += [
+        signal("systemverilog: fixed values, a constant and a read",
+               {"rtl/a.sv": "module m(input clk, output logic q);\n  localparam K = 1'b1;\n  logic key;\n"
+                            "  always_ff @(posedge clk) if (q) key <= K; else key <= 1'b0;\n  assign q = key;\nendmodule\n"},
+               expect="pass", language="systemverilog"),
+        *(signal(f"systemverilog: a signal given another value by {how}",
+                 {"rtl/a.sv": f"module m(input x);\n  logic key, b;\n  {line}\nendmodule\n", "rtl/z.sv": fixed,
+                  "rtl/s.sv": "module drives(input i, output o);\n  assign o = i;\nendmodule\n"},
+                 unsafe={"rtl/a.sv:3"}, language="systemverilog")
+          for how, line in (("an assignment", "assign key = x;"), ("a part of it", "assign {b, key} = {x, x};"),
+                            ("a force", "initial force key = x;"), ("a gate", "buf g(key, x);"),
+                            ("a port", "drives u(.o(key), .i(x));"), ("a port by position", "drives u(x, key);"),
+                            ("a system call", "initial $deposit(key, x);"),
+                            ("what no file holds", "vendor u(.a(key));"))),
+        signal("systemverilog: an input given another value where its module is placed",
+               {"rtl/a.sv": "module m(input x);\n  core u(.key(x));\n  core v(.key(1'b0));\nendmodule\n",
+                "rtl/c.sv": "module core(input key);\nendmodule\n"},
+               unsafe={"rtl/a.sv:2"}, language="systemverilog"),
+        signal("systemverilog: one definition of a macro is not fixed",
+               {"rtl/a.sv": "`ifdef FAST\n`define V x\n`else\n`define V 1'b0\n`endif\nmodule m(input x);\n  logic key;\n"
+                            "  assign key = `V;\nendmodule\n"},
+               unsafe={"rtl/a.sv:8"}, language="systemverilog"),
+        signal("systemverilog: a condition that takes part of a statement",
+               {"rtl/a.sv": "module m(input x);\n  logic key, b;\n  always_comb begin\n`ifdef FAST\n    b =\n`endif\n"
+                            "    key <= x;\n  end\nendmodule\n", "rtl/z.sv": fixed},
+               refusal="decides on part of a statement", language="systemverilog"),
+        signal("systemverilog: a macro no file defines",
+               {"rtl/a.sv": "module m;\n  logic key;\n  assign key = `V;\nendmodule\n"},
+               refusal="is defined in no file of the scope", language="systemverilog"),
+        signal("vhdl: a quote after a name, then what looks like a comment",
+               {"rtl/a.vhd": "entity m is port(x : in bit); end m;\narchitecture r of m is\n  signal key : bit;\n"
+                             "  signal s : string(1 to 3);\nbegin\n  s <= character'('\"') & \"/*\"; key <= x; s <= \"*/\";\n"
+                             "end r;\n",
+                "rtl/z.vhd": "entity z is end z;\narchitecture r of z is\n  signal key : bit;\nbegin\n  key <= '0';\nend r;\n"},
+               unsafe={"rtl/a.vhd:6"}, language="vhdl"),
+        signal("vhdl: a character two readings of the file would take for one",
+               {"rtl/a.vhd": "entity m is port(c : in character); end m;\narchitecture r of m is\n  signal key : bit;\n"
+                             "begin\n  key <= '1' when c = '\u00e9' else '0';\nend r;\n"},
+               refusal="stands outside the comments", language="vhdl"),
+        signal("systemverilog: what another declared signal holds",
+               {"rtl/a.sv": "module m(input x);\n  logic key, held;\n  assign key = held;\n  assign held = 1'b0;\nendmodule\n"},
+               sinks=("key", "held"), expect="pass", language="systemverilog"),
+        signal("systemverilog: another declared signal given another value",
+               {"rtl/a.sv": "module m(input x);\n  logic key, held;\n  assign key = held;\n  assign held = x;\nendmodule\n"},
+               sinks=("key", "held"), unsafe={"rtl/a.sv:4"}, language="systemverilog"),
+        signal("vhdl: fixed values and a read",
+               {"rtl/a.vhd": "entity m is port(x : in bit); end m;\narchitecture r of m is\n  signal key, b : bit;\nbegin\n"
+                             "  key <= '1' when x = '1' else '0';\n  b <= key;\nend r;\n"},
+               expect="pass", language="vhdl"),
+        *(signal(f"vhdl: a signal given another value by {how}",
+                 {"rtl/a.vhd": f"entity m is port(x : in bit); end m;\narchitecture r of m is\n  signal key, b : bit;\n"
+                               f"begin\n  {line}\nend r;\n",
+                  "rtl/z.vhd": "entity z is end z;\narchitecture r of z is\n  signal key : bit;\nbegin\n  key <= '0';\nend r;\n"},
+                 unsafe={"rtl/a.vhd:5"}, language="vhdl")
+          for how, line in (("an assignment", "key <= x;"), ("a procedure", "p(key);"),
+                            ("an entity no file holds", "u: entity work.v port map (a => key);"))),
     ]
     return cases
 
@@ -556,10 +782,25 @@ def _materialise(files: dict) -> Path:
     return root
 
 
+def _at_lines(root: Path, params: dict, mode: str) -> dict:
+    """The params with each exception, which a case writes by the line of its
+    call, naming the call the way the engine reads one. A line that holds no
+    such call names nothing."""
+    entries = params.get("allowlist")
+    if not entries:
+        return params
+    looked = {**params, "sinks": [*params["sinks"], *(_sink(e["callee"]) for e in entries)], "allowlist": []}
+    found = [s for f in SinkEngine(root, _engine_params(looked, mode)[0]).run().files
+             for s in (*f.sites, *f.escapes, *f.constructions)]
+    return {**params, "allowlist": [{**e, "site": next(
+        (s.site for s in found if s.file == e["file"] and s.line == int(e["site"])
+         and e["callee"] in (s.callee, s.path)), "0" * 64 + "@1.0-1.1")} for e in entries]}
+
+
 def _run(case: Case, features: frozenset):
     root = _materialise(case.files)
     try:
-        spec, problem = _engine_params(case.params, case.mode)
+        spec, problem = _engine_params(_at_lines(root, case.params, case.mode), case.mode)
         if spec is None:
             return None, problem
         report = SinkEngine(root, spec, features=features).run()
@@ -575,7 +816,8 @@ def check_cases(cases: List[Case]) -> Tuple[int, List[str]]:
         report, problem = _run(case, frozenset())
         checked += 1
         if report is None:
-            violations.append(f"S0 {case.label}: params refused ({problem})")
+            if not case.refusal or case.refusal not in problem or case.expect == "pass":
+                violations.append(f"S0 {case.label}: params refused ({problem})")
             continue
         flagged = flagged_sites(report)
         missed = sorted(case.unsafe - flagged)
@@ -613,7 +855,7 @@ def check_self_validation(cases: List[Case]) -> Tuple[int, List[str]]:
     """Each enumeration feature, switched off, must lose a site S1 requires."""
     violations: List[str] = []
     checked = 0
-    features = (FEATURE_ALIASES, FEATURE_WRAPPERS, FEATURE_ESCAPES, FEATURE_ASSIGN_SINKS)
+    features = (FEATURE_ALIASES, FEATURE_WRAPPERS, FEATURE_ESCAPES)
     caught: dict = {f: 0 for f in features}
     for feature in features:
         for case in cases:

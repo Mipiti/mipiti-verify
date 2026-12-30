@@ -388,7 +388,7 @@ class _parser_off:
 
         from mipiti_verify.languages import definitions as D
 
-        self._patch = patch.dict("sys.modules", {"tree_sitter_language_pack": None})
+        self._patch = patch.dict("sys.modules", {"tree_sitter": None})
         self._patch.__enter__()
         D._get_parser.cache_clear()
         return self
@@ -437,7 +437,7 @@ class TestHdlMutation:
 
         with _parser_off() if parser == "keyword scanner" else _parser_on():
             if parser == "tree-sitter" and not D.tree_sitter_available("verilog"):
-                pytest.skip("tree-sitter-language-pack is not installed")
+                pytest.skip("the parsers are not installed")
             out_v = mutate_verilog(NONANSI_V, parse_mechanism("n.v::module:guard"))
             out_sv = mutate_verilog(NONANSI_V, parse_mechanism("n.sv::guard"))
         assert out_v == self.NONANSI_STUB.format(driver="always @*")
@@ -456,7 +456,7 @@ class TestHdlMutation:
 
         with _parser_off() if parser == "keyword scanner" else _parser_on():
             if parser == "tree-sitter" and not D.tree_sitter_available("verilog"):
-                pytest.skip("tree-sitter-language-pack is not installed")
+                pytest.skip("the parsers are not installed")
             undeclared = "module m(a, y);\n  input a;\n  assign y = a;\nendmodule\n"
             with pytest.raises(DisableError, match="names y in its header without a port declaration"):
                 mutate_verilog(undeclared, parse_mechanism("m.v::m"))

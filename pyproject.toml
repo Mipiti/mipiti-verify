@@ -54,9 +54,11 @@ openai = ["openai>=1"]
 anthropic = ["anthropic>=0.40"]
 # Parser-exact definition location for languages other than Python (JS/TS,
 # Go, Rust, Java, Kotlin, C/C++, C#, Ruby, PHP, Swift, Verilog/SystemVerilog,
-# VHDL). Without it every language still resolves through the block
-# fallbacks; the attestation records which strategy isolated each span.
-ast = ["tree-sitter-language-pack>=0.7"]
+# VHDL). The grammars themselves are files languages/parsers.json names by
+# hash, installed with `mipiti-verify parsers install`. Without them every
+# language still resolves through the block fallbacks; the attestation
+# records which strategy isolated each span.
+ast = ["tree-sitter>=0.25", "zstandard>=0.23"]
 # Signing with the workspace's post-quantum companion held in a key service
 # (--workspace-pq-signing-key; mipiti_verify.pq_key_services): AWS KMS
 # (awskms:, ML-DSA keys need a recent boto3) and Google Cloud KMS through

@@ -20,7 +20,7 @@ from .test_code_privacy import Judge, _ci, _git, _protected, _rows, repo, server
 pytestmark = pytest.mark.usefixtures("real_checkout")
 
 _load_all()
-FOLDER, STEM, HELD, HASH, SITE = "zqacquisition", "zqdeal", "zqheld", "ab" * 32, "771904"
+FOLDER, STEM, HELD, HASH, SITE = "zqacquisition", "zqdeal", "zqheld", "ab" * 32, "cd" * 32 + "@7.1-9.4"
 FILE_PATH = f"src/{FOLDER}/{STEM}.py"
 
 

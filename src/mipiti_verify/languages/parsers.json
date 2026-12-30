@@ -1,0 +1,521 @@
+{
+ "version": "1.16.2",
+ "platforms": {
+  "linux-aarch64": {
+   "archive": "https://github.com/xberg-io/tree-sitter-language-pack/releases/download/v1.16.2/parsers-linux-aarch64.tar.zst",
+   "sha256": "2e1f4dc17f74a879a11a80b03939efd360d2784a0c9cd1224a0042d0ec2b47b4",
+   "files": {
+    "c": {
+     "file": "libtree_sitter_c.so",
+     "symbol": "tree_sitter_c",
+     "sha256": "a0bcf25445b4a34f03dc817665577eb602f525c274130eee57756b3c7de4121d"
+    },
+    "cpp": {
+     "file": "libtree_sitter_cpp.so",
+     "symbol": "tree_sitter_cpp",
+     "sha256": "dc564b41c7880e3956716e7f3ec9d97ab95a4c85f001772fae246011b7ebc112"
+    },
+    "csharp": {
+     "file": "libtree_sitter_c_sharp.so",
+     "symbol": "tree_sitter_c_sharp",
+     "sha256": "ce1f6a0e889ddbf8ba9a7cde23369321ad068011b94e6772d1ce35f4f9cf48b9"
+    },
+    "go": {
+     "file": "libtree_sitter_go.so",
+     "symbol": "tree_sitter_go",
+     "sha256": "7c307aabc0441549d6e84be416da88e56f5e4259834b4537010b037756c6fff7"
+    },
+    "java": {
+     "file": "libtree_sitter_java.so",
+     "symbol": "tree_sitter_java",
+     "sha256": "4d7e4cf14fe076f7c7712257b99e7a1c4ee814dcf800002af18b8c77085e7121"
+    },
+    "javascript": {
+     "file": "libtree_sitter_javascript.so",
+     "symbol": "tree_sitter_javascript",
+     "sha256": "7ee7c55dca0139d94812746886c083583905922dacfc5fd601d40cc8e436940b"
+    },
+    "kotlin": {
+     "file": "libtree_sitter_kotlin.so",
+     "symbol": "tree_sitter_kotlin",
+     "sha256": "c9d4b6e4694dc849b1e97218acfa969ece44cc6e121a3e979e6c7d16436e5bb2"
+    },
+    "php": {
+     "file": "libtree_sitter_php.so",
+     "symbol": "tree_sitter_php",
+     "sha256": "3e796e53b8972298f6a7c841e339a1ed9770e5b04d7d73b61ae11a6e754fb646"
+    },
+    "ruby": {
+     "file": "libtree_sitter_ruby.so",
+     "symbol": "tree_sitter_ruby",
+     "sha256": "11b7c59b9ef5fc6586f148a057cd8c87a4a789983fa6676514572c315e5dddd0"
+    },
+    "rust": {
+     "file": "libtree_sitter_rust.so",
+     "symbol": "tree_sitter_rust",
+     "sha256": "1403fd22cc78bb547d70e3e6fdcef66261cdcd97af0f4b2ce30828d15760a7ff"
+    },
+    "swift": {
+     "file": "libtree_sitter_swift.so",
+     "symbol": "tree_sitter_swift",
+     "sha256": "83c41d81e22a4a8aef2eabba49d99788c8afa8f63414b4c9003d845b7ccd7385"
+    },
+    "systemverilog": {
+     "file": "libtree_sitter_systemverilog.so",
+     "symbol": "tree_sitter_systemverilog",
+     "sha256": "8aa1cb9dbe07ace149e0d84d75a09fc36c8abe36ce81864adb0dfe1ce29d6b7d"
+    },
+    "tsx": {
+     "file": "libtree_sitter_tsx.so",
+     "symbol": "tree_sitter_tsx",
+     "sha256": "806df33564c91283dcf5e23f221de1dcd657b149d5169e704f916b63e30ffe6e"
+    },
+    "typescript": {
+     "file": "libtree_sitter_typescript.so",
+     "symbol": "tree_sitter_typescript",
+     "sha256": "21cbdb38125353805a01cce72e8e5dfbff06934c20eb6a9d9208fb08047a51c7"
+    },
+    "verilog": {
+     "file": "libtree_sitter_verilog.so",
+     "symbol": "tree_sitter_verilog",
+     "sha256": "ecb5766bd96cfb2ce847404cc0ff7fa110030476ae07051e202df9f617c85a8b"
+    },
+    "vhdl": {
+     "file": "libtree_sitter_vhdl.so",
+     "symbol": "tree_sitter_vhdl",
+     "sha256": "0fbfc0865cc03912aa522e445e7787b9730e86a39e6df55977474bc8f86bc8f5"
+    }
+   }
+  },
+  "linux-x86_64": {
+   "archive": "https://github.com/xberg-io/tree-sitter-language-pack/releases/download/v1.16.2/parsers-linux-x86_64.tar.zst",
+   "sha256": "83cffd0256355a98c4e6a9b90565687bcef5a8b14dda39cc278ceaa035ab357a",
+   "files": {
+    "c": {
+     "file": "libtree_sitter_c.so",
+     "symbol": "tree_sitter_c",
+     "sha256": "03be54bfe63944b3462d08b0e2069ffc339046fdcfe3fcb304108df284a8a528"
+    },
+    "cpp": {
+     "file": "libtree_sitter_cpp.so",
+     "symbol": "tree_sitter_cpp",
+     "sha256": "511f4cb6afc4189da88c23eb2fc684a7297f05842627d8dfbc84f718173e6385"
+    },
+    "csharp": {
+     "file": "libtree_sitter_c_sharp.so",
+     "symbol": "tree_sitter_c_sharp",
+     "sha256": "5ecdbbf378a90dc53eec4cfd2d3b3ab923b1328908f3b47826f720d625fdf168"
+    },
+    "go": {
+     "file": "libtree_sitter_go.so",
+     "symbol": "tree_sitter_go",
+     "sha256": "582e52d3b1803642b641db038b6c40f467c27244f8cfeda93e8e953b27a6e87c"
+    },
+    "java": {
+     "file": "libtree_sitter_java.so",
+     "symbol": "tree_sitter_java",
+     "sha256": "38d7debeacab7eb5be73fff12cff9c14ce4162baaa80e165ac9d18076874e380"
+    },
+    "javascript": {
+     "file": "libtree_sitter_javascript.so",
+     "symbol": "tree_sitter_javascript",
+     "sha256": "c636e7aca772dfcafaef6fbdfbf194dc0fa63607fd1588a2081dbdaf33294038"
+    },
+    "kotlin": {
+     "file": "libtree_sitter_kotlin.so",
+     "symbol": "tree_sitter_kotlin",
+     "sha256": "40abf2de70b5b67912e204c65d5d2b3e5135865d2f234db1f221d0c46162a4c1"
+    },
+    "php": {
+     "file": "libtree_sitter_php.so",
+     "symbol": "tree_sitter_php",
+     "sha256": "52f6e0b973eae844ef22dcf436714f81209c9a46aa22166d2026747e7351c8f6"
+    },
+    "ruby": {
+     "file": "libtree_sitter_ruby.so",
+     "symbol": "tree_sitter_ruby",
+     "sha256": "24bd94ea9bc6baef8290dbe828bd42d5b5ddbbcf0829e6a5ad4e1af594168b82"
+    },
+    "rust": {
+     "file": "libtree_sitter_rust.so",
+     "symbol": "tree_sitter_rust",
+     "sha256": "fe0ef376e1927c8a77002e84b54ee21a88f42d33058e16e4b9fe3565969825bf"
+    },
+    "swift": {
+     "file": "libtree_sitter_swift.so",
+     "symbol": "tree_sitter_swift",
+     "sha256": "c5818cd02e391c1638d2e295cf2ff7dd0d68070704ee974ae8bb5eaccb6f1943"
+    },
+    "systemverilog": {
+     "file": "libtree_sitter_systemverilog.so",
+     "symbol": "tree_sitter_systemverilog",
+     "sha256": "7fe8cd86fb17e8289136c40f9102c262d9a894c4f48f609cee7e95f5ac7893fa"
+    },
+    "tsx": {
+     "file": "libtree_sitter_tsx.so",
+     "symbol": "tree_sitter_tsx",
+     "sha256": "ef44143187f5804cabe5031f2c00d6eefa11862c9caa41e467f2cb4c9ba3ca3e"
+    },
+    "typescript": {
+     "file": "libtree_sitter_typescript.so",
+     "symbol": "tree_sitter_typescript",
+     "sha256": "5afc27fbe28f53e72a43911085f7fd9c10820dd284bd2dc755b19589e1dcba6a"
+    },
+    "verilog": {
+     "file": "libtree_sitter_verilog.so",
+     "symbol": "tree_sitter_verilog",
+     "sha256": "185798904d23f98f1e2ed40c7be3b603b8d26a7875695d57c6e6e7d5df18dc06"
+    },
+    "vhdl": {
+     "file": "libtree_sitter_vhdl.so",
+     "symbol": "tree_sitter_vhdl",
+     "sha256": "7c00fec7a1543c07fab03de700798f0beba9e7089a17e2b41bba630f12bfc00e"
+    }
+   }
+  },
+  "macos-arm64": {
+   "archive": "https://github.com/xberg-io/tree-sitter-language-pack/releases/download/v1.16.2/parsers-macos-arm64.tar.zst",
+   "sha256": "6b49d958913d413a7acb5b2ca602d4c7ec4bceed1cd80a0dc17ff131927f9b8e",
+   "files": {
+    "c": {
+     "file": "libtree_sitter_c.dylib",
+     "symbol": "tree_sitter_c",
+     "sha256": "d6ade56d958277c3577f645aea5552d083f6046812504572e2e7093667afd07f"
+    },
+    "cpp": {
+     "file": "libtree_sitter_cpp.dylib",
+     "symbol": "tree_sitter_cpp",
+     "sha256": "556d43ad3dfcccb958c999d688a428bdc9c30d447284a26666fb33fb64422fe2"
+    },
+    "csharp": {
+     "file": "libtree_sitter_c_sharp.dylib",
+     "symbol": "tree_sitter_c_sharp",
+     "sha256": "9fc08c1354977b83389e783028a114f5ea5471c68074b15ddc98408f5116a8cf"
+    },
+    "go": {
+     "file": "libtree_sitter_go.dylib",
+     "symbol": "tree_sitter_go",
+     "sha256": "1730a8148fea21ea0f7399d2d70bc8043e3361b7dff565950d497115c42bdf40"
+    },
+    "java": {
+     "file": "libtree_sitter_java.dylib",
+     "symbol": "tree_sitter_java",
+     "sha256": "2b06294ac984a950c41d009705e426ecee8447e4aa03811d5805b98f10236636"
+    },
+    "javascript": {
+     "file": "libtree_sitter_javascript.dylib",
+     "symbol": "tree_sitter_javascript",
+     "sha256": "fcdf8a55dd9fc05b1adf0e49849e3baa94a36467ab5cb20aa7f4f7bde0cb4dd1"
+    },
+    "kotlin": {
+     "file": "libtree_sitter_kotlin.dylib",
+     "symbol": "tree_sitter_kotlin",
+     "sha256": "45d4d39807ddca2b13fd35c321e033f56e313a54f00613e1f5636442aae587fc"
+    },
+    "php": {
+     "file": "libtree_sitter_php.dylib",
+     "symbol": "tree_sitter_php",
+     "sha256": "50e667f7774f9670864c0f6f17d47ab288267530edb27d0dadf66f0c2e5dd637"
+    },
+    "ruby": {
+     "file": "libtree_sitter_ruby.dylib",
+     "symbol": "tree_sitter_ruby",
+     "sha256": "77bc51550c40014fdd7fa920e6457df981d26a67c771a386ec9d324ba808bab2"
+    },
+    "rust": {
+     "file": "libtree_sitter_rust.dylib",
+     "symbol": "tree_sitter_rust",
+     "sha256": "c078063c8dca95a671017063a669ab811d3683d13be121cf34b63348e4991957"
+    },
+    "swift": {
+     "file": "libtree_sitter_swift.dylib",
+     "symbol": "tree_sitter_swift",
+     "sha256": "302f741c4d4d26774c158de82cc3830522551aa54fb99c17d02c844296a6d398"
+    },
+    "systemverilog": {
+     "file": "libtree_sitter_systemverilog.dylib",
+     "symbol": "tree_sitter_systemverilog",
+     "sha256": "39fa99382bbc86e1f0bf3c442cb78e254ade208056f6a4afba4a2f4bcc6d4e30"
+    },
+    "tsx": {
+     "file": "libtree_sitter_tsx.dylib",
+     "symbol": "tree_sitter_tsx",
+     "sha256": "596137833279698575e15a710123b83343f4be2d561c94df5df5c1841ebcd2ca"
+    },
+    "typescript": {
+     "file": "libtree_sitter_typescript.dylib",
+     "symbol": "tree_sitter_typescript",
+     "sha256": "1d209b0b796a1243311528cf621aab19919afeb69958c3b6de6cbbb954cc7e55"
+    },
+    "verilog": {
+     "file": "libtree_sitter_verilog.dylib",
+     "symbol": "tree_sitter_verilog",
+     "sha256": "bcc0e3ff33f77d51ceb44a4ce2200060f53135e339f5883bdaec7cc47b98c825"
+    },
+    "vhdl": {
+     "file": "libtree_sitter_vhdl.dylib",
+     "symbol": "tree_sitter_vhdl",
+     "sha256": "b25b7ea7ca0960c9a9895d389fc2b4b5947129bd69e1f83f08d54c11e70aea55"
+    }
+   }
+  },
+  "macos-x86_64": {
+   "archive": "https://github.com/xberg-io/tree-sitter-language-pack/releases/download/v1.16.2/parsers-macos-x86_64.tar.zst",
+   "sha256": "ffbed6cadfcd9a93a3ca4d96f8867000f5c55ca10287a72b9484f31b776ff9f9",
+   "files": {
+    "c": {
+     "file": "libtree_sitter_c.dylib",
+     "symbol": "tree_sitter_c",
+     "sha256": "913760505216d6fa0f90e104e13cd837e5e7ee54d0e58094a1651f86f272bd9d"
+    },
+    "cpp": {
+     "file": "libtree_sitter_cpp.dylib",
+     "symbol": "tree_sitter_cpp",
+     "sha256": "801f9a16c9c186723f521e391e695018bd6e3038146bb0796f5f92b029438cb1"
+    },
+    "csharp": {
+     "file": "libtree_sitter_c_sharp.dylib",
+     "symbol": "tree_sitter_c_sharp",
+     "sha256": "66d3a127e30e081c20f2f7b337a7256acb5bbcac532f097d4cbcdf2af29d30c5"
+    },
+    "go": {
+     "file": "libtree_sitter_go.dylib",
+     "symbol": "tree_sitter_go",
+     "sha256": "2cab25001500396ce0d95be00cb2ae193f06cdcaa38b8ad5197c9a6d6c9fb9d0"
+    },
+    "java": {
+     "file": "libtree_sitter_java.dylib",
+     "symbol": "tree_sitter_java",
+     "sha256": "7e23ee9b9b8f6510429dadd6d37ac5b2acb1dd0b26cb6565c83de53c1cdbcc46"
+    },
+    "javascript": {
+     "file": "libtree_sitter_javascript.dylib",
+     "symbol": "tree_sitter_javascript",
+     "sha256": "e377c1aa58aedc2b9bc9c4dc59286b6e6ee2f4a5269e38866916e6f78deb513c"
+    },
+    "kotlin": {
+     "file": "libtree_sitter_kotlin.dylib",
+     "symbol": "tree_sitter_kotlin",
+     "sha256": "cb175a5ba7138836269ccd38101051cc8f84c8cef4d20fe56c59fbcbdfcf1137"
+    },
+    "php": {
+     "file": "libtree_sitter_php.dylib",
+     "symbol": "tree_sitter_php",
+     "sha256": "3b2702aa182f973087bf9732ca2883e3a3452bf194198e1f1595930dbbe7014e"
+    },
+    "ruby": {
+     "file": "libtree_sitter_ruby.dylib",
+     "symbol": "tree_sitter_ruby",
+     "sha256": "ebecce6bce1fb2a81310888f51b0dc6afc136d64b190f05c0d1025cc600bc739"
+    },
+    "rust": {
+     "file": "libtree_sitter_rust.dylib",
+     "symbol": "tree_sitter_rust",
+     "sha256": "a6edeb8bcdcb1cf330c026ab245efdaf2b1d2e73e08dc0dfd9c63f126067ac9c"
+    },
+    "swift": {
+     "file": "libtree_sitter_swift.dylib",
+     "symbol": "tree_sitter_swift",
+     "sha256": "21fbc265bfd288a659c03492d541d6417d12ee545dd33b9e0624f05a8e73808e"
+    },
+    "systemverilog": {
+     "file": "libtree_sitter_systemverilog.dylib",
+     "symbol": "tree_sitter_systemverilog",
+     "sha256": "598618dee7162db6447c01b7e03ee1b2645711dbb749bf43243b20a081a571ce"
+    },
+    "tsx": {
+     "file": "libtree_sitter_tsx.dylib",
+     "symbol": "tree_sitter_tsx",
+     "sha256": "6c48bf0c4e56852bce6d73ab9a39fe92f22799f0f911dd5080bbf3e8cb3a22a1"
+    },
+    "typescript": {
+     "file": "libtree_sitter_typescript.dylib",
+     "symbol": "tree_sitter_typescript",
+     "sha256": "835c250a0fa6dfb26ce63051cf178397739ef395908fffd34e4e10ef59eb3775"
+    },
+    "verilog": {
+     "file": "libtree_sitter_verilog.dylib",
+     "symbol": "tree_sitter_verilog",
+     "sha256": "4e7dae5e80fedf1545b0b8eccb120640275b8872195bda34c9757fea0fca5023"
+    },
+    "vhdl": {
+     "file": "libtree_sitter_vhdl.dylib",
+     "symbol": "tree_sitter_vhdl",
+     "sha256": "6d54af6663428de610278eb4fe450fa753223edd45bbb7dd0abf8bf71b44a20c"
+    }
+   }
+  },
+  "windows-aarch64": {
+   "archive": "https://github.com/xberg-io/tree-sitter-language-pack/releases/download/v1.16.2/parsers-windows-aarch64.tar.zst",
+   "sha256": "0719c5ed787cd1893988e8d56d4d4874d1c78facfcc323d1ad466536d5e21ab1",
+   "files": {
+    "c": {
+     "file": "tree_sitter_c.dll",
+     "symbol": "tree_sitter_c",
+     "sha256": "eb8c8c619e2d085bac65f38379e2aeebca7b591fd159980d7f3de866530541f5"
+    },
+    "cpp": {
+     "file": "tree_sitter_cpp.dll",
+     "symbol": "tree_sitter_cpp",
+     "sha256": "2dae0e40619228f070f646bfa34d464087de618476075e67b2238affd290e8b6"
+    },
+    "csharp": {
+     "file": "tree_sitter_c_sharp.dll",
+     "symbol": "tree_sitter_c_sharp",
+     "sha256": "107edc04ec8b3881c5f3eefc765646cd899f8aa58f867769197c7fcd4b06bde8"
+    },
+    "go": {
+     "file": "tree_sitter_go.dll",
+     "symbol": "tree_sitter_go",
+     "sha256": "e9ae52e42a80b8dfd3cb9446209b5ebe0834bde44714b391827f8a9c5889751b"
+    },
+    "java": {
+     "file": "tree_sitter_java.dll",
+     "symbol": "tree_sitter_java",
+     "sha256": "3a10ece2a3cd1af57512ef592c32f7ba90d09751a0591ab2feaa9f7b8fa4f01d"
+    },
+    "javascript": {
+     "file": "tree_sitter_javascript.dll",
+     "symbol": "tree_sitter_javascript",
+     "sha256": "5ec6e635792bd4f9b3d4e4cc4d8b3c213ee6a00f7b26055fefeaeadeadbdc4f5"
+    },
+    "kotlin": {
+     "file": "tree_sitter_kotlin.dll",
+     "symbol": "tree_sitter_kotlin",
+     "sha256": "dd3363db83ab04969a4582b2bffe95beba86ae77c62259c4d7d47e4b660f8fab"
+    },
+    "php": {
+     "file": "tree_sitter_php.dll",
+     "symbol": "tree_sitter_php",
+     "sha256": "b86c20d7b78aaee0cb9033b4e7de9445713bc882a5b44f89b5bfcd17c64d47b4"
+    },
+    "ruby": {
+     "file": "tree_sitter_ruby.dll",
+     "symbol": "tree_sitter_ruby",
+     "sha256": "de53784619fdacf9f4feaa36678327c14c103a7c303e359f9960568276b39d66"
+    },
+    "rust": {
+     "file": "tree_sitter_rust.dll",
+     "symbol": "tree_sitter_rust",
+     "sha256": "9fd08156edfc480aa653748afb3fa05542d8da01935f634ad768ce435928073c"
+    },
+    "swift": {
+     "file": "tree_sitter_swift.dll",
+     "symbol": "tree_sitter_swift",
+     "sha256": "9187e7fafb0f6191f96fe0ab3ffea1661e2f2dbf56d57c4c386f8d3fa0b640b9"
+    },
+    "systemverilog": {
+     "file": "tree_sitter_systemverilog.dll",
+     "symbol": "tree_sitter_systemverilog",
+     "sha256": "3dbe5ec7b8cf5fe443b87a5327e0fe36b897a2f67cbb8352569106c68ac783fc"
+    },
+    "tsx": {
+     "file": "tree_sitter_tsx.dll",
+     "symbol": "tree_sitter_tsx",
+     "sha256": "da87dfff8a18b5fc6577128f0cd7542ae2f21880bcc203a238727a78a0ba63b3"
+    },
+    "typescript": {
+     "file": "tree_sitter_typescript.dll",
+     "symbol": "tree_sitter_typescript",
+     "sha256": "c6c82f7f5a18f2930f51f575b3291b63c9f98f0bde466361d1c286e2f0dbccab"
+    },
+    "verilog": {
+     "file": "tree_sitter_verilog.dll",
+     "symbol": "tree_sitter_verilog",
+     "sha256": "1d926030402c93d686de0108f88562f9594a77943d0cc94273d623cf339ef95a"
+    },
+    "vhdl": {
+     "file": "tree_sitter_vhdl.dll",
+     "symbol": "tree_sitter_vhdl",
+     "sha256": "aac356655fb36e14761bef8238f11ceb3318a5580bb1fc1485b33fa7f0323755"
+    }
+   }
+  },
+  "windows-x86_64": {
+   "archive": "https://github.com/xberg-io/tree-sitter-language-pack/releases/download/v1.16.2/parsers-windows-x86_64.tar.zst",
+   "sha256": "55c117c172eb2f151c4cf41d07a885e54bbdec8799f55d390b1f5a0aee7ba202",
+   "files": {
+    "c": {
+     "file": "tree_sitter_c.dll",
+     "symbol": "tree_sitter_c",
+     "sha256": "becb6521302279cf9fc01c46875805daf4af0d69adee2e5a0e432f95a2ca2014"
+    },
+    "cpp": {
+     "file": "tree_sitter_cpp.dll",
+     "symbol": "tree_sitter_cpp",
+     "sha256": "c902170728d0bf3962e48a845b7c3f38468f5251e143df972d9a18811b161888"
+    },
+    "csharp": {
+     "file": "tree_sitter_c_sharp.dll",
+     "symbol": "tree_sitter_c_sharp",
+     "sha256": "eb33b0c9447d09c7e7baedca248dff2137a19d31bd579a3dfe21e5af547e5760"
+    },
+    "go": {
+     "file": "tree_sitter_go.dll",
+     "symbol": "tree_sitter_go",
+     "sha256": "cabc805d1b9c83bc820a7507f08feba3ed06bff7c731063976dfec4a4a1f913e"
+    },
+    "java": {
+     "file": "tree_sitter_java.dll",
+     "symbol": "tree_sitter_java",
+     "sha256": "d4f3cf7594e0ab1a1d89ec50169efd240ba77b1f3a82bb6e00b0121c8b904639"
+    },
+    "javascript": {
+     "file": "tree_sitter_javascript.dll",
+     "symbol": "tree_sitter_javascript",
+     "sha256": "e88a3c7d83251e0af659c44fae4b21563460f7779d035d752dc66130792074fc"
+    },
+    "kotlin": {
+     "file": "tree_sitter_kotlin.dll",
+     "symbol": "tree_sitter_kotlin",
+     "sha256": "df67a65342661a277c015eebfe41cbba87a845bdfc689a91f98de96a9be5f550"
+    },
+    "php": {
+     "file": "tree_sitter_php.dll",
+     "symbol": "tree_sitter_php",
+     "sha256": "1d2c27ef07fd7e28d07c9e6b68b621000c825a523828a30627858a5c521f2037"
+    },
+    "ruby": {
+     "file": "tree_sitter_ruby.dll",
+     "symbol": "tree_sitter_ruby",
+     "sha256": "cd157509defcba046bf1025b0c3b50063a1e18592aecdc828bb78c1363702a40"
+    },
+    "rust": {
+     "file": "tree_sitter_rust.dll",
+     "symbol": "tree_sitter_rust",
+     "sha256": "780e1dd72400ba0bc865448433d636b771736b1b70d647a7d825b0525f6de106"
+    },
+    "swift": {
+     "file": "tree_sitter_swift.dll",
+     "symbol": "tree_sitter_swift",
+     "sha256": "337d2fd61bb2035c1cd18ca7736ad8c0de1af7b18e13d9dc6b3f1e837f6930d3"
+    },
+    "systemverilog": {
+     "file": "tree_sitter_systemverilog.dll",
+     "symbol": "tree_sitter_systemverilog",
+     "sha256": "520ad62f06c369cfd21b62ecb066d5ee5f98c983aea0850e37a98e42d59010d6"
+    },
+    "tsx": {
+     "file": "tree_sitter_tsx.dll",
+     "symbol": "tree_sitter_tsx",
+     "sha256": "340b8db5911378f72b2b96fff0b003079110a6479d5d93c5a2b9c2cd24f9ece7"
+    },
+    "typescript": {
+     "file": "tree_sitter_typescript.dll",
+     "symbol": "tree_sitter_typescript",
+     "sha256": "ddd3c7619ce7f643e54a5d337be57ec250b334841550841b862a1b17b7ac2c51"
+    },
+    "verilog": {
+     "file": "tree_sitter_verilog.dll",
+     "symbol": "tree_sitter_verilog",
+     "sha256": "37025ba77b77d7962babf7966bb4d91bea9905fcf96a1eacea5fb90b8a58cca2"
+    },
+    "vhdl": {
+     "file": "tree_sitter_vhdl.dll",
+     "symbol": "tree_sitter_vhdl",
+     "sha256": "242a58bbae21e188075130e6b8530b174a89cd74e017046787d4b8d150b928de"
+    }
+   }
+  }
+ }
+}
