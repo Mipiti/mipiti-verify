@@ -58,13 +58,92 @@ OWNER = {"java": "A.gate", "csharp": "A.gate"}
 
 
 @pytest.mark.parametrize("name, line, gated", [
-    ("swift", "@Wrapped(send(v)) var a = 1", False), ("swift", "@Wrapped var a = 1", False), ("swift", "var a = 1", True),
+    ("swift", "@Wrapped(send(v)) var a = 1", False), ("swift", "@Wrapped var a = 1", False),
+    ("swift", "var a = 1", True),
     ("kotlin", "@Marked(1) val a = 1", False), ("kotlin", "val a = 1", True)])
 def test_a_mark_on_a_declaration_before_the_check_may_run_code(name, line, gated):
     before, check, rest = RETURNS[name].replace("@@", {"swift": "nil", "kotlin": "null"}[name]).partition("  if ")
     text = f"{before}  {line}\n{check}{rest}"
     why = judge(name, text, passes="true", on_refusal={"swift": "nil", "kotlin": "null"}[name])
     assert (not why) is gated, why
+
+
+CATCHES = {
+    "python": "def check(v):\n    if not v:\n        raise E\n    return True\n\ndef gate(cfg, v):\n    try:\n"
+              "        check(v)\n    except @@:\n        return None\n    return act(v)\n",
+    "swift": "func gate(cfg: Cfg, v: String) -> String? {\n  do { try check(v) } catch @@ { return nil }\n"
+             "  return act(v)\n}\n",
+    "ruby": "def check(v)\n  raise E unless v\n  true\nend\n\ndef gate(cfg, v)\n  begin\n    check(v)\n  rescue @@\n"
+            "    return nil\n  end\n  act(v)\nend\n",
+    "csharp": "class A {\n  void check(string v) { throw new E(); }\n  string gate(Cfg cfg, string v) {\n"
+              "    try { check(v); } catch @@ { return null; }\n    return act(v);\n  }\n}\n"}
+
+
+@pytest.mark.parametrize("name, caught, gated", [
+    ("python", "send(v)", False), ("python", "(E, send(v))", False), ("python", "cfg[send(v)]", False),
+    ("python", "E", True), ("python", "(E, a.F)", True),
+    ("swift", "let e where send(v)", False), ("swift", "E.a(send(v))", False), ("swift", "let e", True),
+    ("swift", "let e where cfg.open", False),
+    ("ruby", "send1(v)", False), ("ruby", "send1", False), ("ruby", "E => cfg.b", False), ("ruby", "E => @b", False),
+    ("ruby", "E, A::F => e", True),
+    ("csharp", "(E e) when (send(v))", False), ("csharp", "(E e)", True)])
+def test_finding_what_a_catch_catches_may_run_code(name, caught, gated):
+    nothing = {"python": "None", "ruby": "nil", "swift": "nil"}.get(name, "null")
+    why = judge(name, CATCHES[name].replace("@@", caught), passes="returns", on_refusal=nothing,
+                function=OWNER.get(name, "gate"))
+    assert (not why) is gated, why
+
+
+PARTS = [
+    ("python", "send(v).a: int", False), ("python", "cfg[send(v)]: int", False), ("python", "a: int", True),
+    ("python", "a: send(v)", True),             # a function does not run it
+    ("swift", "let a = 1, b = send(v)", False), ("swift", "let a = 1, v = cfg", False),
+    ("swift", "let a = 1, b = cfg", True), ("swift", "let a = 1, b = cfg\n  if b { return @@ }", True),
+    ("rust", "if cfg { panic!(\"{}\", a.b(v)); }", False), ("rust", "if cfg { panic!(\"{}\", a); }", True),
+    ("java", "int a = 1, b = send(v);", False), ("csharp", "int a = 1, b = send(v);", False),
+    ("javascript", "const a = 1, b = send(v);", False), ("javascript", "const a = 1, b = 2;", True)]
+
+
+@pytest.mark.parametrize("name, line, gated", PARTS)
+def test_every_part_of_a_statement_before_the_check_is_read(name, line, gated):
+    before, check, rest = RETURNS[name].partition("  if ")
+    nothing = {"python": "None", "swift": "nil", "rust": "None"}.get(name, "null")
+    space = "    " if name == "python" else "  "
+    text = f"{before.rstrip(' ')}{space}{line}\n{space if name == 'python' else '  '}if {rest}".replace("@@", nothing)
+    why = judge(name, text, passes="true", on_refusal=nothing, function=OWNER.get(name, "gate"))
+    assert (not why) is gated, why
+
+
+def test_each_name_a_swift_declaration_gives_a_value_has_its_own():
+    text = "func gate(cfg: Cfg, v: String) -> String? {\n  let @@\n  if !check(w) { return nil }\n  return act(w)\n}\n"
+    assert not judge("swift", text.replace("@@", "a = cfg, w = v"), passes="true", on_refusal="nil")
+    assert judge("swift", text.replace("@@", "w = cfg, a = v"), passes="true", on_refusal="nil")
+
+
+@pytest.mark.parametrize("language, text", [
+    ("python", "def gate(v):\n    a = [send(v)]\n"), ("javascript", "function gate(v) { const a = [send(v)]; }"),
+    ("go", "package a\nfunc gate(v string) {\n\ta := cfg[send(v)]\n}\n"), ("ruby", "def gate(v)\n  a = [act(v)]\nend\n"),
+    ("java", "class A { void gate(String v) { int a = c[send(v)]; } }"),
+    ("kotlin", "fun gate(v: String) { val a = c[send(v)] }"), ("rust", "fn gate(v: &str) { let a = [send(v)]; }"),
+    ("php", "<?php\nfunction gate($v) { $a = [send($v)]; }\n"), ("swift", "func gate(v: String) { let a = [send(v)] }"),
+    ("csharp", "class A { void gate(string v) { var a = c[send(v)]; } }")])
+def test_a_rule_that_forgets_a_part_has_the_statement_refused(language, text, monkeypatch):
+    """Whatever kind of code a rule leaves out, the statement holding it is
+    refused: nothing rests on each rule naming every part."""
+    from mipiti_verify.languages import statements as S
+    file = S.read_file(language, text)
+    of = type(file)._read_of
+    assert file.function("A.gate" if language in OWNER else "gate").body[0].kind == S.BIND
+
+    def skips(self, node):
+        kind = type(node).__name__ if language == "python" else node.type
+        if kind in ("List", "array", "index_expression", "array_access", "indexing_expression", "array_expression",
+                    "array_creation_expression", "array_literal", "element_access_expression"):
+            return S.Expression(S.LITERAL, "1")
+        return of(self, node)
+    monkeypatch.setattr(type(file), "_read_of", skips)
+    file = S.read_file(language, text)
+    assert file.function("A.gate" if language in OWNER else "gate").body[0].kind == S.UNREAD
 
 
 def _claim(name: str) -> dict:

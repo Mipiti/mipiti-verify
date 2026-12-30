@@ -21,7 +21,9 @@ the function's name or the check's that ``languages.uses`` does not know to
 leave it standing for the one function (``formal/KeptNames.tla``).
 
 What it does not decide: whether the check refuses what it should (a signed
-test and the semantic review do), what other functions do, and whether code
+test and the semantic review do), what other functions do, what code runs with
+no call written (what a type defines for an operator, a conversion, reading a
+member or leaving scope, and what an imported module runs), and whether code
 elsewhere replaces the function or its check: while the program runs, or by a
 class that extends its own. The rule is ``formal/GateRead.tla``.
 """
@@ -233,9 +235,10 @@ class _Reading:
     def _is_check(self, e: S.Expression) -> bool:
         return e.kind == S.CALL and S.called(e.parts[0]) == self.claim.check
 
-    def _allowed(self, e: Optional[S.Expression], raised: bool = False) -> None:
-        """Refuses unless every call in ``e`` may run before the check.
-        ``raised``: making the error itself is part of raising it."""
+    def _allowed(self, e: Optional[S.Expression], an_error: bool = False) -> None:
+        """Refuses unless every call in ``e`` may run before the check. What
+        makes the error a refusal raises is one of them: it may be any
+        function. ``an_error``: Rust's ``Err(…)``, which holds a value."""
         if e is None:
             return
         for one in e.every():
@@ -253,7 +256,7 @@ class _Reading:
                 raise _Refused(one.line, f"'{path}' is a name the function itself gives a value, and is called "
                                          "before the check")
             in_check = self.claim.check.startswith(path + "().")
-            if not (path in self.claim.before or path in self.claim.source or in_check or raised and one is e):
+            if not (path in self.claim.before or path in self.claim.source or in_check or an_error and one is e):
                 raise _Refused(one.line, f"'{path}' runs before the check and 'before' does not name it")
             if path not in self.claim.source and any(S.ADDRESSED in p.marks for p in one.parts[1:]):
                 raise _Refused(one.line, f"'{path}' is handed a value it may change before the check")
@@ -369,8 +372,7 @@ class _Reading:
             self._allowed(s.value)
         last = steps[-1]
         if last.kind == S.RAISE:
-            self._allowed(last.value, raised=True)
-            for value in last.values:
+            for value in (last.value, *last.values):
                 self._allowed(value)
             return
         if last.kind != S.RETURN:
@@ -378,7 +380,7 @@ class _Reading:
                 raise _Refused(last.line, f"{last.text} is not read")
             raise _Refused(last.line, "a refusal is caught, or found, and the function carries on")
         for value in last.values:
-            self._allowed(value, raised=self._is_error(value))
+            self._allowed(value, an_error=self._is_error(value))
         if self.claim.on_refusal is not None:
             # Only a literal says what it is; a name, a call or anything not
             # read may be the very thing the check guards.
@@ -611,4 +613,5 @@ class FunctionGatedVerifier:
         ran = ", ".join(sorted(claim.before)) or "nothing"
         return VerifierResult(
             True, f"'{claim.function}' ({claim.file}:{line}) gives nothing until '{claim.check}' has passed; "
-                  f"named as running before it: {ran}", facts=facts)
+                  f"named as running before it: {ran}; not seen: what a type defines for an operator, a conversion, "
+                  f"reading a member or leaving scope, and what a module the function imports runs", facts=facts)

@@ -117,6 +117,12 @@ class SourceFile:
 
     language = ""
 
+    def __init__(self) -> None:
+        # Every part of the code that was read, or that something refused
+        # holds. A statement with a part that runs and is not here is refused:
+        # no rule can leave out what it does not name.
+        self.followed: set = set()
+
     def function(self, name: str) -> Function:
         raise NotImplementedError
 
@@ -136,6 +142,7 @@ class SourceFile:
         raise NotImplementedError
 
 
+_NOT_FOLLOWED = "a statement with a part that runs code of its own"
 #: What a method calls its own object or class.
 _OWN = frozenset({"this", "self", "super", "base", "static", "cls"})
 
@@ -216,6 +223,7 @@ class _PythonFile(SourceFile):
         except (SyntaxError, ValueError, RecursionError, MemoryError) as e:
             raise Unread(f"the file does not parse ({type(e).__name__})") from None
         self.parents = {child: parent for parent in ast.walk(self.tree) for child in ast.iter_child_nodes(parent)}
+        super().__init__()
 
     def function(self, name: str) -> Function:
         owner, _, leaf = name.rpartition(".")
@@ -376,7 +384,27 @@ class _PythonFile(SourceFile):
         return tuple(self._statement(s) for s in body)
 
     def _statement(self, s) -> Statement:
+        read = self._statement_of(s)
+        if read.kind != UNREAD and any(
+                isinstance(n, ast.expr) and n not in self.followed and not isinstance(n, ast.Starred)
+                and not (isinstance(n, (ast.Name, ast.Tuple, ast.List)) and isinstance(n.ctx, ast.Store))
+                for n in ast.walk(s)):
+            read = Statement(UNREAD, s.lineno, _NOT_FOLLOWED)
+        self.followed.update(ast.walk(s))
+        return read
+
+    def _handler(self, handler) -> tuple:
+        kinds = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type] if handler.type else []
+        named = [called(self._read(k)) for k in kinds]
+        if any(not n or "()" in n for n in named):      # finding what it catches runs code
+            return (Statement(UNREAD, handler.lineno, _NOT_FOLLOWED),)
+        self.followed.update(ast.walk(handler.type) if handler.type else ())
+        return self._block(handler.body)
+
+    def _statement_of(self, s) -> Statement:
         line = s.lineno
+        if isinstance(s, ast.AnnAssign):        # a function does not run it
+            self.followed.update(ast.walk(s.annotation))
         if isinstance(s, (ast.Pass, ast.Import, ast.ImportFrom)):
             star = isinstance(s, ast.ImportFrom) and any(a.name == "*" for a in s.names)
             return Statement(UNREAD, line, "an import of every name") if star else Statement(NOTHING, line)
@@ -396,7 +424,7 @@ class _PythonFile(SourceFile):
             return Statement(REFUSE_IF, line, value=self._read(s.test), body=self._block(s.body))
         if isinstance(s, ast.Try) and not s.finalbody and not s.orelse:
             return Statement(TRY, line, body=self._block(s.body),
-                             handlers=tuple(self._block(h.body) for h in s.handlers))
+                             handlers=tuple(self._handler(h) for h in s.handlers))
         if isinstance(s, ast.Return):
             value = None if s.value is None else self._read(s.value)
             return Statement(RETURN, line, values=() if value is None else (value,))
@@ -408,6 +436,11 @@ class _PythonFile(SourceFile):
 
     # -- expressions ------------------------------------------------------
     def _read(self, e) -> Expression:
+        read = self._read_of(e)
+        self.followed.update(ast.walk(e) if read.kind == UNREAD else (e,))
+        return read
+
+    def _read_of(self, e) -> Expression:
         line = getattr(e, "lineno", 0)
         read = self._read
         if isinstance(e, ast.Name):
@@ -599,6 +632,10 @@ class _ParsedFile(SourceFile):
         if otherwise:
             raise Unread(otherwise)
         self.functions = C.function_types(language)
+        self.running = (self.table.calls | self.table.constructors | self.table.macros | _ASSIGNS | _GENERATES
+                        | {"await_expression", "augmented_assignment_expression", "operator_assignment",
+                           "update_expression", "postfix_unary_expression"})
+        super().__init__()
 
     # -- the function -----------------------------------------------------
     def _named(self, node) -> tuple:
@@ -1031,6 +1068,15 @@ class _ParsedFile(SourceFile):
         return (Statement(UNREAD, self._line(node), _said(node.type)),)
 
     def _statement(self, node) -> tuple:
+        read = self._statement_of(node)
+        self.followed.add(node.id)
+        if not any(s.kind == UNREAD for s in read) and any(
+                n.type in self.running and n.id not in self.followed for n in walk(node)):
+            read = (Statement(UNREAD, self._line(node), _NOT_FOLLOWED),)
+        self.followed.update(n.id for n in walk(node))
+        return read
+
+    def _statement_of(self, node) -> tuple:
         line, kind, kids = self._line(node), node.type, _kids(node)
         if kind in ("empty_statement", ";"):
             return (Statement(NOTHING, line),)
@@ -1059,6 +1105,8 @@ class _ParsedFile(SourceFile):
             return (Statement(RAISE, line, value=self._read(given[0]) if given else None),) \
                 if len(given) < 2 else self._unread(node)
         if kind == "macro_invocation" and text.startswith(("panic!", "unreachable!")):
+            if any(c.type == "token_tree" for c in kids[-1].children):      # it may be given what a call gives
+                return self._unread(node)
             return (Statement(RAISE, line),)
         value = self._read(node)
         if value.kind == UNREAD:
@@ -1116,6 +1164,13 @@ class _ParsedFile(SourceFile):
             if any(n.type in ("getter", "setter", "property_delegate", "computed_property", "willset_didset_block")
                    for n in walk(node)):
                 return self._unread(node)
+            names = [c for c in node.children_by_field_name("name") if c.type == "pattern"]
+            if self.language == "swift" and len(names) > 1:
+                values = node.children_by_field_name("value")
+                picked = [self._picks(n) for n in names]
+                if len(values) != len(names) or None in picked:
+                    return self._unread(node)
+                return tuple(self._bind(node, p, v) for p, v in zip(picked, values))
             target = node.child_by_field_name("name") or next(
                 (c for c in node.children if c.type in ("variable_declaration", "multi_variable_declaration")), None)
             value = node.child_by_field_name("value")
@@ -1212,14 +1267,24 @@ class _ParsedFile(SourceFile):
 
     def _handler(self, node) -> tuple:
         # What decides whether a handler runs may run something itself.
-        if any(c.type in ("catch_filter_clause", "when_clause") for c in node.children) \
-                or node.type == "catch_block" and any(node_text(c) == "where" for c in node.children):
+        if any(c.type in ("catch_filter_clause", "when_clause", "where_clause") for c in node.children):
             return self._unread(node)
+        if self.language == "ruby":
+            given = node.child_by_field_name("variable")
+            kinds = node.child_by_field_name("exceptions")
+            if given is not None and [k.type for k in _kids(given)] != ["identifier"] or kinds is not None and any(
+                    k.type not in ("constant", "scope_resolution") for k in _kids(kinds)):
+                return self._unread(node)
         blocks = [c for c in _kids(node) if c.type in _BLOCKS]
         return self._block(blocks[-1]) if blocks else ()
 
     # -- expressions ------------------------------------------------------
     def _read(self, node) -> Expression:
+        read = self._read_of(node)
+        self.followed.update([n.id for n in walk(node)] if read.kind == UNREAD else (node.id,))
+        return read
+
+    def _read_of(self, node) -> Expression:
         line, kind = self._line(node), node.type
         table = self.table
 

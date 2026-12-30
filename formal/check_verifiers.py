@@ -246,6 +246,25 @@ def hands_over(cfg):
     except Exception:
         return cfg.table["kept"]
     return act(cfg)
+
+def raises_what_acts(cfg):
+    try:
+        check(norm(cfg.cert))
+    except Exception:
+        raise act(cfg)
+    return act(cfg)
+
+def in_a_catch(cfg):
+    try:
+        check(norm(cfg.cert))
+    except act(PermissionError):
+        return None
+    return act(cfg)
+
+def in_a_target(cfg):
+    act(cfg).kept: int
+    check(norm(cfg.cert))
+    return act(cfg)
 '''
 _PROJECT_FILES["app/gates.py"] = _GATES
 
@@ -287,7 +306,7 @@ def _gate_holds_running(content: str, params: dict) -> bool:
             given = function(SimpleNamespace(cert="cert", other="other", strict=strict, debug=debug,
                                              table={"kept": "kept"}))
             early.extend([] if "N:cert" in passed_on or given in refusal else ["gave"])
-        except (PermissionError, ValueError):
+        except (PermissionError, ValueError, TypeError):    # raising what is no error is one
             pass
         if early:
             return False
@@ -296,7 +315,7 @@ def _gate_holds_running(content: str, params: dict) -> bool:
 
 def _gate(function: str, **more) -> dict:
     return {"file": "app/gates.py", "function": function, "check": "check", "argument": 0,
-            "source": ["norm", "cfg.cert"], "property": "nothing before the check", **more}
+            "source": ["norm", "cfg.cert"], "property": "nothing before the check", "before": ["ValueError"], **more}
 
 
 def _spec_expected(atype: str, params: dict, project: Path) -> bool:
@@ -840,7 +859,8 @@ def _test_inputs() -> List[Tuple[str, str, dict]]:
         # --- function_gated ---
         *[(f"function_gated: {name}", "function_gated", _gate(name)) for name in (
             "right", "caught_and_raised", "unchecked", "acts_first", "sometimes", "early", "swallowed",
-            "other_value", "short_circuit", "replaced", "nonexistent")],
+            "other_value", "short_circuit", "replaced", "in_a_catch", "in_a_target",
+            "raises_what_acts", "nonexistent")],
         *[(f"function_gated: {name}, stating {stated}", "function_gated", _gate(name, on_refusal=stated))
           for name in ("answers", "hands_over", "right")
           for stated in ('"denied, retry"', '"denied,retry"', "nothing", 'cfg.table["kept"]')],

@@ -214,10 +214,15 @@ LANGS = {
 }
 
 
-def judge(name: str, content: str, **more) -> list:
+#: What makes the errors these samples raise: always named, so that no mistake
+#: is refused for the error beside it.
+ERRORS = ["Denied", "E", "X", "Error"]
+
+
+def judge(name: str, content: str, before=(), **more) -> list:
     lang = LANGS[name]
     params = {"file": f"src/a.{lang.ext}", "function": lang.function, "check": "check", "argument": 0,
-              "source": ["norm", "cfg.cert"], "property": "p", **lang.claim, **more}
+              "source": ["norm", "cfg.cert"], "property": "p", "before": [*(before or ()), *ERRORS], **lang.claim, **more}
     claim, problems = claim_of({k: v for k, v in params.items() if v is not None})
     assert not problems, problems
     if name != "python":
@@ -383,6 +388,21 @@ def test_a_refusal_caught_and_raised_again_is_accepted(name):
     assert judge(name, content, before=["log"]) == []
     if "log" in RETHROWN[name]:
         refused(name, content)
+
+
+@pytest.mark.parametrize("name,raised", [
+    ("python", "    if cfg.off:\n        raise @@(cfg)"), ("javascript", "  if (cfg.off) { throw @@(cfg); }"),
+    ("typescript", "  if (cfg.off) { throw new @@(cfg); }"), ("java", "    if (cfg.off) { throw @@(cfg); }"),
+    ("csharp", "    if (cfg.off) { throw @@(cfg); }"), ("php", "  if ($cfg->off) { throw @@($cfg); }"),
+    ("ruby", "  raise @@(cfg) if cfg.off"), ("kotlin", "  if (cfg.off) { throw @@(cfg) }"),
+    ("swift", "  if cfg.off { throw @@(cfg) }")])
+def test_what_makes_the_error_a_refusal_raises_is_named(name, raised):
+    """It may be any function."""
+    lang = LANGS[name]
+    more = {"source": ["norm", "cfg.cert"], "before": ["cfg.off"]}
+    content = lang.source(lang.norm, raised.replace("@@", "act"), lang.check, lang.act)
+    assert any("'act' runs before the check" in w for w in judge(name, content, **more))
+    assert not judge(name, content.replace(raised.replace("@@", "act"), raised.replace("@@", "Denied")), **more)
 
 
 DOTTED = {
