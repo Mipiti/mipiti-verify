@@ -211,7 +211,7 @@ def test_a_sink_that_is_not_called_is_refused(tmp_path, mode, kind, reason, besi
 @pytest.mark.parametrize("name", ["a.v", "a.vh", "a.sv", "a.svh", "a.vhd", "a.vhdl"])
 @pytest.mark.parametrize("text", ["", "module m; initial verify(1, 2); endmodule\n", "x"], ids=["empty", "a call", "broken"])
 @pytest.mark.parametrize("mode", [MODE_DEFAULT_DENY, MODE_TYPED_BOUNDARY])
-def test_a_scope_holding_a_hardware_description_is_refused(tmp_path, name, text, mode):
+def test_software_and_a_hardware_description_are_not_judged_together(tmp_path, name, text, mode):
     params = {"sinks": [VERIFY], "property": "p", "safe_forms": ["literal"],
               "boundary_type": "Pinned", "constructors": ["pinned"]}
     good = "verify(1, 2)\n" if mode == MODE_DEFAULT_DENY else GOOD
@@ -220,10 +220,13 @@ def test_a_scope_holding_a_hardware_description_is_refused(tmp_path, name, text,
     assert run_engine({**params, "scope": ["ok.py"]}, tmp_path, mode).passed
     result = run_engine({**params, "scope": ["ok.py", name]}, tmp_path, mode)
     assert not result.passed
-    assert "sinks are not judged in a hardware description" in result.details
+    assert "the scope holds software and a hardware description" in result.details
+    alone = run_engine({**params, "scope": [name]}, tmp_path, mode)
+    assert not alone.passed
+    assert "a sink is a signal or a port" in alone.details
 
 
-def test_no_sink_is_read_in_a_hardware_description():
+def test_no_call_is_read_in_a_hardware_description():
     assert not HDL_LANGUAGES & set(C.tabled_languages())
     assert all(C.table_for(language) is None for language in HDL_LANGUAGES)
 

@@ -24,7 +24,8 @@ construction -- and the checker asserts:
   S3  a refusal says which of the fixed refusal reasons it is  (no silent
       pass through an unreadable scope, a vacuous sink list, a stale
       allowlist entry, a sink that is stored into or placed rather than
-      called, or a hardware description)
+      called, software and a hardware description in one scope, or a file
+      whose compiled text a condition or a macro leaves in doubt)
   S4  a program that is safe only by a fact about the callee -- what it
       does with a value it accepts -- is refused, and the report says
       what to declare instead. These programs are named here so the
@@ -648,11 +649,69 @@ def _cases() -> List[Case]:
             {"src/a.py": "def go(conn):\n    conn.execute(\"SELECT 1\")\n", name: text},
             {"scope": ["src/a.py", name], "sinks": _PY_SINKS, "safe_forms": ["literal"],
              "property": "Every statement is a literal."},
-            refusal="sinks are not judged in a hardware description",
+            refusal="the scope holds software and a hardware description",
         ) for name, text in (
             ("rtl/a.v", "module m;\nendmodule\n"),
             ("rtl/a.sv", "module m;\nendmodule\n"),
             ("rtl/a.vhd", "entity m is\nend entity;\n"))),
+    ]
+
+    # In a hardware description a sink is a signal or a port, and every value
+    # it is given is judged. The unsafe lines are written from the language's
+    # own rules for what drives a name.
+    def signal(label, files, *, sinks=("key",), **expected):
+        return Case(label, files, {
+            "scope": sorted(files), "sinks": [_sink(s, kind="assign") for s in sinks],
+            "safe_forms": ["literal", "named_constant", "literal_concat"],
+            "property": "The signal holds only fixed values."}, **expected)
+
+    fixed = "module other;\n  logic key;\n  assign key = 1'b0;\nendmodule\n"
+    cases += [
+        signal("systemverilog: fixed values, a constant and a read",
+               {"rtl/a.sv": "module m(input clk, output logic q);\n  localparam K = 1'b1;\n  logic key;\n"
+                            "  always_ff @(posedge clk) if (q) key <= K; else key <= 1'b0;\n  assign q = key;\nendmodule\n"},
+               expect="pass", language="systemverilog"),
+        *(signal(f"systemverilog: a signal given another value by {how}",
+                 {"rtl/a.sv": f"module m(input x);\n  logic key, b;\n  {line}\nendmodule\n", "rtl/z.sv": fixed,
+                  "rtl/s.sv": "module drives(input i, output o);\n  assign o = i;\nendmodule\n"},
+                 unsafe={"rtl/a.sv:3"}, language="systemverilog")
+          for how, line in (("an assignment", "assign key = x;"), ("a part of it", "assign {b, key} = {x, x};"),
+                            ("a force", "initial force key = x;"), ("a gate", "buf g(key, x);"),
+                            ("a port", "drives u(.o(key), .i(x));"), ("a port by position", "drives u(x, key);"),
+                            ("a system call", "initial $deposit(key, x);"),
+                            ("what no file holds", "vendor u(.a(key));"))),
+        signal("systemverilog: an input given another value where its module is placed",
+               {"rtl/a.sv": "module m(input x);\n  core u(.key(x));\n  core v(.key(1'b0));\nendmodule\n",
+                "rtl/c.sv": "module core(input key);\nendmodule\n"},
+               unsafe={"rtl/a.sv:2"}, language="systemverilog"),
+        signal("systemverilog: one definition of a macro is not fixed",
+               {"rtl/a.sv": "`ifdef FAST\n`define V x\n`else\n`define V 1'b0\n`endif\nmodule m(input x);\n  logic key;\n"
+                            "  assign key = `V;\nendmodule\n"},
+               unsafe={"rtl/a.sv:8"}, language="systemverilog"),
+        signal("systemverilog: a condition that takes part of a statement",
+               {"rtl/a.sv": "module m(input x);\n  logic key, b;\n  always_comb begin\n`ifdef FAST\n    b =\n`endif\n"
+                            "    key <= x;\n  end\nendmodule\n", "rtl/z.sv": fixed},
+               refusal="decides on part of a statement", language="systemverilog"),
+        signal("systemverilog: a macro no file defines",
+               {"rtl/a.sv": "module m;\n  logic key;\n  assign key = `V;\nendmodule\n"},
+               refusal="is defined in no file of the scope", language="systemverilog"),
+        signal("systemverilog: what another declared signal holds",
+               {"rtl/a.sv": "module m(input x);\n  logic key, held;\n  assign key = held;\n  assign held = 1'b0;\nendmodule\n"},
+               sinks=("key", "held"), expect="pass", language="systemverilog"),
+        signal("systemverilog: another declared signal given another value",
+               {"rtl/a.sv": "module m(input x);\n  logic key, held;\n  assign key = held;\n  assign held = x;\nendmodule\n"},
+               sinks=("key", "held"), unsafe={"rtl/a.sv:4"}, language="systemverilog"),
+        signal("vhdl: fixed values and a read",
+               {"rtl/a.vhd": "entity m is port(x : in bit); end m;\narchitecture r of m is\n  signal key, b : bit;\nbegin\n"
+                             "  key <= '1' when x = '1' else '0';\n  b <= key;\nend r;\n"},
+               expect="pass", language="vhdl"),
+        *(signal(f"vhdl: a signal given another value by {how}",
+                 {"rtl/a.vhd": f"entity m is port(x : in bit); end m;\narchitecture r of m is\n  signal key, b : bit;\n"
+                               f"begin\n  {line}\nend r;\n",
+                  "rtl/z.vhd": "entity z is end z;\narchitecture r of z is\n  signal key : bit;\nbegin\n  key <= '0';\nend r;\n"},
+                 unsafe={"rtl/a.vhd:5"}, language="vhdl")
+          for how, line in (("an assignment", "key <= x;"), ("a procedure", "p(key);"),
+                            ("an entity no file holds", "u: entity work.v port map (a => key);"))),
     ]
     return cases
 

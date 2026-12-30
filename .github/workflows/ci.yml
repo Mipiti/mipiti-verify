@@ -492,6 +492,18 @@ jobs:
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> sc_check.cfg
             expect_violation sc_check.cfg SinkCalls.tla "$p" "$m" || exit 1
           done
+          echo "--- TLC: HardwareNames (NoneGiven, EachJudged) ---"
+          tlc -config HardwareNames.cfg HardwareNames.tla
+          tlc -config HardwareNames_two.cfg HardwareNames.tla
+          for pair in pieces_unchecked:NoneGiven unread_ignored:NoneGiven copy_of_any:NoneGiven \
+                      one_setting:NoneGiven none_is_enough:EachJudged none:WitFailed none:WitElsewhere \
+                      two:WitCopied; do
+            m=${pair%%:*}; p=${pair##*:}; from=HardwareNames.cfg
+            if [ "$m" = two ]; then m=none; from=HardwareNames_two.cfg; fi
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' "$from" > hn_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> hn_check.cfg
+            expect_violation hn_check.cfg HardwareNames.tla "$p" "$m" || exit 1
+          done
           echo "--- TLC: ExceptionPlace (OnlyRead, MovedPasses) ---"
           tlc -config ExceptionPlace.cfg ExceptionPlace.tla
           for pair in by_line:OnlyRead by_line:MovedPasses by_callee:OnlyRead takes_all:OnlyRead \

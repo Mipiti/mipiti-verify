@@ -10,7 +10,8 @@ assignments; the node types that are literals, templates and
 concatenations; where a callee, an argument or an assignment target
 lives. The functions below read a tree through a table, so a new language
 is a new table and a new property is new parameters, never new code. The
-hardware description languages have none: no sink is judged in them.
+hardware description languages have none: a sink there is a signal or a
+port, which ``verifiers.hardware`` judges by its name.
 
 Everything here is over-approximate in the sound direction: a name is
 matched on any receiver, a site the table cannot read is reported rather
@@ -38,6 +39,9 @@ FORM_NAMED_CONSTANT = "named_constant"
 FORM_LITERAL_CONCAT = "literal_concat"
 FORM_PARAMETER_BINDING = "parameter_binding"
 FORM_CONSTRUCTED = "constructed"
+# What another declared signal holds, in a hardware description: every value
+# given to that one is judged the same way.
+FORM_DECLARED = "declared_sink"
 FORM_VIOLATION = "violation"
 FORM_UNCLASSIFIABLE = "unclassifiable"
 
@@ -47,7 +51,8 @@ SAFE_FORMS = (FORM_LITERAL, FORM_NAMED_CONSTANT, FORM_LITERAL_CONCAT, FORM_PARAM
 KIND_CALL = "call"
 KIND_CONSTRUCTOR = "constructor"
 KIND_MACRO = "macro"
-SINK_KINDS = (KIND_CALL, KIND_CONSTRUCTOR, KIND_MACRO)
+KIND_ASSIGN = "assign"      # a signal or a port, in a hardware description alone
+SINK_KINDS = (KIND_CALL, KIND_CONSTRUCTOR, KIND_MACRO, KIND_ASSIGN)
 
 
 # In an ``escapes`` table, for a function that reaches any name whatever it is

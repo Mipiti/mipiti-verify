@@ -53,11 +53,12 @@ Each language is read through ``languages.calls``: Python by its own
 ``ast``, every other tabled grammar by tree-sitter. There is no third
 strategy. The parser used is recorded per file.
 
-A sink is something CALLED. A place that is stored into is refused as a
-sink, since a value also reaches it where no store is written: an object is
-built with it, or filled whole by code that names no member. So is any sink
-in a hardware description, where a macro or a configuration decides what a
-line drives or places.
+In software a sink is something CALLED. A place that is stored into is
+refused as a sink, since a value also reaches it where no store is written:
+an object is built with it, or filled whole by code that names no member. In
+a hardware description a sink is a signal or a port, and every use of its name
+is judged (``verifiers.hardware``); nothing called or placed is a sink there,
+since what a module is given it is given at its ports.
 """
 
 from __future__ import annotations
@@ -106,16 +107,15 @@ SCOPE_TYPES = frozenset({MODE_DEFAULT_DENY, MODE_TYPED_BOUNDARY})
 PARSER_AST = "ast"
 PARSER_TREE_SITTER = "tree-sitter"
 
-# Why a sink a value is stored into, or that is placed rather than called, is
-# refused. Named here so the reason a run gives is the reason it is refused.
-_NOT_A_CALL = {
-    "assign": "a place that is stored into cannot be judged, since an object may be built with a value there or "
-              "filled whole where nothing names it; declare the function the value goes through",
-    "instantiate": "a module placed in a design cannot be judged, since a macro or a configuration may place it "
-                   "where nothing names it",
-}
-_NO_HARDWARE = ("sinks are not judged in a hardware description, where a macro or a configuration decides what a "
-                "line drives or places")
+# Why a sink is refused for the files it is declared over. Named here so the
+# reason a run gives is the reason it is refused.
+_PLACED = ("a module placed in a design cannot be judged, since a configuration may place it where nothing names it; "
+           "declare its ports, with kind 'assign'")
+_STORED_INTO = ("a place that is stored into cannot be judged, since an object may be built with a value there or "
+                "filled whole where nothing names it; declare the function the value goes through")
+_NOT_A_SIGNAL = ("in a hardware description a sink is a signal or a port, with kind 'assign', every value it is given "
+                 "judged: it takes no positions, no wrappers and no constructors")
+_TWO_KINDS = "the scope holds software and a hardware description, which are judged apart; give each its own scope"
 
 # Self-validation seam for ``formal/check_sound.py``: an engine feature
 # named here is switched off, and the checker asserts that the flagged set
@@ -310,6 +310,7 @@ def _all_guarded(sinks: dict, name: str) -> bool:
 
 # A name as code writes it, with the marks some languages end one with.
 _PLAIN_NAME = re2.compile(r"^[\w$#]+[!?]?$")
+_SIGNAL_NAME = re2.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 # Languages that write a mark at a name that is no part of it.
 _MARK_BEFORE = frozenset({"php", "ruby"})
 _MARK_AFTER = frozenset({"rust"})
@@ -456,8 +457,8 @@ def _engine_params(params: dict, mode: str):
                 problems.append(f"sinks[{i}] names no callee")
                 continue
             kind = str(item.get("kind") or C.KIND_CALL)
-            if kind in _NOT_A_CALL:
-                problems.append(f"sinks[{i}] is of kind {kind!r}: {_NOT_A_CALL[kind]}")
+            if kind == "instantiate":
+                problems.append(f"sinks[{i}] is of kind {kind!r}: {_PLACED}")
                 continue
             if kind not in C.SINK_KINDS:
                 problems.append(f"sinks[{i}] kind {kind!r} is not one of {list(C.SINK_KINDS)}")
@@ -1568,8 +1569,6 @@ def _parse_backend(rel: str, language: str, content: str, features: frozenset):
             return _PythonBackend(rel, content, features), ""
         except (SyntaxError, ValueError, RecursionError, MemoryError) as e:
             return None, f"unparsed: {rel} ({type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''})"
-    if language in HDL_LANGUAGES:
-        return None, f"refused: {rel} ({_NO_HARDWARE}; narrow the scope to software)"
     table = C.table_for(language)
     if table is None:
         # No call grammar for this language in this build. Sites could still
@@ -1683,6 +1682,21 @@ def _remember(key: tuple, report: "EngineReport") -> None:
         _REPORT_CACHE.popitem(last=False)
 
 
+def _unfit(spec: EngineSpec, languages: set) -> str:
+    """Why the declaration cannot be read over files of ``languages``, or
+    nothing."""
+    signals = [s for s in spec.sinks if s.kind == C.KIND_ASSIGN]
+    if not languages & HDL_LANGUAGES:
+        return f"'{signals[0].callee}' is of kind 'assign': {_STORED_INTO}" if signals else ""
+    if languages - HDL_LANGUAGES:
+        return _TWO_KINDS
+    if (spec.mode != MODE_DEFAULT_DENY or len(signals) != len(spec.sinks) or spec.wrappers
+            or any(s.positions is not None for s in signals)):
+        return _NOT_A_SIGNAL
+    named = next((s.callee for s in signals if not _SIGNAL_NAME.match(s.callee)), None)
+    return f"'{named}' is not the plain name of a signal or a port" if named is not None else ""
+
+
 class SinkEngine:
     """One run of the default-deny check over a scope."""
 
@@ -1739,13 +1753,37 @@ class SinkEngine:
         cached = _REPORT_CACHE.get(cache_key)
         if cached is not None:
             return cached
+        languages = {language for _rel, language, _content in files}
+        problem = _unfit(spec, languages)
+        ungiven: list = []
+        reports: list = []
+        discovered: dict = {}
+        if not problem and languages & HDL_LANGUAGES:
+            from . import hardware
+
+            reports, problem, ungiven = hardware.examine(files, [s.callee for s in spec.sinks])
+            if not problem:
+                facts["files"] = len(files)
+                facts["parser_by_file"] = {report.file: report.parser for report in reports}
+        elif not problem:
+            reports, discovered, problem = self._calls(files, facts)
+        if problem:
+            return EngineReport(False, _within_details_bound(f"{spec.mode} FAIL: {problem}"),
+                                facts, evidence_hash, [], [problem], spec)
+        report = self._verdict(files, facts, evidence_hash, signed, reports, discovered, ungiven)
+        _remember(cache_key, report)
+        return report
+
+    def _calls(self, files: list, facts: dict) -> tuple:
+        """``(reports, the wrappers found, problem)``: every call of a sink in
+        files of software."""
+        spec = self.spec
         backends: list = []
         for rel, language, content in files:
             backend, err = _parse_backend(rel, language, content, self.features)
             if err:
                 facts["parser_by_file"][rel] = "none"
-                return EngineReport(False, _within_details_bound(f"{spec.mode} FAIL: {err}"),
-                                    facts, evidence_hash, [], [err], spec)
+                return [], {}, err
             backends.append(backend)
             facts["parser_by_file"][rel] = backend.parser
         facts["files"] = len(files)
@@ -1765,8 +1803,7 @@ class SinkEngine:
         problem = "; ".join(f"'{s.callee}' {why}" for s in sinks.values()
                             for why in [_unmatched_name(s, languages)] if why)
         if problem:
-            return EngineReport(False, _within_details_bound(f"{spec.mode} FAIL: {problem}"),
-                                facts, evidence_hash, [], [problem], spec)
+            return [], {}, problem
         boundary: dict = {}
         if spec.mode == MODE_TYPED_BOUNDARY:
             boundary = {"type": spec.boundary_type, "constructors": set(spec.constructors)}
@@ -1796,13 +1833,10 @@ class SinkEngine:
             # scope holds a forwarding chain deeper than this many hops and
             # the enumeration is not closed. An unclosed sink set means sites
             # that were never looked at, which is a refusal.
-            problem = (
+            return [], {}, (
                 f"the chain of functions forwarding into a declared sink is deeper than "
                 f"{_MAX_WRAPPER_ROUNDS} hops, so the sink set did not close over this scope; "
                 f"declare the outermost of them in 'wrappers', or narrow the scope")
-            facts["files"] = len(files)
-            return EngineReport(False, _within_details_bound(f"{spec.mode} FAIL: {problem}"),
-                                facts, evidence_hash, [], [problem], spec)
         facts["wrappers_discovered"] = len(discovered)
         # A function that looks names up may be shared under another name.
         shared_lookups: dict = {}
@@ -1826,7 +1860,14 @@ class SinkEngine:
             report.aliases = {alias: leaf for alias, (leaf, _shared) in aliases.items()}
             report.wrappers = {n: w for n, w in discovered.items()}
             reports.append(report)
+        return reports, discovered, ""
 
+    def _verdict(self, files: list, facts: dict, evidence_hash: str, signed: dict, reports: list,
+                 discovered: dict, ungiven: list) -> EngineReport:
+        """The verdict over every site read, ``ungiven`` being the signals no
+        file gives a value."""
+        spec = self.spec
+        hardware = bool({language for _rel, language, _content in files} & HDL_LANGUAGES)
         # Classification under the declared vocabulary.
         safe = set(spec.safe_forms) if spec.mode == MODE_DEFAULT_DENY else set()
         for report in reports:
@@ -1851,7 +1892,7 @@ class SinkEngine:
                             continue
                         a.form, a.reason = C.FORM_VIOLATION, f"not a construction of {spec.boundary_type} ({a.reason})"
                         continue
-                    if a.form in safe or a.form == C.FORM_UNCLASSIFIABLE:
+                    if a.form in safe or a.form in (C.FORM_UNCLASSIFIABLE, C.FORM_DECLARED):
                         continue
                     if a.form in (C.FORM_LITERAL, C.FORM_NAMED_CONSTANT, C.FORM_LITERAL_CONCAT):
                         # A safe form the assertion did not admit.
@@ -2012,9 +2053,25 @@ class SinkEngine:
                     for parser in (PARSER_AST, PARSER_TREE_SITTER)),
             },
         })
+        if hardware:
+            facts["assumptions"] = {
+                "sink_identification": (
+                    f"every use of {len(spec.sinks)} declared name(s) in the files of the scope, whatever module it is "
+                    f"in, under every condition and definition those files give a macro"),
+                "outside_the_scope": (
+                    "a file left out, a macro set by the build command, the library a name is mapped to, a test bench "
+                    "or a simulator that drives a signal from outside these files is not seen"),
+                "declared_signals": "what another declared signal holds is admitted, every value given to that one "
+                                    "being judged here too",
+                "review_exceptions": f"{allowlisted_sites} site(s) stand on a reviewed exception",
+                "unread_uses": f"{escapes_total} use(s) that may do more than read the name, each a violation unless "
+                               f"allowlisted",
+            }
         facts["assumptions"].update(signed)
         problems: list = []
-        if sites_total == 0:
+        if ungiven:
+            problems.append("no file of the scope gives a value to " + ", ".join(ungiven))
+        elif sites_total == 0 and not hardware:
             # A name that is only mentioned (imported, documented, declared)
             # was given nothing, so nothing was judged.
             problems.append("declared sinks do not occur in scope (nothing there calls one"
@@ -2027,7 +2084,10 @@ class SinkEngine:
         # scope admitted by form, has mechanically decided nothing -- the
         # same vacuity as a scope the declared sinks never occur in, reached
         # by excepting the sites instead of by missing them.
-        if allowlisted_sites and not safe_by_form:
+        # What another declared signal holds is judged where that one is given
+        # its value, so signals that only copy each other decide nothing.
+        if (allowlisted_sites and not safe_by_form) or (
+                hardware and not violations and not ungiven and not set(safe_by_form) - {C.FORM_DECLARED}):
             problems.append(
                 f"every site this run flagged is a reviewed exception ({allowlisted_sites}) and no "
                 f"value at a guarded position was admitted by form, so the run establishes nothing "
@@ -2044,9 +2104,7 @@ class SinkEngine:
                 f"sites in scope")
         passed = not violations and not unclassifiable and not stale and not problems
         details = self._render(passed, facts, violations, unclassifiable, stale, problems)
-        report = EngineReport(passed, details, facts, evidence_hash, reports, problems, spec)
-        _remember(cache_key, report)
-        return report
+        return EngineReport(passed, details, facts, evidence_hash, reports, problems, spec)
 
     def _evidence_hash(self, files: list) -> str:
         spec = self.spec

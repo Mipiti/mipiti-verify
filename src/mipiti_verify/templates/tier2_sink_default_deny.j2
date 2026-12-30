@@ -25,6 +25,12 @@ form of every guarded argument. It failed the run on any file it could
 not read or parse, on a scope that matched nothing, and on any site it
 could not classify. Do not re-scan the code. Do not second-guess a form
 it recorded.
+Over a hardware description (sinks of kind `assign`) a sink is a signal or
+a port instead: every use of its name was read, under every condition and
+macro definition the files hold, and each value given to it is a site. The
+form `declared_sink` is what another declared sink holds, whose own sites
+are in the inventory. A signal of the same effect that is not declared is
+the gap to look for in criterion 1.
 
 Per-type criterion: answer YES only if ALL of the following hold in the
 inventory shown.
