@@ -88,7 +88,7 @@ from . import (
 from ..code_refs import SITE
 from ..file_access import digest_lines
 from ..languages import calls as C
-from ..languages import uses
+from ..languages import source_text, uses
 from ..languages.constants import Constants
 from ..languages.definitions import HDL_LANGUAGES, hash_of, language_of
 
@@ -1446,6 +1446,8 @@ class _TreeSitterBackend(_Places):
                                                           "local_function_statement", "abstract_class_declaration",
                                                           "class_specifier", "struct_specifier", "class")):
                 continue
+            if C.is_defined_outside_its_class(n):
+                continue
             if parent is not None and C.is_read_from(n):
                 # A module or type before a separator holds the names after it
                 # and is no function; so does a class whose construction is
@@ -1476,6 +1478,11 @@ class _TreeSitterBackend(_Places):
                 self._flag(report, n, "&", "a block is made from a name the source does not show")
             elif n.type in t.macro_definitions and "##" in C.text(n):
                 self._flag(report, n, "##", "a macro joins pieces into a name")
+        for n, name in C.named_otherwise(self.root, leaves, t.folds):
+            self._flag(report, n, name, f"what is declared as '{name}' is given another name for other files")
+        for n, name in C.called_or_declared(self.root, leaves, t.folds):
+            self._flag(report, n, name, f"'{name}' is declared here or called, as what stands before it is a type or a "
+                                        f"variable; write the call on its own, or the declaration outside the function")
         for n in C.computed_members(self.root, t):
             self._flag(report, n, C.leaf_name(n, t), "a member is taken by a name computed when the code runs")
         for n in C.functions_from_pieces(self.root, t):
@@ -1586,16 +1593,21 @@ def _parse_backend(rel: str, language: str, content: str, features: frozenset):
         return None, (
             f"unparsed: {rel} (the arguments at its sites cannot be read: {parser_problem(language)}; "
             f"or narrow the scope to the languages this install reads)")
+    parsed = content
     try:
         tree = parser.parse(content.encode("utf-8"))
         if tree.root_node.has_error:
             spelled = C.respelled(content, language)
             if spelled != content:
+                parsed = spelled
                 tree = parser.parse(spelled.encode("utf-8"))
     except Exception as e:  # noqa: BLE001 - a parser crash is "unparsed"
         return None, f"unparsed: {rel} ({type(e).__name__})"
     if tree.root_node.has_error:
         return None, f"unparsed: {rel} (the {language} grammar reports syntax errors)"
+    otherwise = source_text.differs(parsed, language, tree.root_node)
+    if otherwise:
+        return None, f"unparsed: {rel} ({otherwise})"
     return _TreeSitterBackend(rel, language, content, tree.root_node, table, features), ""
 
 
@@ -1726,9 +1738,11 @@ class SinkEngine:
             if not language:
                 return [], f"unclassifiable file in scope: {rel} (no language for its extension; make the scope exact)"
             try:
-                content = p.read_text(encoding="utf-8", errors="replace")
+                content = source_text.decode(p.read_bytes(), language)
             except OSError as e:
                 return [], f"unreadable file in scope: {rel} ({_os_reason(e)})"
+            except source_text.Unreadable as e:
+                return [], f"unparsed: {rel} ({e})"
             out.append((rel, language, content))
         return out, ""
 
@@ -2047,6 +2061,9 @@ class SinkEngine:
                     f"{allowlisted_sites} site(s) stand on a reviewed exception rather than on a "
                     f"form the run admitted; a run in which no site was admitted by form "
                     f"establishes nothing and is refused"),
+                "source_text": (
+                    "a file its compiler may read otherwise than its text shows is refused; an encoding or a "
+                    "language version set by the build is not seen"),
                 "metaprogramming": f"{escapes_total} escape site(s) (reflection, dynamic evaluation, macro bodies, sinks as values) counted as violations unless allowlisted",
                 "parser_fidelity": "; ".join(
                     f"{parser}:{sum(1 for p in facts['parser_by_file'].values() if p == parser)}"

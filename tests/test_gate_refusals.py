@@ -57,6 +57,16 @@ RETURNS = {
 OWNER = {"java": "A.gate", "csharp": "A.gate"}
 
 
+@pytest.mark.parametrize("name, line, gated", [
+    ("swift", "@Wrapped(send(v)) var a = 1", False), ("swift", "@Wrapped var a = 1", False), ("swift", "var a = 1", True),
+    ("kotlin", "@Marked(1) val a = 1", False), ("kotlin", "val a = 1", True)])
+def test_a_mark_on_a_declaration_before_the_check_may_run_code(name, line, gated):
+    before, check, rest = RETURNS[name].replace("@@", {"swift": "nil", "kotlin": "null"}[name]).partition("  if ")
+    text = f"{before}  {line}\n{check}{rest}"
+    why = judge(name, text, passes="true", on_refusal={"swift": "nil", "kotlin": "null"}[name])
+    assert (not why) is gated, why
+
+
 def _claim(name: str) -> dict:
     return {"function": OWNER.get(name, "gate"), "passes": "true", "before": ["wrap"]}
 

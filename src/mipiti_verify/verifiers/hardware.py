@@ -28,7 +28,8 @@ import re2
 from ..languages import calls as C
 from ..languages import preprocessor
 from ..languages.definitions import get_parser, parser_problem
-from ..languages.preprocessor import READ_ONLY_CALLS, Unreadable
+from ..languages.preprocessor import READ_ONLY_CALLS
+from ..languages.source_text import Unreadable, differs, line_of
 from .sound import PARSER_TREE_SITTER, ArgRecord, FileReport, _Places
 
 # How many texts one file may stand for before it is refused.
@@ -135,8 +136,12 @@ def _above(node, kinds) -> Optional[object]:
 
 def views_of(files: list) -> tuple:
     """``([View], problem)`` for ``files`` as ``(path, language, text)``."""
-    texts = {rel: content.removeprefix("\ufeff").encode("ascii", "replace").decode("ascii")
-             for rel, _language, content in files}
+    texts: dict = {}
+    for rel, language, content in files:
+        try:
+            texts[rel] = _in_ascii(content, language)
+        except Unreadable as e:
+            return [], f"unparsed: {rel} ({e})"
     known = preprocessor.Definitions()
     out: list = []
     for rel, language, _content in files:
@@ -167,6 +172,13 @@ def views_of(files: list) -> tuple:
             missing = next((p for p in one.includes if not _held(p, texts)), None)
             if missing is not None:
                 return [], f"unparsed: {rel} (it includes {missing}, which the scope does not hold)"
+            otherwise = differs(one.text, language, tree.root_node)
+            if otherwise:
+                return [], f"unparsed: {rel} ({otherwise})"
+            apart = _read_apart(tree.root_node, one.text, grammar)
+            if apart is not None:
+                return [], (f"unparsed: {rel} (at line {line_of(one.text, apart)} where a string ends can be read "
+                            f"two ways)")
             broken = _broken(tree.root_node, one)
             if broken in one.switched and len(held) < _MAX_TEXTS:
                 # Part of a statement for some tools alone: both are read.
@@ -182,11 +194,47 @@ def views_of(files: list) -> tuple:
     return out, ""
 
 
+def _in_ascii(content: str, language: str) -> str:
+    """``content`` with each character beyond ASCII in its comments replaced,
+    offsets kept. One anywhere else would make two texts the same."""
+    if content.isascii():
+        return content
+    found = preprocessor.vhdl_tokens(content) if language == "vhdl" else preprocessor.tokens(content)
+    for token in found:
+        if token.kind not in ("comment", "line_comment") and not token.text.isascii():
+            raise Unreadable(f"at line {line_of(content, token.start)} a character outside ASCII stands outside "
+                             f"the comments")
+    return content.encode("ascii", "replace").decode("ascii")
+
+
+def _read_apart(root, text: str, grammar: str) -> Optional[int]:
+    """Where the parser ends a string or a character other than the text's own
+    tokens do, or ``None``."""
+    try:
+        found = preprocessor.vhdl_tokens(text) if grammar == "vhdl" else preprocessor.tokens(text)
+    except Unreadable:
+        return 0
+    for token in found:
+        if token.kind not in ("string", "character"):
+            continue
+        node = root.descendant_for_byte_range(token.start, token.end)
+        while node is not None and node.start_byte == token.start and node.end_byte == token.end and (
+                not _QUOTED.search(node.type)) and node.parent is not None:
+            node = node.parent
+        # The parser takes a string's base as part of it.
+        if node is None or not _QUOTED.search(node.type) or node.end_byte != token.end or (
+                text[node.start_byte:token.start].strip() and not text[node.start_byte:token.start].isalnum()):
+            return token.start
+    return None
+
+
 def _held(path: str, texts: dict) -> bool:
     parts = [p for p in path.replace("\\", "/").split("/") if p not in ("", ".", "..")]
     return bool(parts) and any(rel.split("/")[-len(parts):] == parts for rel in texts)
 
 
+# The parsers' names for a string or a character, an operator's name included.
+_QUOTED = re2.compile(r"string|character|operator_symbol")
 # Nodes whose children stand on their own: taking whole ones out leaves what
 # the others mean as it was. In VHDL each ends where it ends itself.
 _VHDL_LISTS = frozenset({"design_file", "context_clause", "declarative_part", "concurrent_statement_part",

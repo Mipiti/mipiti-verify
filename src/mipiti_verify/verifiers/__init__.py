@@ -157,6 +157,17 @@ def safe_read_file(project_root: Path, file_param: str, max_size: int = 2 * 1024
     Returns file content as string, or None if file not found.
     Raises PathTraversalError if the path escapes the project root.
     """
+    path = _readable(project_root, file_param, max_size)
+    return path.read_text(encoding="utf-8", errors="replace") if path is not None else None
+
+
+def safe_read_bytes(project_root: Path, file_param: str, max_size: int = 2 * 1024 * 1024) -> bytes | None:
+    """``safe_read_file`` for a reader to which each byte matters."""
+    path = _readable(project_root, file_param, max_size)
+    return path.read_bytes() if path is not None else None
+
+
+def _readable(project_root: Path, file_param: str, max_size: int) -> Path | None:
     resolved = safe_resolve_path(project_root, file_param)
     if not resolved.is_file():
         return None
@@ -167,7 +178,7 @@ def safe_read_file(project_root: Path, file_param: str, max_size: int = 2 * 1024
     size = resolved.stat().st_size
     if size > max_size:
         raise PathTraversalError(f"File too large ({size} bytes, max {max_size}): {file_param}")
-    return resolved.read_text(encoding="utf-8", errors="replace")
+    return resolved
 
 
 # Bounds on a scope enumeration. A check that must read EVERY file a scope

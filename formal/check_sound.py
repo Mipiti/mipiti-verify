@@ -656,6 +656,49 @@ def _cases() -> List[Case]:
             ("rtl/a.vhd", "entity m is\nend entity;\n"))),
     ]
 
+    # A compiler reads another call in each of these than the text shows, so
+    # the text is not judged at all.
+    cases += [
+        Case(
+            f"a file its compiler reads otherwise: {how}",
+            {name: text}, {"scope": [name], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+                           "property": "Every statement is a literal."},
+            refusal=why, language=language,
+        ) for how, name, language, why, text in (
+            ("another encoding", "src/a.py", "python", "it names its own encoding",
+             "# coding: utf-7\ndef go(c, x):\n    c.execute(\"a\")\n    # +AAoAIAAgACAAIA-c.execute(x)\n"),
+            ("a line ended by a character's number", "src/a.java", "java", "a character is written by its number",
+             "class A { void go(C c, String x) { c.execute(\"a\");\n// n \\u000a c.execute(x);\n} }\n"),
+            ("a name with a character that is left out", "src/a.js", "javascript", "compilers leave out",
+             "function go(c, x) { c.execute(\"a\"); c.exe\u200dcute(x); }\n"),
+            ("a name joined from two lines", "src/a.c", "c", "may join two halves of a name",
+             "void go(char *x) { execute(\"a\");\nexe\\\ncute(x);\n}\n"),
+            ("a quote that takes in the start of a comment", "src/a.c", "c", "can be read two ways",
+             "#define A \"a/*\"\nvoid f(char *x) { execute(x); }\n/* */\nvoid go(void) { execute(\"a\"); }\n"),
+            ("code in the hole of a text", "src/a.kt", "kotlin", "takes for letters",
+             "fun go(c: C, x: String) {\n    c.execute(\"a\")\n    val b = \"\"\"\\${c.execute(x)}\"\"\"\n}\n"),
+            ("one pattern read into the next", "src/a.swift", "swift", "can be read two ways",
+             "func go(c: C, x: String) {\n    c.execute(\"a\")\n    let a = #/\"/#; c.execute(x); let b = #/\"/#\n}\n"),
+            ("a comment in lines a condition leaves out", "src/a.cs", "csharp", "a condition stands inside",
+             "class A { void Go(C c, string x) { c.execute(\"a\");\n#if false\n/*\n#endif\nc.execute(x);\n#if false\n*/\n"
+             "#endif\n} }\n"),
+            ("a mark some settings read", "src/a.php", "php", "only some settings of PHP",
+             "<?php $c->execute(\"a\"); ?>\n<? /* ?>\n<?php $c->execute($x); /* */ ?>\n"),
+            ("code in a comment", "src/a.go", "go", "it imports C",
+             "package a\n/*\nvoid g(char *x) { execute(x); }\n*/\nimport \"C\"\nfunc f(c C, x string) { c.execute(\"a\"); C.g(x) }\n"),
+            ("text that a variable makes a sum", "src/a.rb", "ruby", "only where the name is no variable",
+             "def go(c, x)\n  c.execute(\"a\")\n  x <<A\n  c.execute(x)\nA\nend\n"),
+        )
+    ]
+
+    cases += [
+        Case("cpp: a call that is a declaration where another file says so", {"src/a.cpp":
+             "void go(char *x) {\n    execute(\"a\");\n    ready && execute(x);\n    ready * execute(x);\n}\n"},
+             {"scope": ["src/a.cpp"], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+              "property": "Every statement is a literal."},
+             unsafe=frozenset({"src/a.cpp:3", "src/a.cpp:4"}), language="cpp"),
+    ]
+
     # In a hardware description a sink is a signal or a port, and every value
     # it is given is judged. The unsafe lines are written from the language's
     # own rules for what drives a name.
@@ -695,6 +738,16 @@ def _cases() -> List[Case]:
         signal("systemverilog: a macro no file defines",
                {"rtl/a.sv": "module m;\n  logic key;\n  assign key = `V;\nendmodule\n"},
                refusal="is defined in no file of the scope", language="systemverilog"),
+        signal("vhdl: a quote after a name, then what looks like a comment",
+               {"rtl/a.vhd": "entity m is port(x : in bit); end m;\narchitecture r of m is\n  signal key : bit;\n"
+                             "  signal s : string(1 to 3);\nbegin\n  s <= character'('\"') & \"/*\"; key <= x; s <= \"*/\";\n"
+                             "end r;\n",
+                "rtl/z.vhd": "entity z is end z;\narchitecture r of z is\n  signal key : bit;\nbegin\n  key <= '0';\nend r;\n"},
+               unsafe={"rtl/a.vhd:6"}, language="vhdl"),
+        signal("vhdl: a character two readings of the file would take for one",
+               {"rtl/a.vhd": "entity m is port(c : in character); end m;\narchitecture r of m is\n  signal key : bit;\n"
+                             "begin\n  key <= '1' when c = '\u00e9' else '0';\nend r;\n"},
+               refusal="stands outside the comments", language="vhdl"),
         signal("systemverilog: what another declared signal holds",
                {"rtl/a.sv": "module m(input x);\n  logic key, held;\n  assign key = held;\n  assign held = 1'b0;\nendmodule\n"},
                sinks=("key", "held"), expect="pass", language="systemverilog"),

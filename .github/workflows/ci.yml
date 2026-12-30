@@ -492,6 +492,14 @@ jobs:
             printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> sc_check.cfg
             expect_violation sc_check.cfg SinkCalls.tla "$p" "$m" || exit 1
           done
+          echo "--- TLC: SourceText (NoneUnseen) ---"
+          tlc -config SourceText.cfg SourceText.tla
+          for pair in odd_read:NoneUnseen left_out_read:NoneUnseen none:WitFound none:WitHidden none:WitRefused; do
+            m=${pair%%:*}; p=${pair##*:}
+            sed -e "s/Mutant = \"none\"/Mutant = \"$m\"/" -e '/^INVARIANTS/,$d' SourceText.cfg > st_check.cfg
+            printf 'INVARIANTS\n    %s\nCHECK_DEADLOCK FALSE\n' "$p" >> st_check.cfg
+            expect_violation st_check.cfg SourceText.tla "$p" "$m" || exit 1
+          done
           echo "--- TLC: HardwareNames (NoneGiven, EachJudged) ---"
           tlc -config HardwareNames.cfg HardwareNames.tla
           tlc -config HardwareNames_two.cfg HardwareNames.tla

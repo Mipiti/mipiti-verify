@@ -20,6 +20,7 @@ from dataclasses import dataclass, field as dc_field
 from typing import Iterator, Optional
 
 from . import calls as C
+from . import source_text
 from . import uses as U
 from .definitions import (
     _TS_GRAMMARS, _is_definition, _node_name, _owner_of, get_parser, node_text, parser_problem, walk,
@@ -590,9 +591,13 @@ class _ParsedFile(SourceFile):
             raise Unread(f"functions in {language} are not read")
         if parser is None:
             raise Unread(f"no parser for {language} ({parser_problem(language)})")
-        self.root = parser.parse(C.respelled(content, language).encode("utf-8")).root_node
+        parsed = C.respelled(content, language)
+        self.root = parser.parse(parsed.encode("utf-8")).root_node
         if self.root.has_error:
             raise Unread("the parser reports an error in the file")
+        otherwise = source_text.differs(parsed, language, self.root)
+        if otherwise:
+            raise Unread(otherwise)
         self.functions = C.function_types(language)
 
     # -- the function -----------------------------------------------------
@@ -1098,7 +1103,8 @@ class _ParsedFile(SourceFile):
         return None
 
     def _declaration(self, node) -> tuple:
-        if any(node_text(c) in _DECLARED_OTHERWISE or c.type in ("modifiers",) and "@" in node_text(c)
+        # A mark on a declaration may run code of its own (a Swift wrapper).
+        if any(node_text(c) in _DECLARED_OTHERWISE or c.type in ("modifiers", "attribute") and "@" in node_text(c)
                for c in node.children) or node.child_by_field_name("alternative") is not None:
             return self._unread(node)
         pairs = []
@@ -1460,6 +1466,10 @@ def _tail_settled(body: tuple) -> bool:
 
 def read_file(language: str, content: str) -> SourceFile:
     """A file ready to have its functions read. Raises :class:`Unread`."""
+    try:
+        source_text.examine(content, language)
+    except source_text.Unreadable as e:
+        raise Unread(str(e)) from None
     if language == "python":
         return _PythonFile(content)
     if language in _REWRITTEN:

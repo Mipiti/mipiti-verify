@@ -39,7 +39,8 @@ def test_the_grammar_covers_every_language_the_claim_names():
     line = next(ln for ln in result.stdout.splitlines() if ln.startswith("Programs:"))
     count = int(line.split()[1])
     languages = line.split(" across ", 1)[1].split(", ")
-    assert set(languages) == {"go", "javascript", "python", "rust", "systemverilog", "vhdl"}, line
+    assert set(languages) == {"c", "cpp", "csharp", "go", "java", "javascript", "kotlin", "php", "python", "ruby",
+                              "rust", "swift", "systemverilog", "vhdl"}, line
     # A floor, not an equality: adding a program is ordinary, dropping the
     # coverage of a whole language is what this guards.
     assert count >= 40, line

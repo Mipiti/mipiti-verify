@@ -118,14 +118,10 @@ def test_a_call_in_a_nested_function_is_named_by_the_outermost(tmp_path):
     assert not _check(tmp_path, {"src/a.py": text.replace("x = q", "x = input()")}, entries).passed
 
 
-def test_a_line_ended_by_a_lone_carriage_return_is_part_of_the_name(tmp_path):
-    def entries(text: str) -> list:
-        (tmp_path / "src").mkdir(exist_ok=True)
-        (tmp_path / "src/a.py").write_bytes(text.encode())
-        return [e["site"] for e, *_ in open_sites(run_engine(PARAMS, tmp_path, MODE_DEFAULT_DENY))]
-
-    first = entries("a = 1\rb = 2\rdef f(x):\r    y = x\r    run(y)\r")
-    assert len(first) == 1 and first != entries("a = 1\rb = 2\rdef f(x):\r    y = z\r    run(y)\r")
+def test_lines_ended_by_a_lone_carriage_return_are_refused(tmp_path):
+    (tmp_path / "src").mkdir(exist_ok=True)
+    (tmp_path / "src/a.py").write_bytes(b"a = 1\rdef f(x):\r    y = x\r    run(y)\r")
+    assert "at line 1 a carriage return stands alone" in run_engine(PARAMS, tmp_path, MODE_DEFAULT_DENY).details
 
 
 @pytest.mark.parametrize("language, line", _flat(CALLED_ON) + _flat(NAMED))

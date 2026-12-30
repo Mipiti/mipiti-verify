@@ -19,10 +19,7 @@ from dataclasses import dataclass, field, replace
 from itertools import product
 from typing import Iterator, Optional
 
-
-class Unreadable(ValueError):
-    """Why the text a build compiles cannot be told from the files."""
-
+from .source_text import Unreadable, line_of
 
 _TOKEN = re.compile(
     r"(?P<continued>\\\r?\n)|(?P<newline>\r?\n)|(?P<space>[ \t\f\r]+)"
@@ -635,7 +632,73 @@ def _conditions(text: str) -> tuple:
     return "".join(out), pieces, switched
 
 
-_VHDL_ASIDE = re.compile(r'(--[^\n]*|/\*.*?\*/)|"(?:[^"\n]|"")*"|\'[^\n]\'|\\[^\\\n]+\\|`', re.S)
+_VHDL_TOKEN = re.compile(
+    r"(?P<comment>--[^\n]*|/\*(?:[^*]|\*+[^*/])*\*+/)"
+    r'|(?P<string>"(?:[^"\n]|"")*")|(?P<escaped>\\(?:[^\\\n]|\\\\)+\\)|(?P<name>[A-Za-z]\w*)'
+    r"|(?P<number>[0-9][\w.]*)|(?P<space>\s+)|(?P<other>.)")
+_VHDL_WORDS = frozenset(
+    "abs access after alias and architecture array assert attribute begin block body buffer bus case component "
+    "configuration constant disconnect downto else elsif end entity exit file for function generate generic group "
+    "guarded if impure in inertial inout is label library linkage literal loop map mod nand new next nor not null of "
+    "on open or others out package port postponed procedure process pure range record register reject rem report "
+    "return rol ror select severity shared signal sla sll sra srl subtype then to transport type unaffected units "
+    "until use variable wait when while with xnor xor".split())
+# Words of the language in its newer versions alone, and names in the others.
+_VHDL_NEWER = frozenset(
+    "assume assume_guarantee context cover default fairness force parameter private property protected release "
+    "restrict restrict_guarantee sequence strong view vmode vprop vunit".split())
+
+
+def vhdl_tokens(text: str) -> list[Token]:
+    """The tokens of a VHDL file. A quote after a name asks for one of its
+    attributes or gives it a type, and starts no character: what follows a
+    character may be a string or a comment, so which it is decides what the
+    rest of the file says."""
+    out: list = []
+    before: Optional[Token] = None      # the last token that is neither a space nor a comment
+    marks = False                       # whether a quote after a name stands before that
+    at = 0
+    while at < len(text):
+        m = _VHDL_TOKEN.match(text, at)
+        kind, word = m.lastgroup, m.group()
+        if kind == "other":
+            if word == "`":
+                raise Unreadable("a tool directive decides which of its lines are compiled")
+            if word in '"%\\' or text.startswith("/*", at):
+                raise Unreadable(f"at line {line_of(text, at)} a string, a name or a comment that does not end")
+            if word == "'":
+                named = _named_before(before, marks)
+                if named is None:
+                    raise Unreadable(f"at line {line_of(text, at)} a quote that versions of the language read "
+                                     f"differently")
+                if named:
+                    kind = "mark"
+                elif text[at + 2:at + 3] == "'" and text[at + 1] != "\n":
+                    kind, word = "character", text[at:at + 3]
+                else:
+                    raise Unreadable(f"at line {line_of(text, at)} a quote that starts nothing")
+        token = Token(kind, word, at, at + len(word))
+        out.append(token)
+        at = token.end
+        if kind not in ("space", "comment"):
+            marks = before is not None and before.kind == "mark"
+            before = token
+    return out
+
+
+def _named_before(token: Optional[Token], marks: bool) -> Optional[bool]:
+    """Whether what stands before a quote is a name, or ``None`` where the
+    version of the language decides."""
+    if token is None:
+        return False
+    if token.kind == "name":
+        word = token.text.lower()
+        if marks or word == "all":
+            return True
+        return None if word in _VHDL_NEWER else word not in _VHDL_WORDS
+    if token.kind in ("string", "character", "number", "mark"):
+        return None
+    return token.kind == "escaped" or token.text in (")", "]")
 
 
 def read_vhdl(text: str) -> Text:
@@ -644,15 +707,13 @@ def read_vhdl(text: str) -> Text:
     out = list(text)
     pieces: list = []
     off: dict = {}
-    for m in _VHDL_ASIDE.finditer(text):
-        if m.group() == "`":
-            raise Unreadable("a tool directive decides which of its lines are compiled")
-        if m.group(1) is None:
+    for token in vhdl_tokens(text):
+        if token.kind != "comment":
             continue
-        found = switch(m.group())
+        found = switch(token.text)
         if found is not None:
-            _switched(off, pieces, *found, m.start(), m.end())
-        out[m.start():m.end()] = [c if c == "\n" else " " for c in m.group()]
+            _switched(off, pieces, *found, token.start, token.end)
+        out[token.start:token.end] = [c if c == "\n" else " " for c in token.text]
     if off:
         raise Unreadable("a condition that does not end")
     return Text("".join(out), pieces, [], [], [], list(pieces))

@@ -32,10 +32,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
 
-from . import SOUNDNESS_FUNCTION, PathTraversalError, VerifierResult, register, safe_read_file
+from . import SOUNDNESS_FUNCTION, PathTraversalError, VerifierResult, register, safe_read_bytes, safe_read_file
 from ..definition_extract import extract_definition
 from ..languages import statements as S
 from ..languages.definitions import language_of
+from ..languages.source_text import Unreadable, characters
 
 RETURNS, TRUE, FALSE, NULL, ZERO, ONE, NONNEGATIVE = (
     "returns", "true", "false", "null", "zero", "one", "nonnegative")
@@ -593,11 +594,15 @@ class FunctionGatedVerifier:
         if params.get("target"):
             raise ValueError("This assertion type verifies a repository file and does not accept a 'target'")
         try:
-            content = safe_read_file(project_root, claim.file)
+            data = safe_read_bytes(project_root, claim.file)
         except PathTraversalError as e:
             return VerifierResult(False, str(e), facts=_facts(False, 0))
-        if content is None:
+        if data is None:
             return VerifierResult(False, f"File not found: {claim.file}", facts=_facts(False, 0))
+        try:
+            content = characters(data)
+        except Unreadable as e:
+            return VerifierResult(False, f"'{claim.function}' is not shown to be gated: {e}", facts=_facts(False, 1))
         found, line = read_gate(claim, content)
         facts = _facts(line > 0, len(found))
         if found:

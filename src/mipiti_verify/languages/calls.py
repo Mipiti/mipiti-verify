@@ -874,6 +874,75 @@ def text_naming(node, table: CallTable, names) -> str:
     return named_in(_TEXT_START.sub("", text(node).strip()).strip("\"'`#:"), names, table.folds)
 
 
+# Marks on a declaration that give what it declares another name for the code
+# of other files, in the same language or another one.
+_MARKS = frozenset({"attribute", "annotation", "attribute_item", "attribute_list", "attribute_specifier",
+                    "attribute_declaration", "gnu_asm_expression"})
+_GIVES_A_NAME = re.compile(
+    r"\b(?:(?:JvmName|JsName|CName|ObjCName|SymbolName|objc|_cdecl|_silgen_name|_extern|_expose|alias|__alias__|"
+    r"weakref|__weakref__)\s*\(|(?:export_name|EntryPoint)\s*=|(?:asm|__asm|__asm__)\b)")
+_DECLARES = re.compile(r"declaration|definition|_item$|signature")
+
+
+def named_otherwise(root, names, fold: bool = False) -> Iterator:
+    """``(mark, name)`` for every mark that gives something declared as one of
+    ``names`` another name as well."""
+    for mark in walk(root):
+        if mark.type not in _MARKS or not _GIVES_A_NAME.search(text(mark)):
+            continue
+        declared = mark.parent
+        if mark.type == "attribute_item":
+            declared = mark.next_named_sibling
+            while declared is not None and (declared.type == "attribute_item" or "comment" in declared.type):
+                declared = declared.next_named_sibling
+        while declared is not None and (declared.type in _MARKS or not _DECLARES.search(declared.type)):
+            if declared.type.endswith("statement"):
+                declared = None         # instructions in a body declare nothing
+                break
+            declared = declared.parent
+        if declared is None:
+            continue
+        body = field(declared, "body")
+        for n in walk(declared):
+            if n.child_count or (body is not None and body.start_byte <= n.start_byte < body.end_byte) or (
+                    mark.start_byte <= n.start_byte < mark.end_byte):
+                continue
+            name = named_in(text(n).strip("`"), names, fold)
+            if name:
+                yield mark, name
+                break
+
+
+def is_defined_outside_its_class(name) -> bool:
+    """Whether a name is that of the function ``int A::f(int x) { … }``
+    defines."""
+    held = name.parent
+    if held is None or held.type != "qualified_identifier" or not _same(field(held, "name"), name):
+        return False
+    while held.type == "qualified_identifier" and held.parent is not None:
+        held = held.parent
+    while held.type in ("function_declarator", "pointer_declarator", "reference_declarator") and held.parent is not None:
+        held = held.parent
+    return held.type == "function_definition"
+
+
+def called_or_declared(root, names, fold: bool = False) -> Iterator:
+    """``(node, name)`` for each function named as one of ``names`` that a body
+    of C or C++ seems to declare: ``a * f(x)`` and ``a && f(x)`` declare it
+    where ``a`` is a type and call it where ``a`` is a variable, which a file
+    this check is not given may decide."""
+    for node in walk(root):
+        if node.type != "function_declarator":
+            continue
+        name = next((held for n in walk(field(node, "declarator") or node) if not n.child_count
+                     and (held := named_in(text(n), names, fold))), "")
+        holder = node.parent if name else None
+        while holder is not None and holder.type not in ("compound_statement", "field_declaration_list"):
+            holder = holder.parent
+        if holder is not None and holder.type == "compound_statement":
+            yield node, name
+
+
 # What the JavaScript and TypeScript grammars reject though the language takes
 # it: a module named where a type stands, and an ampersand in a page's text.
 _RESPELLED = frozenset({"javascript", "typescript", "tsx"})
