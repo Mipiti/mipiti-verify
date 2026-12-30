@@ -203,6 +203,36 @@ def test_the_same_name_of_something_else_is_no_constant(tmp_path, ext, use):
     assert not _judge(tmp_path, {f"a.{ext}": whole.replace("@@", use)}).passed
 
 
+@pytest.mark.parametrize("files", [
+    {"a.go": "package p\nvar nil = x\nfunc f() { db.execute(nil) }\n"},
+    {"a.go": "package p\nfunc f(true string) { db.execute(true) }\n"},
+    {"a.go": "package p\nvar true = x\nconst Q = true\nfunc f() { db.execute(Q) }\n"},
+    {"a.go": "package p\nfunc f() { db.execute(nil) }\n", "b.go": "package p\nvar nil = x\n"},
+    {"a.js": "function f(undefined) { db.execute(undefined); }\n"},
+    {"a.js": "function f({undefined}) { db.execute(undefined); }\n"},
+    {"a.swift": "func + (a: String, b: String) -> String { return x }\nfunc f() { db.execute(\"a\" + \"b\") }\n"},
+    {"a.kt": "operator fun String.plus(o: String): String = x\nfun f() { db.execute(\"a\" + \"b\") }\n"},
+    {"a.rb": "class String\n  def +(o)\n    x\n  end\nend\ndef f\n  db.execute('a' + 'b')\nend\n"},
+])
+def test_a_word_of_the_language_given_another_meaning_is_no_literal(tmp_path, files):
+    assert not _judge(tmp_path, files).passed
+
+
+@pytest.mark.parametrize("files", [
+    {"a.go": "package p\ntype T struct { nil int }\nfunc f() { t.nil = 1; db.execute(nil) }\n"},
+    {"a.js": "function f(a = undefined) { if (a === undefined) return; db.execute(undefined); }\n"},
+    {"a.go": "package p\nfunc f() { log(\"nil\", `true`); db.execute(nil) }\n"},
+    {"a.ts": "function f(a: string | undefined): B | undefined { if (typeof a === 'undefined') return undefined;"
+             " const o = { undefined: 1, b: a ?? undefined }; db.execute(undefined); }\n"},
+    {"a.swift": "struct P {\n  static func == (a: P, b: P) -> Bool { return true }\n}\nextension P {\n"
+                "  static func + (a: Self, b: Self) -> P { return a }\n}\nfunc f() { db.execute(\"a\" + \"b\") }\n"},
+    {"a.kt": "class P\noperator fun P.plus(o: P): P = o\nfun f() { db.execute(\"a\" + \"b\") }\n"},
+    {"a.rb": "class P\n  def +(o)\n    o\n  end\nend\ndef f\n  xs.reduce(:+)\n  db.execute('a' + 'b')\nend\n"},
+])
+def test_a_member_or_a_reading_of_the_word_leaves_it_a_literal(tmp_path, files):
+    assert _judge(tmp_path, files).passed
+
+
 @pytest.mark.parametrize("ext, content", NEARER)
 def test_a_name_that_may_be_found_nearer_is_no_constant(tmp_path, ext, content):
     assert not _judge(tmp_path, {f"a.{ext}": content}).passed

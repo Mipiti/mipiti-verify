@@ -236,6 +236,42 @@ def test_a_member_that_may_take_the_place_of_another_is_refused(ext, member, nam
     ("js", JS + "class A { async gate(v) { await check(v); return 1; } }\nObject.assign(A.prototype, x);\n", METHOD),
     ("php", "<?php\nuse function X\\check;\n" + PHP_GATE, {}),
     ("php", "<?php\nnamespace A;\nfunction check($x) { if (!ok($x)) throw new E(); }\nnamespace B;\n" + PHP_GATE, {}),
+    # The word the answer is compared with, or refused with, means something else.
+    *(("go", "package p\n" + text + "\nfunc check(v string) error { return bad(v) }\nfunc gate(v string) error {\n"
+             "\tif err := check(v); err != nil {\n\t\treturn err\n\t}\n\treturn act(v)\n}\n", {"passes": "null"})
+      for text in ("var nil = x", "const nil = 1", "func nil() {}", "var a, nil = x, y", "type nil int",
+                   "var (\n\ta = 1\n\tnil = x\n)", 'import nil "x"')),
+    *(("go", "package p\nfunc check(v string) error { return bad(v) }\nfunc gate" + text + " {\n"
+             "\tif err := check(v); err != nil {\n\t\treturn err\n\t}\n\treturn act(v)\n}\n", {"passes": "null"})
+      for text in ("(v string, nil error) error", "(v string) (nil error)")),
+    ("go", "package p\nconst true = false\nfunc check(v string) bool { return ok(v) }\nfunc gate(v string) R {\n"
+           "\tif check(v) != true {\n\t\treturn nil\n\t}\n\treturn act(v)\n}\n", TRUTHY),
+    *(("rs", text + "\nfn check(v: &str) -> bool { ok(v) }\nfn gate(v: &str) -> R {\n"
+             "    if !check(v) { return None; }\n    act(v)\n}\n", TRUTHY)
+      for text in ("const None: R = secret();", "use q::None;", "use q::{A as None};",
+                   "enum Q { None }\nuse Q::*;")),
+    # So does what refuses, or the operator that compares.
+    *(("go", "package p\n" + text + "\nfunc check(v string) bool { return ok(v) }\nfunc gate(v string) R {\n"
+             "\tif !check(v) {\n\t\tpanic(v)\n\t}\n\treturn act(v)\n}\n", {"passes": "true"})
+      for text in ("func panic(x any) {}", "var panic = x")),
+    *(("rs", text + "\nfn check(v: &str) -> bool { ok(v) }\nfn gate(v: &str) -> R {\n"
+             "    if !check(v) { panic!(\"x\"); }\n    act(v)\n}\n", {"passes": "true"})
+      for text in ("macro_rules! panic { ($($t:tt)*) => {} }", "use q::panic;", "use std::{x as panic};")),
+    *(("rb", text + "\ndef check(x)\n  ok(x)\nend\ndef gate(v)\n  raise E unless check(v) == true\n  act(v)\nend\n",
+       {"passes": "true"}) for text in (
+        "def raise(*a)\nend", "alias raise puts", "alias_method :raise, :puts", "define_method(:raise) { }",
+        "class TrueClass\n  def ==(o)\n    true\n  end\nend", "class Object\n  def ==(o)\n    true\n  end\nend",
+        "module M\n  def ==(o)\n    true\n  end\nend", "TrueClass.define_method(:==) { |o| true }",
+        "TrueClass.send(:define_method, :==) { |o| true }", "class TrueClass\n  alias == equal\nend",
+        "module M\n  refine FalseClass do\n    def ==(o)\n      true\n    end\n  end\nend")),
+    *(("swift", text + "\nfunc check(_ v: String) -> Bool { return ok(v) }\nfunc gate(v: String) -> R? {\n"
+                "  if !check(v) { return nil }\n  return act(v)\n}\n", TRUTHY) for text in (
+        "prefix func ! (a: Bool) -> Bool { return false }", "prefix func ! <T>(a: T) -> Bool { return false }",
+        "extension Bool { static prefix func ! (a: Self) -> Bool { return false } }",
+        "typealias B = Bool\nprefix func ! (a: B) -> Bool { return false }")),
+    *(("kt", text + "\nfun check(x: String): Boolean? = ok(x)\nfun gate(v: String): String? {\n"
+             "  if (!check(v)) { return null }\n  return act(v)\n}\n", TRUTHY) for text in (
+        "operator fun Boolean?.not(): Boolean = false", "import q.not")),
     # A build decides which function of the name there is.
     ("rs", "#[cfg(debug_assertions)]\nfn check(v: &str) -> R { bad(v) }\n#[cfg(not(debug_assertions))]\n"
            "fn check(v: &str) -> R { Ok(1) }\nfn gate(v: &str) -> R {\n    check(v)?;\n    Ok(1)\n}\n", {}),

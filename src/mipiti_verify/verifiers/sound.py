@@ -1563,6 +1563,8 @@ class _TreeSitterBackend(_Places):
             self._flag(report, n, C.leaf_name(n, t), "a member is taken by a name computed when the code runs")
         for n in C.functions_from_pieces(self.root, t):
             self._flag(report, n, "[]", "a function is named by text put together when the code runs")
+        for n in uses.meanings_changed(self.root, self.language, t):
+            self._flag(report, n, "", "a word or an operator of the language is given another meaning")
         for n in C.written_in_codes(self.root, t):
             self._flag(report, n, C.text(n), "a name is written with a letter's code")
 

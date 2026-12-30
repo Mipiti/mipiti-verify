@@ -1178,7 +1178,7 @@ Whatever the check cannot read is a failure, never a pass with a remark. That in
 
 **The names must keep their functions.** Every place the file writes the function's name or the check's must be one the reader knows leaves it as it is: read, called, handed over, declared once. Anything else fails, whether or not it is known to change the name, and so does a file that runs text as code or stores under a name computed when it runs, and a check that a build may leave out or swap (`#[cfg]`, `#if`).
 
-What a pass does not say: that the check refuses what it should, which a signed test (`test_attested`) shows and tier 2 judges; that no other function does the same thing unchecked; and that nothing outside the file replaces the function or its check, while the program runs or by a class that extends its own. It is a claim about one function, not about a system.
+What a pass does not say: that the check refuses what it should, which a signed test (`test_attested`) shows and tier 2 judges; that no other function does the same thing unchecked; and that nothing outside the file replaces the function or its check, while the program runs or by a class that extends its own, or gives a word or an operator of the language another meaning (another file of a Go package may declare `nil`, another Ruby file may reopen `String`). A file that does so itself is refused, here and by the sink checks. It is a claim about one function, not about a system.
 
 **Tier 2 (Semantic)** — AI evaluates whether matched code actually implements the control's intent. Supports OpenAI, Anthropic, and Ollama (local).
 

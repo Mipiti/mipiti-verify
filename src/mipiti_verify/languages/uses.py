@@ -401,6 +401,136 @@ def changes(root, table, language: str, names: Names) -> Iterator[tuple]:
         yield _line(n), why
 
 
+#: Words read as a value of the language's own, which a file may still declare.
+_WORDS = {"go": frozenset({"nil", "true", "false"}), "rust": frozenset({"None", "Ok", "Err"}),
+          **{language: frozenset({"undefined"}) for language in _SCRIPTS}}
+
+
+#: Functions and macros of the language's own that refuse, which a file may declare too.
+_REFUSALS = {"go": frozenset({"panic"}), "rust": frozenset({"panic", "unreachable"}),
+             "ruby": frozenset({"raise", "fail"})}
+#: The classes of what Ruby writes as a literal, and what those classes are made from.
+_RUBY_CORE = frozenset({"BasicObject", "Object", "Kernel", "Comparable", "Enumerable", "Module", "Class", "TrueClass",
+                        "FalseClass", "NilClass", "Numeric", "Integer", "Float", "Rational", "Complex", "String",
+                        "Symbol", "Array", "Hash"})
+_RUBY_DEFINES = frozenset({"define_method", "define_singleton_method", "alias_method"})
+#: Kotlin's names for the operators that are read.
+_KOTLIN_OPERATORS = frozenset({"not", "plus", "compareTo", "unaryMinus", "unaryPlus"})
+
+
+def meanings_changed(root, language: str, table, refusals: bool = False) -> Iterator:
+    """Every place that gives a word or an operator of the language another
+    meaning, and with ``refusals`` a function of its own that refuses."""
+    words = _WORDS.get(language, frozenset())
+    if refusals:
+        words |= _REFUSALS.get(language, frozenset())
+    yield from _operators_given_anew(root, language)
+    if language == "ruby":
+        yield from _ruby_names_given_anew(root, table, words)
+    else:
+        yield from _words_given_anew(root, language, table, words)
+
+
+def _ruby_names_given_anew(root, table, words: frozenset) -> Iterator:
+    for n in walk(root):
+        if n.type in ("simple_symbol", "string") and node_text(n).strip(":\"'") in words:
+            if n.parent.type == "argument_list":
+                yield n                 # it may name the function another is made as
+        elif n.type == "identifier" and node_text(n) in words and use_of(n, table, "ruby") != READ:
+            yield n
+
+
+def _operators_given_anew(root, language: str) -> Iterator:
+    """Every operator the file defines for values that are not of a type it
+    declares itself: they may be those a literal or a check's answer is of."""
+    if language not in ("ruby", "swift", "kotlin"):
+        return
+    nodes = list(walk(root))
+    declared = {node_text(name) for n in nodes if n.type == "class_declaration"
+                for name in n.children if name.type == "type_identifier"}
+    for n in nodes:
+        if language == "ruby":
+            if n.type == "method" and any(c.type == "operator" for c in n.children) and not _of_own_class(n):
+                yield n
+            elif n.type == "alias" and any(c.type == "operator" for c in walk(n)) and not _of_own_class(n):
+                yield n
+            elif n.type == "argument_list" and _defines_operator(n):
+                yield n
+        elif n.type != "function_declaration":
+            if language == "kotlin" and n.type == "import_header" \
+                    and re.split(r"[.\s]+", node_text(n).strip())[-1] in _KOTLIN_OPERATORS:
+                yield n
+        elif language == "swift":
+            if any(c.type == "simple_identifier" for c in n.children):
+                continue
+            taken = {node_text(k) for c in n.children if c.type == "parameter" for k in _kids(c)[-1:]}
+            if not taken & (declared | ({"Self"} if _in_declared(n, declared) else set())):
+                yield n
+        elif any(c.type == "receiver_type" for c in n.children):
+            name = next((node_text(c) for c in n.children if c.type == "simple_identifier"), "")
+            given = next(node_text(c) for c in n.children if c.type == "receiver_type")
+            if name in _KOTLIN_OPERATORS and given.strip("?() ").split("<")[0] not in declared:
+                yield n
+
+
+def _of_own_class(node) -> bool:
+    """Whether a Ruby method is one of a class that no literal is of."""
+    holder = node.parent
+    while holder is not None and holder.type in ("body_statement", "begin", "if", "unless", "then", "else"):
+        holder = holder.parent
+    return holder is not None and holder.type == "class" \
+        and node_text(holder.child_by_field_name("name")).split("::")[-1] not in _RUBY_CORE
+
+
+def _defines_operator(arguments) -> bool:
+    called = node_text(arguments.parent.child_by_field_name("method"))
+    given = [node_text(c).strip(":\"'") for c in _kids(arguments)]
+    return (called in _RUBY_DEFINES or any(g in _RUBY_DEFINES for g in given)) \
+        and any(g and not re.search(r"\w", g) for g in given)
+
+
+def _in_declared(node, declared: set) -> bool:
+    """Whether a Swift function is in a type the file declares, or adds to one."""
+    while node is not None and node.type != "class_declaration":
+        node = node.parent
+    return node is not None and any(
+        c.type in ("type_identifier", "user_type") and node_text(c) in declared for c in node.children[:4])
+
+
+def _words_given_anew(root, language: str, table, words: frozenset) -> Iterator:
+    opened = language == "rust" and any(n.type == "use_wildcard" for n in walk(root))
+    for n in walk(root) if words else ():
+        # A member, a label, a piece of text and a type are no value of the word.
+        if n.children or node_text(n) not in words or n.type in (
+                "field_identifier", "property_identifier", "label_name", "statement_identifier", "string_fragment",
+                "interpreted_string_literal_content", "raw_string_literal_content", "jsx_text") \
+                or n.parent.type == "literal_type":
+            continue
+        if language == "rust":
+            # A pattern may name it, and an enum's own is another only once opened.
+            above = n.parent
+            if above.type == "enum_variant" and opened or above.type in ("const_item", "static_item") \
+                    and _field(above, n) == "name" or above.type == "macro_definition" \
+                    or _is_within(n, "use_declaration") and not _is_the_language_s_own(n):
+                yield n
+        elif language == "go" and n.type not in words and node_text(n) != "panic" or use_of(n, table, language) != READ:
+            yield n
+
+
+def _is_the_language_s_own(name) -> bool:
+    """``use std::panic;``: what the word already is."""
+    kept = name.parent.type != "use_as_clause"
+    while name.type != "use_declaration":
+        name = name.parent
+    return kept and re.match(r"use\s+(std|core)::", node_text(name)) is not None
+
+
+def _is_within(node, kind: str) -> bool:
+    while node is not None and node.type != kind:
+        node = node.parent
+    return node is not None
+
+
 def _under_its_own_name(name, text: str) -> bool:
     """``module.exports.f = f``: a member is given the function of that name."""
     holder = name.parent

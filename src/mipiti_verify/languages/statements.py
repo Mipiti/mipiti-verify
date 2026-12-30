@@ -838,6 +838,8 @@ class _ParsedFile(SourceFile):
     def changes(self, function: str, check: str) -> list:
         names, between = _kept(function, check)
         out = list(U.changes(self.root, self.table, self.language, names))
+        out += [(n.start_point[0] + 1, "a word or an operator of the language is given another meaning here")
+                for n in U.meanings_changed(self.root, self.language, self.table, refusals=True)]
         stored = U.stores(self.root, self.table, self.language, between) if between else {}
         return out + [(0, f"'{n}', which the check is read from, is given a value more than once")
                       for n, times in sorted(stored.items()) if times > 1]
