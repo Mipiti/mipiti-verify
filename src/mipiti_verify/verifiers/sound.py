@@ -50,9 +50,14 @@ admitted by form -- has decided nothing mechanically and is a refusal
 too.
 
 Each language is read through ``languages.calls``: Python by its own
-``ast``, every other tabled grammar (Verilog, SystemVerilog and VHDL
-included) by tree-sitter. There is no third strategy. The parser used is
-recorded per file.
+``ast``, every other tabled grammar by tree-sitter. There is no third
+strategy. The parser used is recorded per file.
+
+A sink is something CALLED. A place that is stored into is refused as a
+sink, since a value also reaches it where no store is written: an object is
+built with it, or filled whole by code that names no member. So is any sink
+in a hardware description, where a macro or a configuration decides what a
+line drives or places.
 """
 
 from __future__ import annotations
@@ -84,7 +89,7 @@ from ..file_access import digest_lines
 from ..languages import calls as C
 from ..languages import uses
 from ..languages.constants import Constants
-from ..languages.definitions import hash_of, language_of
+from ..languages.definitions import HDL_LANGUAGES, hash_of, language_of
 
 MODE_DEFAULT_DENY = "sink_default_deny"
 MODE_TYPED_BOUNDARY = "typed_boundary"
@@ -101,10 +106,16 @@ SCOPE_TYPES = frozenset({MODE_DEFAULT_DENY, MODE_TYPED_BOUNDARY})
 PARSER_AST = "ast"
 PARSER_TREE_SITTER = "tree-sitter"
 
-# Grammars tried in order for a language whose first grammar rejects a
-# file: SystemVerilog is a superset of Verilog, so a ``.v`` file the
-# Verilog grammar cannot read may still parse cleanly.
-_GRAMMAR_FALLBACKS = {"verilog": ("verilog", "systemverilog")}
+# Why a sink a value is stored into, or that is placed rather than called, is
+# refused. Named here so the reason a run gives is the reason it is refused.
+_NOT_A_CALL = {
+    "assign": "a place that is stored into cannot be judged, since an object may be built with a value there or "
+              "filled whole where nothing names it; declare the function the value goes through",
+    "instantiate": "a module placed in a design cannot be judged, since a macro or a configuration may place it "
+                   "where nothing names it",
+}
+_NO_HARDWARE = ("sinks are not judged in a hardware description, where a macro or a configuration decides what a "
+                "line drives or places")
 
 # Self-validation seam for ``formal/check_sound.py``: an engine feature
 # named here is switched off, and the checker asserts that the flagged set
@@ -114,10 +125,9 @@ _DISABLED_FOR_SELF_VALIDATION: frozenset = frozenset()
 FEATURE_ALIASES = "aliases"
 FEATURE_WRAPPERS = "wrappers"
 FEATURE_ESCAPES = "escapes"
-FEATURE_ASSIGN_SINKS = "assign_sinks"
 
 _PYTHON_ESCAPES: dict = {
-    "eval": 0, "exec": 0, "compile": 0, "getattr": 1, "setattr": 1, "delattr": 1,
+    "eval": 0, "exec": 0, "compile": 0, "getattr": 1,
     "__import__": 0, "import_module": 0, "attrgetter": 0, "methodcaller": 0, "getattr_static": 1,
     "__getattribute__": C.ANY_ARGUMENT, "__getattr__": C.ANY_ARGUMENT, "getmembers": C.ANY_ARGUMENT,
     "getmembers_static": C.ANY_ARGUMENT,
@@ -279,14 +289,6 @@ def _guarded(spec: SinkSpec, args: list, *, ordered_labels: bool = False) -> lis
     return out
 
 
-# The sink kinds whose declared name denotes something CALLED. A store to a
-# named target and an instantiated module are named again at every read of
-# them, so the two rules that read a bare occurrence of a sink's name --
-# rebinding it to an alias, and passing it on as a value -- are stated over
-# these kinds only. Reading a signal is not an escape.
-CALLABLE_KINDS = frozenset({C.KIND_CALL, C.KIND_CONSTRUCTOR, C.KIND_MACRO})
-
-
 def _add_sink(sinks: dict, spec: SinkSpec) -> bool:
     """Add a sink beside every other of its name, and say whether it is new.
     Two declarations of one name are two sinks: neither replaces the other."""
@@ -297,13 +299,13 @@ def _add_sink(sinks: dict, spec: SinkSpec) -> bool:
 
 
 def _callable_names(sinks: dict) -> set:
-    """Every name under which a callable sink may be reached."""
-    return {s.leaf for s in sinks.values() if s.kind in CALLABLE_KINDS and s.leaf}
+    """Every name under which a sink may be reached."""
+    return {s.leaf for s in sinks.values() if s.leaf}
 
 
 def _all_guarded(sinks: dict, name: str) -> bool:
     """Whether every value a call of ``name`` is given is judged already."""
-    return any(s.leaf == name and s.positions is None and s.kind in CALLABLE_KINDS for s in sinks.values())
+    return any(s.leaf == name and s.positions is None for s in sinks.values())
 
 
 # A name as code writes it, with the marks some languages end one with.
@@ -454,6 +456,9 @@ def _engine_params(params: dict, mode: str):
                 problems.append(f"sinks[{i}] names no callee")
                 continue
             kind = str(item.get("kind") or C.KIND_CALL)
+            if kind in _NOT_A_CALL:
+                problems.append(f"sinks[{i}] is of kind {kind!r}: {_NOT_A_CALL[kind]}")
+                continue
             if kind not in C.SINK_KINDS:
                 problems.append(f"sinks[{i}] kind {kind!r} is not one of {list(C.SINK_KINDS)}")
                 continue
@@ -589,13 +594,6 @@ def _py_leaf(node) -> str:
     if isinstance(node, ast.Attribute):
         return node.attr
     return ""
-
-
-def _py_targets(node) -> list:
-    """Every place an assignment's target stores into."""
-    if isinstance(node, (ast.Tuple, ast.List)):
-        return [n for e in node.elts for n in _py_targets(e)]
-    return _py_targets(node.value) if isinstance(node, ast.Starred) else [node]
 
 
 def _py_path(node) -> str:
@@ -952,11 +950,10 @@ class _PythonBackend(_Places):
 
     def _sink_of(self, call, sinks: dict) -> Optional[SinkSpec]:
         """The sink a call is a site of, if any."""
-        return _match_sink(sinks, _py_leaf(call.func), C.KIND_CALL)
+        return _match_sink(sinks, _py_leaf(call.func))
 
     def analyse(self, sinks: dict, boundary: dict) -> FileReport:
         report = FileReport(self.rel, "python", self.parser)
-        self.stores = any(s.kind == C.KIND_ASSIGN for s in sinks.values())
         boundary = dict(boundary)
         if boundary:
             boundary["bound"] = self._bound_constructions(boundary.get("constructors", set()))
@@ -990,21 +987,6 @@ class _PythonBackend(_Places):
                     report.constructions.append(site)
                 elif FEATURE_ESCAPES not in self.features:
                     self._escape(node, leaf, path, report)
-            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and FEATURE_ASSIGN_SINKS not in self.features:
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                value = node.value
-                if value is None:
-                    continue
-                for target in [n for one in targets for n in _py_targets(one)]:
-                    leaf, path = _py_leaf(target), _py_path(target)
-                    spec = _match_sink(sinks, leaf, C.KIND_ASSIGN)
-                    if spec is None:
-                        continue
-                    site = self._record(node, C.KIND_ASSIGN, leaf, path, declared=spec.declared)
-                    form = self._classify(value, boundary)
-                    site.args.append(ArgRecord(0, "", spec.guards(0, ""), form.form, form.reason,
-                                               form.boundary, aggregate=form.aggregate, elements=form.elements))
-                    report.sites.append(site)
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
                 value = node.value
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -1013,7 +995,7 @@ class _PythonBackend(_Places):
                         alias_sources.add(id(value))
         # A sink named as a value rather than called escapes the check.
         if FEATURE_ESCAPES not in self.features:
-            leaves = {s.leaf for s in sinks.values() if s.kind in CALLABLE_KINDS}
+            leaves = {s.leaf for s in sinks.values()}
             constructed = {s.leaf for s in sinks.values() if s.kind == C.KIND_CONSTRUCTOR}
             modules = {a.asname or a.name for n in self.nodes if isinstance(n, ast.Import) for a in n.names
                        if (a.asname or "." not in a.name) and self.bindings.get(a.asname or a.name, 0) <= 1}
@@ -1034,13 +1016,8 @@ class _PythonBackend(_Places):
                     node, "escape", _py_leaf(node), _py_path(node), category="escape",
                     note="sink escapes as a value",
                     args=[ArgRecord(0, "", True, C.FORM_VIOLATION, "sink escapes as a value")]))
-            if leaves:
-                self._names_in_text(leaves, report)
-            stored = {s.leaf for s in sinks.values() if s.kind == C.KIND_ASSIGN}
-            if stored:
-                self._stores_by_name(stored, report)
-            if leaves or stored:
-                self._name_tables(report)
+            self._names_in_text(leaves, report)
+            self._name_tables(report)
         report.references = self._sink_references(sinks)
         if boundary:
             report.constructor_references = self.references(
@@ -1083,8 +1060,6 @@ class _PythonBackend(_Places):
         args = self._arguments(node)
         if leaf in ("eval", "exec", "compile") and isinstance(node.func, ast.Attribute) and not self.reads_builtins:
             index = None        # a method of that name, in a file that never reads the built-in one
-        if leaf in ("setattr", "delattr") and not self.stores:
-            index = None        # gives nothing back to call
         if index is not None and leaf in ("getattr", "getattr_static", "__getattribute__") and self._only_read(node):
             index = None
         if index is not None:
@@ -1153,22 +1128,6 @@ class _PythonBackend(_Places):
                 name = C.named_in(value, leaves)
                 if name and not isinstance(self.parents.get(node), ast.Expr):
                     self._flag(report, node, name, name, f"the name of sink '{name}' is written as text")
-
-    def _stores_by_name(self, leaves: set, report: FileReport) -> None:
-        """A store no assignment writes: a loop, a ``with`` or a comprehension
-        that gives the target its value, or the target's name as text (but
-        where the text only reads an entry, or keys one of a structure)."""
-        assigned = {id(n) for node in self.nodes if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign))
-                    for one in (node.targets if isinstance(node, ast.Assign) else [node.target])
-                    for n in _py_targets(one)}
-        for node in self.nodes:
-            if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Store) \
-                    and _py_leaf(node) in leaves and id(node) not in assigned:
-                self._flag(report, node, _py_leaf(node), _py_path(node), "a statement that shows no value stores into the sink")
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and C.named_in(node.value, leaves):
-                parent = self.parents.get(node)
-                if not isinstance(parent, (ast.Expr, ast.Subscript, ast.Dict, ast.Compare)):
-                    self._flag(report, node, node.value, node.value, f"the name of sink '{node.value}' is written as text")
 
     def _name_tables(self, report: FileReport) -> None:
         """A table of names (``__dict__``, ``vars()``, ``globals()``) read by
@@ -1277,9 +1236,8 @@ class _TreeSitterBackend(_Places):
         self.table = table
         self.features = features
         # What a name read at one place can only be: a constant, or nothing.
-        self.kept = None if table.hdl else Constants(root, table, language)
-        parameters = C.constant_bindings(root, table) if table.hdl else {}
-        self.constants = self.kept.constant if self.kept else lambda n: parameters.get(C.leaf_name(n, table))
+        self.kept = Constants(root, table, language)
+        self.constants = self.kept.constant
         self.renamings: Optional[list] = None
         self.lookups: dict = {}
 
@@ -1323,12 +1281,11 @@ class _TreeSitterBackend(_Places):
         return count
 
     def changed_for_others(self) -> set:
-        return self.kept.changed_for_others() if self.kept else set()
+        return self.kept.changed_for_others()
 
     def told_of_others(self, changed: set) -> None:
         """Names the other files of the scope may give another value."""
-        if self.kept:
-            self.kept.elsewhere = changed
+        self.kept.elsewhere = changed
 
     def analyse(self, sinks: dict, boundary: dict) -> FileReport:
         t = self.table
@@ -1337,7 +1294,7 @@ class _TreeSitterBackend(_Places):
         leaves = {s.leaf for s in sinks.values()}
         if boundary:
             made = boundary.get("constructors", set())
-            boundary["bound"] = lambda node: self.kept is not None and self.kept.construction(node, made, leaves)
+            boundary["bound"] = lambda node: self.kept.construction(node, made, leaves)
         callee_ids: set = set()
         alias_sources: set = set()
         for node in C.walk(self.root):
@@ -1350,9 +1307,7 @@ class _TreeSitterBackend(_Places):
                 if called is not None:
                     callee_ids.add(called.id)
                 leaf, path = C.leaf_name(callee, t), C.called_path(node, callee, t)
-                if t.hdl and any(c.type in t.calls for c in node.children):
-                    continue  # the wrapper of a call, which its own node names
-                spec = _match_sink(sinks, leaf, C.KIND_CALL, t.folds)
+                spec = _match_sink(sinks, leaf, t.folds)
                 if spec is not None:
                     site = self._record(node, spec.kind, leaf, path, declared=spec.declared)
                     for arg, guarded in self._guarded_arguments(spec, C.arguments_of(node, t)):
@@ -1377,37 +1332,6 @@ class _TreeSitterBackend(_Places):
                     continue
                 if FEATURE_ESCAPES not in self.features:
                     self._escape(node, callee, leaf, path, report)
-            elif nt in t.assignments and FEATURE_ASSIGN_SINKS not in self.features:
-                pair = C.assignment_of(node, t)
-                if pair is None:
-                    continue
-                values = pair[1]
-                for target in C.stored_targets(pair[0]):
-                    leaf, path = C.leaf_name(target, t), C.path_name(target, t)
-                    spec = _match_sink(sinks, leaf, C.KIND_ASSIGN, t.folds)
-                    if spec is None:
-                        continue
-                    site = self._record(node, C.KIND_ASSIGN, leaf, path, declared=spec.declared)
-                    for index, value in enumerate(values):
-                        form = C.classify_value(value, t, self.constants, boundary)
-                        site.args.append(ArgRecord(index, "", spec.guards(index, ""), form.form, form.reason,
-                                                   form.boundary, aggregate=form.aggregate, elements=form.elements))
-                    report.sites.append(site)
-            elif nt in t.instantiations:
-                found = C.instantiation_of(node, t)
-                if found is None:
-                    continue
-                type_node, args = found
-                leaf, path = C.leaf_name(type_node, t), C.path_name(type_node, t)
-                spec = _match_sink(sinks, leaf, C.KIND_INSTANTIATE, t.folds)
-                if spec is None:
-                    continue
-                site = self._record(node, C.KIND_INSTANTIATE, leaf, path, declared=spec.declared)
-                for arg, guarded in self._guarded_arguments(spec, args):
-                    form = self._argument_form(arg, boundary)
-                    site.args.append(ArgRecord(arg.index, arg.name, guarded, form.form, form.reason,
-                                               form.boundary, aggregate=form.aggregate, elements=form.elements))
-                report.sites.append(site)
             elif nt in t.macro_definitions and FEATURE_ESCAPES not in self.features:
                 name = C.field(node, "name")
                 body = C.field(node, "value")
@@ -1485,19 +1409,10 @@ class _TreeSitterBackend(_Places):
         t = self.table
         for n in C.quoted_names(self.root, t, {s.leaf for s in sinks.values()}):
             self._flag(report, n, C.text(n).strip(), "the sink's name is written with marks around it")
-        if t.hdl:
-            # In a hardware description every occurrence of a name is a read
-            # of the thing it names; there is no value to pass on.
-            return
-        # Whatever kind the sinks are, what is handed to them is read by these.
         for n in uses.meanings_changed(self.root, self.language, t):
             self._flag(report, n, "", "a word or an operator of the language is given another meaning")
-        stored = {s.leaf for s in sinks.values() if s.kind == C.KIND_ASSIGN}
-        for n, note in C.stores_by_name(self.root, t, stored) if stored else ():
-            self._flag(report, n, C.leaf_name(n, t), note)
-        leaves = {s.leaf for s in sinks.values() if s.kind in CALLABLE_KINDS}
-        if leaves:
-            self._names_in_text(leaves, report)
+        leaves = {s.leaf for s in sinks.values()}
+        self._names_in_text(leaves, report)
         if t.folds:
             leaves = {n.lower() for n in leaves}
         constructed = {s.leaf for s in sinks.values() if s.kind == C.KIND_CONSTRUCTOR}
@@ -1520,9 +1435,7 @@ class _TreeSitterBackend(_Places):
                                        or parent.type in ("function_declaration", "function_definition",
                                                           "method_declaration", "function_item",
                                                           "function_declarator", "method", "function_body",
-                                                          "procedure_body", "function_body_declaration",
-                                                          "task_body_declaration", "name_of_instance",
-                                                          "param_assignment", "class_declaration",
+                                                          "class_declaration",
                                                           "generator_function_declaration", "singleton_method",
                                                           "method_definition", "method_signature",
                                                           "abstract_method_signature", "function_signature",
@@ -1605,32 +1518,17 @@ class _TreeSitterBackend(_Places):
             for inner in C.walk(node):
                 if inner.id == node.id:
                     continue
-
-                def excepted(leaf: str, path: str, kind: str):
-                    return _match_sink(sinks, leaf, kind, t.folds) \
-                        if self._is_excused(inner, leaf, path, excused) else None
-
-                spec = None
-                args: list = []
-                if inner.type in t.calls or inner.type in t.constructors or inner.type in t.macros:
-                    callee = C.callee_of(inner, t)
-                    spec = excepted(C.leaf_name(callee, t), C.called_path(inner, callee, t), C.KIND_CALL)
-                    args = C.arguments_of(inner, t) if spec else []
-                elif inner.type in t.assignments and FEATURE_ASSIGN_SINKS not in self.features:
-                    pair = C.assignment_of(inner, t)
-                    if pair is not None:
-                        spec = next((s for target in C.stored_targets(pair[0]) for s in [excepted(
-                            C.leaf_name(target, t), C.path_name(target, t), C.KIND_ASSIGN)] if s is not None), None)
-                        args = [C.Argument(i, "", v) for i, v in enumerate(pair[1])] if spec else []
-                elif inner.type in t.instantiations:
-                    pair = C.instantiation_of(inner, t)
-                    if pair is not None:
-                        spec = excepted(C.leaf_name(pair[0], t), C.path_name(pair[0], t), C.KIND_INSTANTIATE)
-                        args = pair[1] if spec else []
+                if not (inner.type in t.calls or inner.type in t.constructors or inner.type in t.macros):
+                    continue
+                callee = C.callee_of(inner, t)
+                leaf = C.leaf_name(callee, t)
+                if not self._is_excused(inner, leaf, C.called_path(inner, callee, t), excused):
+                    continue
+                spec = _match_sink(sinks, leaf, t.folds)
                 if spec is None:
                     continue
                 if any(guarded and C.mentions(a.node, params, t)
-                       for a, guarded in self._guarded_arguments(spec, args)):
+                       for a, guarded in self._guarded_arguments(spec, C.arguments_of(inner, t))):
                     found[name] = SinkSpec(name, C.KIND_CALL, None, declared=False, origin="wrapper")
                     break
         return found
@@ -1640,8 +1538,8 @@ class _TreeSitterBackend(_Places):
 # Engine
 # ---------------------------------------------------------------------------
 
-def _match_sink(sinks: dict, leaf: str, kind: str, folds: bool = False) -> Optional[SinkSpec]:
-    """The sink a callee or a target names, by its last name alone.
+def _match_sink(sinks: dict, leaf: str, folds: bool = False) -> Optional[SinkSpec]:
+    """The sink a callee names, by its last name alone.
 
     What stands before that name is not compared: ``lib.verify`` is also
     ``verify`` where it was imported, and ``v.verify`` where ``v`` holds the
@@ -1654,9 +1552,7 @@ def _match_sink(sinks: dict, leaf: str, kind: str, folds: bool = False) -> Optio
         return None
     if folds:
         leaf = leaf.lower()
-    named = [s for s in sinks.values()
-             if (s.kind == kind or s.kind in CALLABLE_KINDS and kind in CALLABLE_KINDS)
-             and (s.leaf.lower() if folds else s.leaf) == leaf]
+    named = [s for s in sinks.values() if (s.leaf.lower() if folds else s.leaf) == leaf]
     if len(named) < 2:
         return named[0] if named else None
     positions = None if any(s.positions is None for s in named) else tuple(
@@ -1672,6 +1568,8 @@ def _parse_backend(rel: str, language: str, content: str, features: frozenset):
             return _PythonBackend(rel, content, features), ""
         except (SyntaxError, ValueError, RecursionError, MemoryError) as e:
             return None, f"unparsed: {rel} ({type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''})"
+    if language in HDL_LANGUAGES:
+        return None, f"refused: {rel} ({_NO_HARDWARE}; narrow the scope to software)"
     table = C.table_for(language)
     if table is None:
         # No call grammar for this language in this build. Sites could still
@@ -1684,27 +1582,22 @@ def _parse_backend(rel: str, language: str, content: str, features: frozenset):
             f"narrow the scope to the languages it reads)")
     from ..languages.definitions import get_parser, parser_problem
 
-    tried = 0
-    for grammar in _GRAMMAR_FALLBACKS.get(language, (language,)):
-        parser = get_parser(grammar)
-        if parser is None:
-            continue
-        tried += 1
-        try:
-            tree = parser.parse(content.encode("utf-8"))
-            if tree.root_node.has_error:
-                spelled = C.respelled(content, language)
-                if spelled != content:
-                    tree = parser.parse(spelled.encode("utf-8"))
-        except Exception as e:  # noqa: BLE001 - a parser crash is "unparsed"
-            return None, f"unparsed: {rel} ({type(e).__name__})"
-        if not tree.root_node.has_error:
-            return _TreeSitterBackend(rel, language, content, tree.root_node, C.table_for(grammar) or table, features), ""
-    if tried:
+    parser = get_parser(language)
+    if parser is None:
+        return None, (
+            f"unparsed: {rel} (the arguments at its sites cannot be read: {parser_problem(language)}; "
+            f"or narrow the scope to the languages this install reads)")
+    try:
+        tree = parser.parse(content.encode("utf-8"))
+        if tree.root_node.has_error:
+            spelled = C.respelled(content, language)
+            if spelled != content:
+                tree = parser.parse(spelled.encode("utf-8"))
+    except Exception as e:  # noqa: BLE001 - a parser crash is "unparsed"
+        return None, f"unparsed: {rel} ({type(e).__name__})"
+    if tree.root_node.has_error:
         return None, f"unparsed: {rel} (the {language} grammar reports syntax errors)"
-    return None, (
-        f"unparsed: {rel} (the arguments at its sites cannot be read: {parser_problem(language)}; "
-        f"or narrow the scope to the languages this install reads)")
+    return _TreeSitterBackend(rel, language, content, tree.root_node, table, features), ""
 
 
 def _signed_notes(project_root: Path, spec: EngineSpec) -> dict:
@@ -2124,7 +2017,7 @@ class SinkEngine:
         if sites_total == 0:
             # A name that is only mentioned (imported, documented, declared)
             # was given nothing, so nothing was judged.
-            problems.append("declared sinks do not occur in scope (nothing there calls or stores into one"
+            problems.append("declared sinks do not occur in scope (nothing there calls one"
                             + (f"; their names are mentioned {references} time(s))" if references else ")"))
         if spec.mode == MODE_TYPED_BOUNDARY and constructions_total == 0 and constructor_references == 0:
             problems.append(f"declared constructors of {spec.boundary_type} do not occur in scope")

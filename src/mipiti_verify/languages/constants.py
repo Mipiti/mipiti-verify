@@ -12,8 +12,6 @@ only where all of this holds:
   value.
 
 What cannot be shown is not a constant. The rule is ``formal/KeptNames.tla``.
-Hardware descriptions, whose parameters are constants by construction, are
-read by :func:`calls.constant_bindings`.
 """
 
 from __future__ import annotations

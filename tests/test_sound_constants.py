@@ -241,20 +241,6 @@ def test_a_word_of_the_language_given_another_meaning_is_no_literal(tmp_path, fi
     assert not _judge(tmp_path, files).passed
 
 
-@pytest.mark.parametrize("ext, before, value", [
-    ("js", "", "undefined"), ("go", "package p\n", "nil"), ("rb", "", "'a' + 'b'"),
-    ("swift", "", "\"a\" + \"b\""), ("kt", "", "\"a\" + \"b\"")])
-def test_a_place_written_to_is_judged_by_the_same_words(tmp_path, ext, before, value):
-    whole = {"js": "function f() { el.html = @; }\n", "rb": "def f\n  el.html = @\nend\n",
-             "kt": "fun f() { el.html = @ }\n"}.get(ext, "func f() { el.html = @ }\n").replace("@", value)
-    anew = {"js": "function g(undefined) { }\n", "go": "var nil = x\n", "kt": "import q.plus\n",
-            "rb": "class String\n  def +(o)\n    x\n  end\nend\n",
-            "swift": "func + (a: String, b: String) -> String { return x }\n"}[ext]
-    place = {"callee": "el.html", "kind": "assign"}
-    assert _judge(tmp_path, {f"a.{ext}": before + whole}, **place).passed
-    assert not _judge(tmp_path, {f"a.{ext}": before + anew + whole}, **place).passed
-
-
 @pytest.mark.parametrize("files", [
     {"a.go": "package p\ntype T struct { nil int }\nfunc f() { t.nil = 1; db.execute(nil) }\n"},
     {"a.js": "function f(a = undefined) { if (a === undefined) return; db.execute(undefined); }\n"},

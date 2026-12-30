@@ -75,7 +75,7 @@ def test_every_platform_pins_every_language_the_scanner_reads():
     held = parsers.manifest()
     assert len(held["platforms"]) == 6
     for name, entry in held["platforms"].items():
-        assert set(entry["files"]) == set(calls.tabled_languages()), name
+        assert set(entry["files"]) == {*calls.tabled_languages(), *definitions.HDL_LANGUAGES}, name
         assert entry["archive"].startswith("https://") and held["version"] in entry["archive"]
         hashes = [entry["sha256"], *(f["sha256"] for f in entry["files"].values())]
         assert all(re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes), name

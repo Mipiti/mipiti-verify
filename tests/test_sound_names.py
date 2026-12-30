@@ -15,9 +15,9 @@ import pytest
 
 from mipiti_verify.checkout import MAX_SOURCE
 from mipiti_verify.languages import calls as C
-from mipiti_verify.languages.definitions import get_parser
+from mipiti_verify.languages.definitions import HDL_LANGUAGES, get_parser
 from mipiti_verify.verifiers import SCOPE_MAX_TOTAL_SIZE
-from mipiti_verify.verifiers.sound import MODE_TYPED_BOUNDARY, flagged_sites, run_engine
+from mipiti_verify.verifiers.sound import MODE_DEFAULT_DENY, MODE_TYPED_BOUNDARY, flagged_sites, run_engine
 
 from ._exceptions import at_lines
 
@@ -39,8 +39,7 @@ def _in_function(language: str, line: str) -> str:
         "go": f"package a\nfunc f() {{ {line} }}\n", "java": f"class A {{ void f() {{ {line} }} }}\n",
         "cs": f"class A {{ void F() {{ {line} }} }}\n", "rs": f"fn f() {{ {line} }}\n",
         "kt": f"fun f() {{ {line} }}\n", "swift": f"func f() {{ {line} }}\n", "cpp": f"void f() {{ {line} }}\n",
-        "c": f"void f() {{ {line} }}\n", "php": f"<?php\n{line}\n",
-        "sv": f"module m; initial begin {line} end endmodule\n"}.get(language, line + "\n")
+        "c": f"void f() {{ {line} }}\n", "php": f"<?php\n{line}\n"}.get(language, line + "\n")
 
 
 # What the call is made on, or the types written beside the name.
@@ -64,7 +63,6 @@ CALLED_ON = {
     "cpp": ["g(w).verify(1, bad);", "g[w].verify(1, bad);", "v.verify<T>(1, bad);", "v.template verify<T>(1, bad);",
             "V<T>::verify(1, bad);", "verify(1, {bad});"],
     "c": ["g(w)->verify(1, bad);", "g[w].verify(1, bad);"],
-    "sv": ["g(w).verify(1, bad);", "a.b.verify(1, bad);"],
 }
 
 # The name as text, or a name the source does not show.
@@ -169,7 +167,6 @@ def test_a_name_given_in_one_file_is_followed_into_another(tmp_path, files, line
     assert any(site.startswith(f"{second}:") for site in flagged_sites(result)), result.details
 
 
-ASSIGN = {"callee": "html", "kind": "assign", "positions": [0]}
 QUERY = {"callee": "db.query", "positions": [0]}
 SINK = {"callee": "Sink", "kind": "constructor", "positions": [0]}
 OTHERWISE = [
@@ -177,14 +174,6 @@ OTHERWISE = [
         ("py", "x.db.query(bad)"), ("js", "x.db.query(bad);"), ("go", "x.db.query(bad)"), ("java", "x.db.query(bad);"),
         ("cs", "x.db.query(bad);"), ("kt", "x.db.query(bad)"), ("swift", "x.db.query(bad)"), ("rb", "x.db.query(bad)"),
         ("php", "$x->db->query($bad);"), ("rs", "x::db::query(bad);"), ("cpp", "x::db::query(bad);"))],
-    *[(ASSIGN, language, line) for language, line in (
-        ("js", "g(w).html = bad;"), ("js", "[el.html, y] = [bad, 2];"), ("js", "({a: el.html} = bad);"),
-        ("js", "el['html'] = bad;"), ("js", "el[n] = bad;"), ("js", "Object.assign(el, {html: bad});"),
-        ("py", "el.html, y = bad, 1"), ("py", "setattr(el, 'html', bad)"), ("py", "setattr(el, n, bad)"),
-        ("py", "for el.html in bads:\n    pass"), ("py", "with q() as el.html:\n    pass"), ("go", "a.html, b = bad, 1"),
-        ("cs", "(a.html, b) = q;"), ("rb", "a.html, b = bad, 1"), ("php", "[$o->html, $b] = $q;"),
-        ("php", "$o->$n = $bad;"), ("sv", "{a, html} = bad;"), ("sv", "html[i] = bad;"))],
-    (ASSIGN, "vhd", "architecture a of b is begin process begin HTML <= bad; end process; end;"),
     (SINK, "js", "const W = Sink; new W(bad);"), (SINK, "js", "class W extends Sink {} new W(bad);"),
     (SINK, "js", "new (g(Sink))(bad);"), (SINK, "java", "new a.Sink<T>(bad);"),
     ({"callee": "query", "kind": "macro", "positions": [1]}, "rs", "query!(\"a\", b.c);"),
@@ -192,16 +181,52 @@ OTHERWISE = [
 
 
 @pytest.mark.parametrize("sink, language, line", OTHERWISE, ids=[f"{language}: {line}" for _s, language, line in OTHERWISE])
-def test_a_sink_declared_by_path_store_or_construction_is_found(tmp_path, sink, language, line):
-    good = "o.html = pinned()\n" if sink is ASSIGN else f"{sink['callee']}(pinned())\n"
-    result = _run(tmp_path, {f"a.{language}": _in_function(language, line)}, sink=sink, good=good)
+def test_a_sink_declared_by_path_or_construction_is_found(tmp_path, sink, language, line):
+    result = _run(tmp_path, {f"a.{language}": _in_function(language, line)}, sink=sink,
+                  good=f"{sink['callee']}(pinned())\n")
     assert not result.passed
     assert not result.problems, result.details
     assert any(site.startswith(f"a.{language}:") for site in flagged_sites(result)), result.details
 
 
 VERIFY = {"callee": "verify", "positions": [1]}
-STORED = {"callee": "q", "kind": "assign"}
+
+
+# Fixed values throughout, beside a good call: only the kind is refused.
+@pytest.mark.parametrize("mode", [MODE_DEFAULT_DENY, MODE_TYPED_BOUNDARY])
+@pytest.mark.parametrize("kind, reason", [
+    ("assign", "a place that is stored into cannot be judged"),
+    ("instantiate", "a module placed in a design cannot be judged")])
+@pytest.mark.parametrize("beside", [[], [VERIFY]], ids=["alone", "beside a call"])
+def test_a_sink_that_is_not_called_is_refused(tmp_path, mode, kind, reason, beside):
+    (tmp_path / "a.py").write_text("o.html = 'fixed'\nv.verify(1, pinned())\n", encoding="utf-8")
+    result = run_engine({
+        "scope": ["a.py"], "sinks": [*beside, {"callee": "html", "kind": kind}], "property": "p",
+        "safe_forms": ["literal"], "boundary_type": "Pinned", "constructors": ["pinned"]}, tmp_path, mode)
+    assert not result.passed
+    assert reason in result.details
+
+
+# Every extension a hardware description has, whether the file parses or not.
+@pytest.mark.parametrize("name", ["a.v", "a.vh", "a.sv", "a.svh", "a.vhd", "a.vhdl"])
+@pytest.mark.parametrize("text", ["", "module m; initial verify(1, 2); endmodule\n", "x"], ids=["empty", "a call", "broken"])
+@pytest.mark.parametrize("mode", [MODE_DEFAULT_DENY, MODE_TYPED_BOUNDARY])
+def test_a_scope_holding_a_hardware_description_is_refused(tmp_path, name, text, mode):
+    params = {"sinks": [VERIFY], "property": "p", "safe_forms": ["literal"],
+              "boundary_type": "Pinned", "constructors": ["pinned"]}
+    good = "verify(1, 2)\n" if mode == MODE_DEFAULT_DENY else GOOD
+    (tmp_path / "ok.py").write_text(good, encoding="utf-8")
+    (tmp_path / name).write_text(text, encoding="utf-8")
+    assert run_engine({**params, "scope": ["ok.py"]}, tmp_path, mode).passed
+    result = run_engine({**params, "scope": ["ok.py", name]}, tmp_path, mode)
+    assert not result.passed
+    assert "sinks are not judged in a hardware description" in result.details
+
+
+def test_no_sink_is_read_in_a_hardware_description():
+    assert not HDL_LANGUAGES & set(C.tabled_languages())
+    assert all(C.table_for(language) is None for language in HDL_LANGUAGES)
+
 
 # A sink declared by a path, in several declarations or of another kind, and
 # names written with the marks a language allows: each hands ``bad`` over.
@@ -211,21 +236,14 @@ DECLARED = [
     ([{"callee": "lib.verify", "positions": [1]}], "js", "const v = make(); v.verify(1, bad);"),
     ([VERIFY, {"callee": "verify", "positions": [2]}], "py", "v.verify(1, pinned(), bad)"),
     ([VERIFY, {"callee": "m.verify", "positions": [2]}], "py", "v.verify(1, pinned(), bad)"),
-    ([VERIFY, {"callee": "verify", "kind": "assign"}], "py", "v.verify(1, bad)"),
     ([VERIFY, {"callee": "verify", "kind": "constructor", "positions": [0]}], "js", "new verify(1, bad);"),
     ([VERIFY], "js", "new verify(1, bad);"),
     ([{**VERIFY, "kind": "constructor"}], "js", "verify(1, bad);"),
     ([{**VERIFY, "kind": "macro"}], "rs", "verify(1, bad);"),
     ([VERIFY, {"callee": "other", "positions": [5]}], "py", "from m import verify as other\nother(1, bad)"),
     ([VERIFY, {"callee": "other", "positions": [5]}], "js", "import {verify as other} from 'm';\nother(1, bad)"),
-    ([VERIFY, STORED], "rb", "@q = bad"), ([VERIFY, STORED], "rb", "$q = bad"), ([VERIFY, STORED], "rb", "@@q = bad"),
-    ([VERIFY, STORED], "rb", "@q, @r = 1, bad"), ([VERIFY, STORED], "rb", "@q ||= bad"),
-    ([VERIFY, STORED], "rb", "v.q ||= bad"), ([VERIFY, STORED], "php", "$v->q .= $bad;"),
-    ([VERIFY, STORED], "php", "$v->q ??= $bad;"), ([VERIFY, STORED], "php", "$v->q = &$bad;"),
     ([VERIFY], "cs", "v.@verify(1, bad);"), ([VERIFY], "kt", "v.`verify`(1, bad)"),
     ([VERIFY], "swift", "v.`verify`(1, bad)"), ([VERIFY], "rs", "v.r#verify(1, bad);"),
-    ([VERIFY], "sv", "\\verify (1, bad);"),
-    ([VERIFY], "vhd", "architecture a of b is begin process begin \\verify\\(1, bad); wait; end process; end;"),
 ]
 
 

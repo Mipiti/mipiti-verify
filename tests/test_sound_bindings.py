@@ -110,16 +110,6 @@ def test_a_name_bound_again_is_not_the_constant_of_that_name(tmp_path, rel, code
     assert not report.passed
 
 
-def test_an_hdl_port_is_not_the_constant_another_module_names(tmp_path):
-    report = _run(
-        tmp_path, "a.sv",
-        "module a; localparam S = 1; endmodule\n"
-        "module b(input logic [7:0] S);\nlogic [7:0] cfg;\n"
-        "always_comb begin\ncfg = S;\nend\nendmodule\n",
-        sinks=[{"callee": "cfg", "kind": "assign"}])
-    assert "a.sv:5" in flagged_sites(report), report.details
-
-
 # S is bound once and read in every place a language reads a name in.
 READ = {
     "javascript": 'const S="x"; function f(a=S,{b=S}={},[c=S]=[]){ let d=S; o[S]=1; o.p=S;'
@@ -135,10 +125,6 @@ READ = {
     "ruby": 'S="x"\ndef f(a=S,b:S)\n d=S\n o[S]=1\n o.p=S\n d,e=S,S\n for h in S do end\nend',
     "php": '<?php const S="x"; function f($a=S){ static $b=S; $d=S; $o[S]=1; foreach(S as $e){} }',
     "swift": 'let S="x"\nfunc f(a:String=S){ let d=S; var e:String=S; o[S]=1; for h in S {}; if let i=S {} }',
-    "systemverilog": 'module m; localparam S=1; localparam T=S; logic [S:0] c [S]; wire [S:0] d=S;'
-                     ' assign e[S]=S; x #(.S(S)) u(.S(S)); always_comb begin k[S]=S; k=S; end endmodule',
-    "vhdl": 'architecture r of e is constant S:integer:=1; constant T:integer:=S;'
-            ' signal c:bit_vector(S downto 0):=S; begin c(S)<=S; u: entity work.x port map(S=>S); end r;',
 }
 
 

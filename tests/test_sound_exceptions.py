@@ -34,10 +34,6 @@ READ = {
     "cpp": ("struct A : Base {\n", "  void f(T x) {\n    T y = x;\n    run(y);\n  }\n", "};\n"),
     "go": ("package a\n", "func f(x T) {\n\ty := x\n\trun(y)\n}\n", ""),
     "c": ("", "void f(T x) {\n  T y = x;\n  run(y);\n}\n", ""),
-    "sv": ("module m;\n", "  task f(input int x);\n    y = x;\n    run(y);\n  endtask\n", "endmodule\n"),
-    "vhd": ("package body p is\n",
-            "  procedure f(x : integer) is\n    variable y : integer := x;\n  begin\n    run(y);\n  end procedure;\n",
-            "end package body;\n"),
 }
 
 
@@ -59,7 +55,7 @@ def _reviewed(root, files: dict) -> list:
 
 
 def _comment(language: str) -> str:
-    return {"py": "# note\n", "rb": "# note\n", "vhd": "-- note\n"}.get(language, "// note\n")
+    return {"py": "# note\n", "rb": "# note\n"}.get(language, "// note\n")
 
 
 @pytest.mark.parametrize("language", READ)

@@ -1,23 +1,16 @@
-"""Where a value reaches a sink, per grammar: call, construction, assignment
-and instantiation sites, their arguments, and what an argument IS.
+"""Where a value reaches a sink, per grammar: call, construction and macro
+sites, their arguments, and what an argument IS.
 
 The sink engine (``verifiers.sound``) asks one question of a parse tree in
 any language: at every site where a value is handed to a named sink, what
 is the static form of that value? This module answers it for every
-tree-sitter grammar the package knows, as DATA: one :class:`CallTable`
-per grammar names the node types that are calls, constructions, macros,
-assignments and (for hardware description languages) module or component
-instantiations; the node types that are literals, templates and
-concatenations; where a callee, an argument, an assignment target or a
-port connection lives. The functions below read a tree through a table,
-so a new language is a new table and a new property is new parameters,
-never new code.
-
-A grammar is tabled for Verilog, SystemVerilog and VHDL exactly as for a
-software language: a blocking or non-blocking assignment to a named
-target is an ``assign`` sink, a module or component instantiation is an
-``instantiate`` sink whose port connections are its arguments, and a
-``parameter`` / ``localparam`` / ``constant`` is a named constant.
+software grammar the package knows, as DATA: one :class:`CallTable` per
+grammar names the node types that are calls, constructions, macros and
+assignments; the node types that are literals, templates and
+concatenations; where a callee, an argument or an assignment target
+lives. The functions below read a tree through a table, so a new language
+is a new table and a new property is new parameters, never new code. The
+hardware description languages have none: no sink is judged in them.
 
 Everything here is over-approximate in the sound direction: a name is
 matched on any receiver, a site the table cannot read is reported rather
@@ -54,9 +47,7 @@ SAFE_FORMS = (FORM_LITERAL, FORM_NAMED_CONSTANT, FORM_LITERAL_CONCAT, FORM_PARAM
 KIND_CALL = "call"
 KIND_CONSTRUCTOR = "constructor"
 KIND_MACRO = "macro"
-KIND_ASSIGN = "assign"
-KIND_INSTANTIATE = "instantiate"
-SINK_KINDS = (KIND_CALL, KIND_CONSTRUCTOR, KIND_MACRO, KIND_ASSIGN, KIND_INSTANTIATE)
+SINK_KINDS = (KIND_CALL, KIND_CONSTRUCTOR, KIND_MACRO)
 
 
 # In an ``escapes`` table, for a function that reaches any name whatever it is
@@ -122,7 +113,6 @@ class CallTable(NamedTuple):
     assignment_fields: tuple       # (target field, value field) pairs tried in order
     declarations: frozenset        # declarator node types (``name = value`` bindings)
     declaration_fields: tuple      # (name field, value field) pairs
-    instantiations: frozenset      # HDL instantiation node types
     literals: frozenset            # literal node types
     templates: frozenset           # string node types that may carry substitutions
     substitutions: frozenset       # substitution node types inside a template
@@ -137,7 +127,6 @@ class CallTable(NamedTuple):
     parameters: frozenset          # parameter list node types under a definition
     escapes: dict                  # callee leaf -> index of the argument that must be a literal
     variable_callee: frozenset     # callee node types that are a variable (a call through a value)
-    hdl: bool
     computed: dict = {}            # node type -> field holding a member's name as a value (``v[n]``)
     folds: bool = False            # the language reads callee names in any case as one
     bare: frozenset = frozenset()  # names in ``escapes`` that look nothing up when given no argument
@@ -151,10 +140,10 @@ def _t(
     argument_lists=(), argument_wrappers=(), argument_name_fields=("name",),
     assignments=(), assignment_fields=(("left", "right"), ("target", "value"), ("target", "result")),
     declarations=(), declaration_fields=(("name", "value"), ("pattern", "value"), ("declarator", "value")),
-    instantiations=(), literals=(), templates=(), substitutions=(),
+    literals=(), templates=(), substitutions=(),
     concatenations=(), concat_operators=("+",), aggregates=(), identifiers=(), imports=(), aliases=(),
     alias_fields=(("name", "alias"), ("path", "alias")), constants=(),
-    parameters=(), escapes=None, variable_callee=(), hdl=False,
+    parameters=(), escapes=None, variable_callee=(),
     computed=None, folds=False, bare=(), callbacks=None,
 ) -> CallTable:
     return CallTable(
@@ -162,12 +151,12 @@ def _t(
         frozenset(macros), tuple(macro_fields), frozenset(macro_definitions),
         frozenset(argument_lists), frozenset(argument_wrappers), tuple(argument_name_fields),
         frozenset(assignments), tuple(assignment_fields), frozenset(declarations),
-        tuple(declaration_fields), frozenset(instantiations), frozenset(literals),
+        tuple(declaration_fields), frozenset(literals),
         frozenset(templates), frozenset(substitutions), frozenset(concatenations),
         frozenset(concat_operators), frozenset(aggregates),
         frozenset(identifiers), frozenset(imports), frozenset(aliases),
         tuple(alias_fields), frozenset(constants),
-        frozenset(parameters), dict(escapes or {}), frozenset(variable_callee), hdl,
+        frozenset(parameters), dict(escapes or {}), frozenset(variable_callee),
         dict(computed or {}), folds, frozenset(bare), dict(callbacks or {}),
     )
 
@@ -421,53 +410,7 @@ _TS_TABLES: dict[str, CallTable] = {
         parameters=("parameter",),
         escapes={"NSClassFromString": 0, "NSSelectorFromString": 0, "perform": 0},
     ),
-    "verilog": _t(
-        calls=("tf_call", "system_tf_call", "method_call", "method_call_body"),
-        callee_fields=(),
-        argument_lists=("list_of_arguments", "list_of_arguments_parent"),
-        assignments=("nonblocking_assignment", "operator_assignment", "net_assignment",
-                     "variable_decl_assignment", "net_decl_assignment", "continuous_assign"),
-        instantiations=("module_instantiation",),
-        literals=("primary_literal", "integral_number", "decimal_number", "binary_number", "hex_number",
-                  "octal_number", "string_literal", "unsigned_number", "real_number",
-                  "unbased_unsized_literal", "time_literal", "constant_primary"),
-        concatenations=("concatenation", "constant_concatenation", "expression"),
-        concat_operators=("+", "|", "&", "^", "-", "*", "/", "%", ">>", "<<", "&&", "||"),
-        identifiers=("simple_identifier", "hierarchical_identifier", "system_tf_identifier",
-                     "parameter_identifier", "port_identifier", "variable_identifier",
-                     "net_identifier", "hierarchical_variable_identifier", "hierarchical_net_identifier"),
-        imports=("package_import_declaration", "package_import_item"),
-        constants=("param_assignment", "specparam_assignment"),
-        parameters=("tf_port_list", "tf_port_item"),
-        escapes={"$system": 0, "$readmemh": 0, "$readmemb": 0, "$fopen": 0, "$sdf_annotate": 0},
-        hdl=True,
-    ),
-    "vhdl": _t(
-        calls=("procedure_call_statement", "function_call", "ambiguous_name"),
-        callee_fields=("procedure", "function", "prefix"),
-        argument_lists=("association_list", "expression_list"),
-        argument_wrappers=("positional_association_element", "named_association_element"),
-        argument_name_fields=("formal_part",),
-        assignments=("simple_waveform_assignment", "simple_concurrent_signal_assignment",
-                     "simple_variable_assignment", "conditional_waveform_assignment",
-                     "conditional_concurrent_signal_assignment", "selected_waveform_assignment",
-                     "selected_concurrent_signal_assignment", "conditional_variable_assignment",
-                     "selected_variable_assignment", "simple_force_assignment"),
-        instantiations=("component_instantiation_statement",),
-        literals=("string_literal", "character_literal", "bit_string_literal", "integer_decimal",
-                  "real_decimal", "based_literal", "based_integer", "physical_literal", "null"),
-        concatenations=("simple_expression", "expression", "term", "factor", "relation"),
-        concat_operators=("&", "+", "-", "*", "/", "mod", "rem", "and", "or", "xor", "not"),
-        identifiers=("identifier", "simple_name", "selected_name"),
-        imports=("use_clause", "library_clause", "context_clause"),
-        constants=("constant_declaration",),
-        parameters=("parameter_list", "interface_list"),
-        escapes={},
-        hdl=True,
-        folds=True,
-    ),
 }
-_TS_TABLES["systemverilog"] = _TS_TABLES["verilog"]
 
 
 def table_for(language: str) -> Optional[CallTable]:
@@ -487,13 +430,8 @@ def tabled_languages() -> tuple:
 # by ``.id`` and never by identity.
 # ---------------------------------------------------------------------------
 
-_PUNCTUATION = frozenset({"(", ")", ",", ";", ".", "->", "::", "=>", "=", ":=", "<=", "{", "}", "[", "]",
-                          "#", "!", "$", "new", "map", "port", "generic"})
 _WRAPPERS = frozenset({"parenthesized_expression", "argument", "value_argument", "expression",
-                       "primary", "mintypmax_expression", "param_expression", "constant_expression",
-                       "constant_primary", "constant_param_expression", "constant_mintypmax_expression",
-                       "waveform_element", "positional_association_element", "actual_part",
-                       "actual_designator", "expression_statement", "expression_list", "cast_expression",
+                       "expression_statement", "expression_list", "cast_expression",
                        "as_expression", "non_null_expression", "unary_expression", "prefix_expression",
                        "reference_expression", "await_expression", "spread_element", "argument_list"})
 
@@ -520,10 +458,9 @@ def field(node, *names):
 _BESIDE_NAMES = frozenset({
     "arguments", "argument_list", "value_arguments", "call_suffix", "bracketed_argument_list",
     "type_arguments", "type_argument_list", "template_argument_list", "indexing_suffix",
-    "select", "bit_select", "constant_select", "constant_bit_select", "packed_dimension",
-    "unpacked_dimension", "variable_dimension", "type_annotation", "do_block", "block"})
+    "type_annotation", "do_block", "block"})
 # Read at an index: the value is the first child, and the index names nothing.
-_READ_AT = frozenset({"subscript_expression", "index_expression", "array_access", "ambiguous_name",
+_READ_AT = frozenset({"subscript_expression", "index_expression", "array_access",
                       "element_access_expression", "element_reference", "array_declarator"})
 
 
@@ -601,24 +538,7 @@ _SEVERAL = frozenset({"array_pattern", "object_pattern", "pair_pattern", "assign
                       "object_assignment_pattern", "rest_pattern", "expression_list", "tuple_expression",
                       "argument", "parenthesized_expression", "list_literal", "array_creation_expression",
                       "array_element_initializer", "left_assignment_list", "destructured_left_assignment",
-                      "rest_assignment", "aggregate", "positional_element_association",
-                      "named_element_association", "expression", "net_lvalue", "variable_lvalue"})
-
-
-def stored_targets(target) -> list:
-    """Every place an assignment's target stores into: the target itself, or
-    each place it takes a value apart into."""
-    out: list = []
-    stack = [target]
-    while stack:
-        n = stack.pop()
-        kids = named_children(n)
-        if n.type in _SEVERAL and kids:
-            stack.extend(reversed(kids))
-        else:
-            out.append(n)
-    # A place read at an index is one place, whatever it is split into.
-    return out if len(out) > 1 else [target]
+                      "rest_assignment", "expression"})
 
 
 def path_name(node, table: CallTable) -> str:
@@ -653,8 +573,8 @@ def callee_of(node, table: CallTable):
     found = field(node, *table.callee_fields) if table.callee_fields else None
     if found is not None:
         return found
-    # Grammars without a callee field (Kotlin, Swift, the HDLs): the callee is
-    # the first named child that is not the argument list.
+    # Grammars without a callee field (Kotlin, Swift): the callee is the first
+    # named child that is not the argument list.
     for child in named_children(node):
         if child.type in table.argument_lists or child.type in ("call_suffix",):
             continue
@@ -664,7 +584,7 @@ def callee_of(node, table: CallTable):
 
 class Argument(NamedTuple):
     index: int           # 0-based position among the site's arguments
-    name: str            # keyword / port name, "" for a positional argument
+    name: str            # keyword, "" for a positional argument
     node: object         # the value node
     spread: bool = False  # unpacked: it fills this position and any after it
 
@@ -705,8 +625,8 @@ def _is_listed_value(node, table: CallTable) -> bool:
 
 
 def arguments_of(node, table: CallTable) -> list:
-    """The arguments a call, construction, macro or instantiation hands over,
-    in order, each with its keyword or port name when it carries one."""
+    """The arguments a call, construction or macro hands over, in order, each
+    with its keyword when it carries one."""
     lists = []
     for n in walk(node):
         if n.id == node.id:
@@ -722,7 +642,7 @@ def arguments_of(node, table: CallTable) -> list:
                     own = True
                     break
                 if parent.type in table.calls or parent.type in table.constructors or \
-                        parent.type in table.macros or parent.type in table.instantiations:
+                        parent.type in table.macros:
                     break
                 parent = parent.parent
             if own:
@@ -761,14 +681,14 @@ def arguments_of(node, table: CallTable) -> list:
                 kids = named_children(child)
                 if named is not None:
                     name = text(named).strip()
-                    value = field(child, "value", "actual_part") or (kids[-1] if kids else child)
+                    value = field(child, "value") or (kids[-1] if kids else child)
                 elif len(kids) >= 2 and any(t.type in ("=", ":", "=>") for t in child.children) \
                         and kids[0].type in table.identifiers:
                     name = text(kids[0]).strip()
                     value = kids[-1]
                 else:
-                    value = field(child, "value", "actual_part") or (kids[0] if kids else child)
-            elif child.type in ("named_port_connection", "named_parameter_assignment", "named_argument"):
+                    value = field(child, "value") or (kids[0] if kids else child)
+            elif child.type == "named_argument":
                 kids = named_children(child)
                 if kids:
                     name = text(kids[0]).strip()
@@ -793,33 +713,6 @@ def assignment_of(node, table: CallTable):
         if target is not None and value is not None:
             return target, [value]
     kids = named_children(node)
-    if table.hdl:
-        if node.type == "continuous_assign":
-            targets: list = []
-            for n in walk(node):
-                if n.type == "net_assignment":
-                    inner = assignment_of(n, table)
-                    if inner:
-                        targets.append(inner)
-            return targets[0] if targets else None
-        if node.type == "operator_assignment":
-            values = [c for c in kids if c.type not in ("variable_lvalue", "assignment_operator")]
-            return (kids[0], values) if kids and values else None
-        lvalue = next((c for c in kids if c.type.endswith("lvalue")), None)
-        values = [] if lvalue is None else [
-            c for c in kids if c.id != lvalue.id and c.type not in ("assignment_operator",)]
-        if lvalue is not None and values:
-            if node.type in ("variable_decl_assignment", "net_decl_assignment"):
-                return None
-            return lvalue, values
-        if node.type in ("variable_decl_assignment", "net_decl_assignment") and len(kids) >= 2:
-            return kids[0], kids[1:]
-        # VHDL: target field plus waveforms
-        target = field(node, "target")
-        if target is not None:
-            values = [n for n in walk(node) if n.type == "expression" and n.id != target.id]
-            return (target, values) if values else None
-        return None
     if len(kids) >= 2:
         return kids[0], [kids[-1]]
     return None
@@ -858,14 +751,6 @@ def declaration_of(node, table: CallTable):
         return kids[0], kids[-1]
     if node.type == "const_element" and len(kids) >= 2:
         return kids[0], kids[-1]
-    if node.type in ("param_assignment", "specparam_assignment") and kids:
-        return kids[0], (kids[-1] if len(kids) > 1 else kids[0])
-    if node.type == "constant_declaration":
-        names = [n for n in walk(node) if n.type == "identifier"]
-        value = next((c for c in kids if c.type in ("default_expression", "expression")), None)
-        if names:
-            return names[0], (value if value is not None else names[0])
-        return None
     if node.type == "preproc_def":
         name = field(node, "name")
         value = field(node, "value")
@@ -895,56 +780,6 @@ def declaration_of(node, table: CallTable):
     return None
 
 
-def instantiation_of(node, table: CallTable):
-    """``(type node, [Argument])`` for an HDL instantiation, else ``None``."""
-    if node.type == "module_instantiation":
-        type_node = field(node, "instance_type")
-        if type_node is None:
-            type_node = next((c for c in named_children(node) if c.type in table.identifiers), None)
-        args: list = []
-        index = 0
-        for n in walk(node):
-            if n.type == "list_of_port_connections":
-                for conn in named_children(n):
-                    kids = named_children(conn)
-                    if conn.type == "named_port_connection":
-                        name = text(kids[0]).strip() if kids else ""
-                        value = field(conn, "connection") or (kids[-1] if len(kids) > 1 else None)
-                    else:
-                        name = ""
-                        value = kids[0] if kids else None
-                    if value is not None:
-                        args.append(Argument(index, name, _unwrap(value, table)))
-                    index += 1
-        return type_node, args
-    if node.type == "component_instantiation_statement":
-        type_node = None
-        for n in walk(node):
-            if n.type in ("component_instantiation", "entity_instantiation", "configuration_instantiation"):
-                type_node = field(n, "component", "entity", "configuration")
-                if type_node is None:
-                    type_node = next((c for c in named_children(n) if c.type in table.identifiers), None)
-                break
-        args: list = []
-        index = 0
-        for n in walk(node):
-            if n.type == "port_map_aspect":
-                for lst in walk(n):
-                    if lst.type != "association_list":
-                        continue
-                    for elem in named_children(lst):
-                        kids = named_children(elem)
-                        formal = field(elem, "formal_part")
-                        actual = field(elem, "actual_part")
-                        name = text(formal).strip() if formal is not None else ""
-                        value = actual if actual is not None else (kids[-1] if kids else None)
-                        if value is not None:
-                            args.append(Argument(index, name, _unwrap(value, table)))
-                        index += 1
-        return type_node, args
-    return None
-
-
 _CONSTRUCTOR_NAMES = frozenset({"constructor", "__construct", "initialize"})
 
 
@@ -957,14 +792,13 @@ def function_types(language: str) -> frozenset:
     grammar = _TS_GRAMMARS.get(language)
     if grammar is None:
         return frozenset()
-    kinds = grammar.functions | grammar.methods | grammar.value_functions | _FUNCTION_VALUES | {"init_declaration"}
-    return kinds | {"class_constructor_declaration"} if language in ("verilog", "systemverilog") else kinds
+    return grammar.functions | grammar.methods | grammar.value_functions | _FUNCTION_VALUES | {"init_declaration"}
 
 
 def definition_nodes(root, language: str) -> Iterator:
-    """Every function / task / procedure definition node in a tree, with
-    the name it declares and its parameter names (over-approximate: every
-    identifier under the parameter list, types included)."""
+    """Every function definition node in a tree, with the name it declares
+    and its parameter names (over-approximate: every identifier under the
+    parameter list, types included)."""
     from .definitions import _node_name
 
     grammar = _TS_GRAMMARS.get(language)
@@ -1026,14 +860,13 @@ _TEXT_START = re.compile(r"^[A-Za-z@$:%]{0,3}#*(?=[\"'`])")
 _CODE_IN_NAME = re.compile(r"\\u")
 
 
-def text_naming(node, table: CallTable, names, marks: str = "") -> str:
+def text_naming(node, table: CallTable, names) -> str:
     """The one of ``names`` a piece of text written in the source is, or
-    ``""``. ``marks``: characters the language writes around a member's name
-    in text."""
+    ``""``."""
     if node.type not in _TEXT_TYPES and not (
             (node.type in table.literals or node.type in table.templates) and text(node)[-1:] in "\"'`#"):
         return ""
-    return named_in(_TEXT_START.sub("", text(node).strip()).strip("\"'`#:" + marks), names, table.folds)
+    return named_in(_TEXT_START.sub("", text(node).strip()).strip("\"'`#:"), names, table.folds)
 
 
 # What the JavaScript and TypeScript grammars reject though the language takes
@@ -1353,44 +1186,6 @@ def functions_from_pieces(root, table: CallTable) -> Iterator:
             yield node
 
 
-# Functions that store into the members of what they are given.
-_STORING = ("Object.assign", "Object.defineProperty", "Object.defineProperties", "Reflect.set")
-
-
-def stores_by_name(root, table: CallTable, names) -> Iterator:
-    """``(node, note)`` for every place that may store into one of ``names``
-    without writing it as a target: its name as text (but where the text only
-    reads an entry, or keys one of a structure written there), a member
-    named by a computed value, a function that stores what it is given."""
-    numbers = None
-    for node in walk(root):
-        name = text_naming(node, table, names, "@=")
-        parent = node.parent
-        if name:
-            entry = parent is not None and (
-                parent.type in ("pair", "array_element_initializer", "hash_key_symbol")
-                or parent.type in _READ_AT and not _is_stored(parent, table)
-                or parent.type == "binary_expression")
-            if not entry and not is_import_context(node, table):
-                yield node, f"the name of sink '{name}' is written as text"
-        elif node.type in table.calls:
-            if called_path(node, callee_of(node, table), table).endswith(_STORING):
-                yield node, "a function stores into the members of what it is given"
-        elif node.type in table.computed and table.computed[node.type] and _is_stored(node, table):
-            index = _unwrap(field(node, table.computed[node.type]), table)
-            if index.type in table.literals or index.type in table.templates and not any(
-                    n.type in table.substitutions for n in walk(index)):
-                continue
-            if numbers is None:
-                numbers = _numbers(root, table)
-            if not _is_number(index, table, numbers):
-                yield node, "a member named by a computed value is stored into"
-        elif node.type in table.variable_callee and node.type == "member_access_expression" \
-                and _is_stored(node, table) and field(node, "name") is not None \
-                and field(node, "name").type not in ("name",):
-            yield node, "a member named by a computed value is stored into"
-
-
 def _is_stored(node, table: CallTable) -> bool:
     """Whether a place is what an assignment stores into, alone or as one of
     several."""
@@ -1454,17 +1249,12 @@ def _is_top_level(node) -> bool:
     while parent is not None and depth < 6:
         t = parent.type
         if t in ("function_body", "block", "compound_statement", "statement_list", "statements",
-                 "function_statement_or_null", "seq_block", "sequence_of_statements",
-                 "process_statement", "always_construct", "initial_construct",
-                 "function_body_declaration", "task_body_declaration", "method_declaration",
-                 "function_declaration", "function_definition", "function_item",
+                 "method_declaration", "function_declaration", "function_definition", "function_item",
                  "method_definition", "arrow_function", "function_expression", "lambda_expression"):
             return False
-        if t in ("program", "source_file", "translation_unit", "compilation_unit", "design_file",
-                 "module_declaration", "architecture_body", "package_declaration", "package_body",
-                 "class_body", "class_declaration", "declaration_list", "namespace_declaration",
-                 "declarative_part", "entity_declaration", "interface_declaration",
-                 "module_item", "module_or_generate_item", "package_or_generate_item_declaration"):
+        if t in ("program", "source_file", "translation_unit", "compilation_unit", "module_declaration",
+                 "package_declaration", "class_body", "class_declaration", "declaration_list",
+                 "namespace_declaration", "interface_declaration"):
             return True
         parent = parent.parent
         depth += 1
@@ -1478,9 +1268,7 @@ _BINDERS = frozenset({
     "parameter", "formal_parameter", "closure_parameters", "lambda_parameters", "lambda_parameter",
     "implicit_parameter", "catch_formal_parameter", "catch_declaration", "exception_variable",
     "structured_binding_declarator", "left_assignment_list", "multi_variable_declaration",
-    "declaration_expression", "class_parameter", "identifier_list",
-    "list_of_port_identifiers", "list_of_genvar_identifiers", "static_variable_declaration",
-    "global_declaration"})
+    "declaration_expression", "class_parameter", "static_variable_declaration", "global_declaration"})
 # The same, where only the named field of the node is bound.
 _BINDER_FIELDS = {
     "arrow_function": ("parameter",), "lambda_expression": ("parameters",),
@@ -1496,25 +1284,19 @@ _BINDER_FIELDS = {
     "init_declarator": ("declarator",), "declaration": ("declarator",),
     "variable_declarator": ("name",), "property_declaration": ("name",), "resource": ("name",),
     "operator_assignment": ("left",), "augmented_assignment_expression": ("left",),
-    "receive_statement": ("left",), "from_clause": ("name",), "ansi_port_declaration": ("port_name",),
-    "variable_decl_assignment": ("name",), "parameter_specification": ("name",)}
+    "receive_statement": ("left",), "from_clause": ("name",)}
 # The same, where the names are the node's own children of these types.
 _BINDER_CHILDREN = {
     "variable_declaration": ("simple_identifier",), "catch_block": ("simple_identifier",),
-    "foreach_statement": ("variable_name", "pair", "by_ref", "list_literal"),
-    "variable_decl_assignment": ("simple_identifier",), "net_decl_assignment": ("simple_identifier",),
-    "genvar_initialization": ("simple_identifier",)}
+    "foreach_statement": ("variable_name", "pair", "by_ref", "list_literal")}
 # Inside a binder, what is read rather than bound: a type, a default, a size.
 _READ_FIELDS = ("type", "value", "default_value", "size", "returns", "return_type", "right",
                 "arguments", "index", "indices", "object", "operand", "argument")
 _READ_TYPES = frozenset({
-    "subtype_indication", "type_annotation", "user_type", "data_type", "data_type_or_implicit",
-    "packed_dimension", "unpacked_dimension", "variable_dimension", "default_expression", "expression",
-    "constant_expression", "class_type", "type_list", "catch_type", "indexing_suffix", "call_suffix",
-    "bracketed_argument_list", "subscript_argument_list", "select", "select1", "bit_select",
-    "constant_select", "constant_select1", "constant_bit_select"})
+    "type_annotation", "user_type", "default_expression", "expression", "type_list", "catch_type",
+    "indexing_suffix", "call_suffix", "bracketed_argument_list", "subscript_argument_list"})
 # An element of a value: the value is what a store changes, never its index.
-_INDEXED = frozenset({"subscript_expression", "index_expression", "array_access", "ambiguous_name",
+_INDEXED = frozenset({"subscript_expression", "index_expression", "array_access",
                       "element_access_expression", "element_reference"})
 # A member of a value: a store changes the member and the value holding it.
 _MEMBER = frozenset({"member_expression", "member_access_expression", "field_access",
@@ -1592,24 +1374,6 @@ def binding_counts(root, table: CallTable) -> dict:
 def nothing_known(_node) -> Optional[Form]:
     """For :func:`classify_value`: no name stands for a value."""
     return None
-
-
-def constant_bindings(root, table: CallTable) -> dict:
-    """``{name: Form}`` for every parameter or constant of a hardware
-    description bound once, whatever its value: it is a compile-time value by
-    construction. Every other language is read by ``languages.constants``."""
-    counts = binding_counts(root, table)
-    out: dict = {}
-    for node in walk(root):
-        if node.type not in table.constants:
-            continue
-        found = declaration_of(node, table)
-        if found is None:
-            continue
-        name = leaf_name(found[0], table)
-        if name and counts.get(name, 0) == 1 and _is_top_level(node):
-            out[name] = Form(FORM_NAMED_CONSTANT, f"'{name}' is a declared parameter / constant", "")
-    return out
 
 
 def renamings(root, table: CallTable) -> list:
@@ -1690,7 +1454,7 @@ def _is_member_reference(node, table: CallTable) -> bool:
     kids = named_children(node)
     if not kids:
         return node.type in table.identifiers
-    if not table.hdl and node.type not in _REFERENCES:
+    if node.type not in _REFERENCES:
         return False        # one of several names, or what an operation makes of them
     return all(_is_member_reference(k, table) for k in kids) and node.type not in table.calls \
         and node.type not in table.constructors and node.type not in table.literals
@@ -1718,13 +1482,8 @@ def classify_value(node, table: CallTable, constants, boundary: dict) -> Form:
             return Form(FORM_VIOLATION, f"{t} with an expression part", "")
         return Form(FORM_LITERAL, t, "")
     if t in table.literals:
-        # An HDL primary may wrap an identifier; only a literal-bearing primary is a literal.
-        if table.hdl and t in ("primary_literal", "constant_primary"):
-            inner = [n for n in walk(node) if n.id != node.id and n.type in table.identifiers]
-            if inner:
-                return _classify_identifier(inner[0], table, constants, boundary)
         return Form(FORM_LITERAL, t, "")
-    if t in table.identifiers or (table.hdl and t == "hierarchical_identifier"):
+    if t in table.identifiers:
         return _classify_identifier(node, table, constants, boundary)
     if t in table.concatenations:
         operators = [text(c).strip() for c in node.children if not c.is_named]

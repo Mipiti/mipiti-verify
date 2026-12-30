@@ -586,7 +586,7 @@ class _ParsedFile(SourceFile):
         self.table = C.table_for(language)
         self.grammar = _TS_GRAMMARS.get(language)
         parser = get_parser(language)
-        if self.table is None or self.grammar is None or self.table.hdl:
+        if self.table is None or self.grammar is None:
             raise Unread(f"functions in {language} are not read")
         if parser is None:
             raise Unread(f"no parser for {language} ({parser_problem(language)})")

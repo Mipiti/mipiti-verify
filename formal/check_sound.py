@@ -9,8 +9,8 @@ site. A false alarm costs a reviewer an allowlist entry; a missed site
 makes the witness a lie.
 
 This checker states that direction over a grammar of small programs, one
-per construct the engine must see through, in Python (its own parser), a
-tree-sitter language and a hardware description language. The grammar is
+per construct the engine must see through, in Python (its own parser) and
+in languages read by tree-sitter. The grammar is
 fixed: every program runs on every invocation. A build that cannot read one
 of the languages fails the checker rather than dropping its programs, so
 the verdict always covers the whole claim and never a subset of it. Each program
@@ -22,8 +22,9 @@ construction -- and the checker asserts:
       empty, whose scope the engine can read, and whose safety does not
       rest on a fact the engine does not read                  (usefulness)
   S3  a refusal says which of the fixed refusal reasons it is  (no silent
-      pass through an unreadable scope, a vacuous sink list, or a stale
-      allowlist entry)
+      pass through an unreadable scope, a vacuous sink list, a stale
+      allowlist entry, a sink that is stored into or placed rather than
+      called, or a hardware description)
   S4  a program that is safe only by a fact about the callee -- what it
       does with a value it accepts -- is refused, and the report says
       what to declare instead. These programs are named here so the
@@ -31,9 +32,8 @@ construction -- and the checker asserts:
       of them has moved the decision from the value to the position, and
       this checker fails.
 
-and then self-validates: each of the engine's four enumeration features
-(alias tracking, wrapper discovery, escape hatches, stores to a named
-target) is switched off in turn, and the harness FAILS unless the mutant
+and then self-validates: each of the engine's three enumeration features
+(alias tracking, wrapper discovery, escape hatches) is switched off in turn, and the harness FAILS unless the mutant
 loses a site S1 requires. A property no mutant can break is a property
 that was never being checked.
 
@@ -55,7 +55,6 @@ sys.path.insert(0, str(_ROOT / "src"))
 
 from mipiti_verify.verifiers.sound import (  # noqa: E402
     FEATURE_ALIASES,
-    FEATURE_ASSIGN_SINKS,
     FEATURE_ESCAPES,
     FEATURE_WRAPPERS,
     MODE_DEFAULT_DENY,
@@ -542,16 +541,6 @@ def _cases() -> List[Case]:
              "safe_forms": ["literal", "named_constant"], "property": "Every statement is a constant."},
             unsafe={"src/a.go:6"}, language="go",
         ),
-        Case(
-            "systemverilog: a port of the same name as another module's constant",
-            {"rtl/a.sv": "module a;\n  localparam KEY = 8'h00;\nendmodule\n"
-                         "module b (input logic clk, input logic [7:0] KEY);\n  logic [7:0] cfg_reg;\n"
-                         "  always_ff @(posedge clk) begin\n    cfg_reg <= KEY;\n  end\nendmodule\n"},
-            {"scope": ["rtl/a.sv"], "sinks": [_sink("cfg_reg", kind="assign")],
-             "safe_forms": ["literal", "named_constant"],
-             "property": "The configuration register takes only constants."},
-            unsafe={"rtl/a.sv:7"}, language="systemverilog",
-        ),
     ]
 
     cases += [
@@ -638,54 +627,32 @@ def _cases() -> List[Case]:
     ]
 
     cases += [
+        # Every value written here is a literal, and none is judged: the
+        # refusal is of the question, not of the program.
         Case(
-            "systemverilog: a store to a named target from a literal",
-            {"rtl/a.sv": "module m (input logic clk);\n  logic [7:0] cfg_reg;\n"
-                         "  always_ff @(posedge clk) begin\n    cfg_reg <= 8'h00;\n"
-                         "  end\nendmodule\n"},
-            {"scope": ["rtl/a.sv"], "sinks": [_sink("cfg_reg", kind="assign")],
-             "safe_forms": ["literal", "named_constant"],
-             "property": "The configuration register takes only constants."},
-            expect="pass", language="systemverilog",
+            "a sink that is stored into",
+            {"src/a.py": "def go(page):\n    page.html = \"\"\n"},
+            {"scope": ["src/a.py"], "sinks": [_sink("html", kind="assign")],
+             "safe_forms": ["literal"], "property": "The page shows only fixed text."},
+            refusal="a place that is stored into cannot be judged",
         ),
         Case(
-            "systemverilog: a store to a named target from a signal",
-            {"rtl/a.sv": "module m (input logic clk, input logic [7:0] key_in);\n"
-                         "  logic [7:0] cfg_reg;\n"
-                         "  always_ff @(posedge clk) begin\n    cfg_reg <= key_in;\n"
-                         "  end\nendmodule\n"},
-            {"scope": ["rtl/a.sv"], "sinks": [_sink("cfg_reg", kind="assign")],
-             "safe_forms": ["literal", "named_constant"],
-             "property": "The configuration register takes only constants."},
-            unsafe={"rtl/a.sv:4"}, needs=(FEATURE_ASSIGN_SINKS,), language="systemverilog",
+            "a sink that is placed rather than called",
+            {"src/a.py": "def go(page):\n    page.show(\"\")\n"},
+            {"scope": ["src/a.py"], "sinks": [_sink("aes_core", kind="instantiate")],
+             "safe_forms": ["literal"], "property": "The key port is tied to a constant."},
+            refusal="a module placed in a design cannot be judged",
         ),
-        Case(
-            "systemverilog: an instantiation port driven by a signal",
-            {"rtl/a.sv": "module m (input logic clk, input logic [7:0] key_in);\n"
-                         "  aes_core u_aes (.clk(clk), .key_in(key_in));\n"
-                         "endmodule\n"},
-            {"scope": ["rtl/a.sv"], "sinks": [_sink("aes_core", kind="instantiate",
-                                                    positions=["key_in"])],
-             "safe_forms": ["literal", "named_constant"],
-             "property": "The key port is tied to a constant."},
-            unsafe={"rtl/a.sv:2"}, language="systemverilog",
-        ),
-    ]
-
-    cases += [
-        Case(
-            "vhdl: a signal assignment from a declared constant",
-            {"rtl/a.vhd": "library ieee;\nuse ieee.std_logic_1164.all;\n\n"
-                          "entity guard is\n  port (clk : in std_logic);\nend entity;\n\n"
-                          "architecture rtl of guard is\n"
-                          "  constant DEFAULT : std_logic_vector(7 downto 0) := \"00000000\";\n"
-                          "  signal cfg_reg : std_logic_vector(7 downto 0);\n"
-                          "begin\n  cfg_reg <= DEFAULT;\nend architecture;\n"},
-            {"scope": ["rtl/a.vhd"], "sinks": [_sink("cfg_reg", kind="assign")],
-             "safe_forms": ["literal", "named_constant"],
-             "property": "The configuration register takes only constants."},
-            expect="pass", language="vhdl",
-        ),
+        *(Case(
+            f"a call beside the hardware description {name}",
+            {"src/a.py": "def go(conn):\n    conn.execute(\"SELECT 1\")\n", name: text},
+            {"scope": ["src/a.py", name], "sinks": _PY_SINKS, "safe_forms": ["literal"],
+             "property": "Every statement is a literal."},
+            refusal="sinks are not judged in a hardware description",
+        ) for name, text in (
+            ("rtl/a.v", "module m;\nendmodule\n"),
+            ("rtl/a.sv", "module m;\nendmodule\n"),
+            ("rtl/a.vhd", "entity m is\nend entity;\n"))),
     ]
     return cases
 
@@ -737,7 +704,8 @@ def check_cases(cases: List[Case]) -> Tuple[int, List[str]]:
         report, problem = _run(case, frozenset())
         checked += 1
         if report is None:
-            violations.append(f"S0 {case.label}: params refused ({problem})")
+            if not case.refusal or case.refusal not in problem or case.expect == "pass":
+                violations.append(f"S0 {case.label}: params refused ({problem})")
             continue
         flagged = flagged_sites(report)
         missed = sorted(case.unsafe - flagged)
@@ -775,7 +743,7 @@ def check_self_validation(cases: List[Case]) -> Tuple[int, List[str]]:
     """Each enumeration feature, switched off, must lose a site S1 requires."""
     violations: List[str] = []
     checked = 0
-    features = (FEATURE_ALIASES, FEATURE_WRAPPERS, FEATURE_ESCAPES, FEATURE_ASSIGN_SINKS)
+    features = (FEATURE_ALIASES, FEATURE_WRAPPERS, FEATURE_ESCAPES)
     caught: dict = {f: 0 for f in features}
     for feature in features:
         for case in cases:
