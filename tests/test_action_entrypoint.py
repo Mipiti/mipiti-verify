@@ -56,6 +56,18 @@ def _run(tmp_path: Path, seen_status: int = 0, run_status: int = 0,
     return result, calls
 
 
+@pytest.mark.parametrize("name", ["scope-max-files", "scope-max-file-mib", "scope-max-total-mib"])
+def test_a_scope_limit_reaches_the_run_alone_and_only_where_it_is_set(tmp_path, name):
+    variable = next(env for env, given in _action_env().items() if given == name)
+    result, calls = _run(tmp_path / "set", **{variable: "64"})
+    assert result.returncode == 0
+    said = calls.read_text(encoding="utf-8")
+    assert f"--{name} 64" in said and said.count("--scope-max") == 1
+    result, calls = _run(tmp_path / "unset")
+    assert result.returncode == 0
+    assert "--scope-max" not in calls.read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("variable", ["INPUT_DEPENDENCE_PAIRS", "INPUT_REACH_PAIRS"])
 def test_a_test_running_input_fails_the_step_before_anything_runs(tmp_path, variable):
     result, calls = _run(

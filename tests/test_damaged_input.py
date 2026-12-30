@@ -262,8 +262,10 @@ def test_a_key_file():
 KEYS = code_refs.PathKeys((code_refs.PathKey(bytes(64)),))
 THEIRS = code_refs.PathKeys((code_refs.PathKey(b"\1" * 64),))
 CITE = {"path": "a/b.py", "lines": "1-2", "digest": "a" * 64}
+SITE = "cd" * 32 + "@7.1-9.4"
 TOKENS = {"path": KEYS.seal_path("a/b.py"), "cite": KEYS.seal_cite(CITE),
-          "hash": KEYS.seal_hash("ab"), "line": KEYS.seal_lines("3")}
+          "hash": KEYS.seal_hash("ab"), "line": KEYS.seal_lines("3"),
+          "site": KEYS.seal_site(SITE)}
 
 
 def test_only_the_token_that_was_made_opens_and_only_as_its_own_kind():
@@ -299,7 +301,7 @@ def test_an_assertions_parameters(type_):
     path = TOKENS["path"]
     params = {"file": path, "scope": [path], "mechanism": f"{path}::f",
               "expected_hash": TOKENS["hash"], "pattern": "x::y", "test": "t",
-              "allowlist": [{"file": path, "site": TOKENS["line"]}]}
+              "allowlist": [{"file": path, "site": TOKENS["site"]}]}
     for read in (KEYS.open_params, KEYS.seal_params):
         answered(damaged(params), lambda p, read=read: read(type_, p), code_refs.RefError)
 
@@ -312,7 +314,7 @@ def _repository():
 def test_a_request_and_what_the_server_answers():
     asked = {"model_id": "m", protect.EVIDENCE_FOR: {"id": "C1", "text": "t"},
              "assertions": [{"type": "file_exists", "description": "d", "params": {
-                 "file": "a/b.py", "allowlist": [{"file": "a", "site": "3"}]}}],
+                 "file": "a/b.py", "allowlist": [{"file": "a", "site": SITE}]}}],
              "evidence": {"paths": ["a/b.py"], "cites": [CITE],
                           "said": {"kind": "quote", "text": "q"}},
              "checked_locations": [{"file": "a/b.py", "start_line": 1, "end_line": 2}],

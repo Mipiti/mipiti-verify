@@ -9,7 +9,11 @@ import pytest
 
 from mipiti_verify import strength
 
-CASES = json.loads((Path(__file__).parent / "fixtures" / "strength_cases.json").read_text())
+_FIXTURES = Path(__file__).parent / "fixtures"
+#: What the platform's composition decided: of every class, and of evidence
+#: about one function, each fact its credit rests on taken away in turn.
+CASES = [case for name in ("strength_cases.json", "strength_function_cases.json")
+         for case in json.loads((_FIXTURES / name).read_text())]
 
 
 @pytest.mark.parametrize("case", CASES, ids=[f"case{i}" for i in range(len(CASES))])

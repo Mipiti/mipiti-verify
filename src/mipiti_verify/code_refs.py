@@ -40,8 +40,12 @@ MAX_KEYS = 8
 #: A value is padded to a multiple of this many bytes.
 BLOCK = 64
 #: ``name`` is a name that spells out a file or module (a test's qualifier, a
-#: relative import); ``line`` a line number.
-KINDS = ("path", "glob", "hash", "cite", "name", "line")
+#: relative import); ``line`` a line number; ``site`` one call an exception of a
+#: check names, by the code around it.
+KINDS = ("path", "glob", "hash", "cite", "name", "line", "site")
+#: The digest of the function a call stands in, then where in it the call
+#: starts and ends (line.column), as ``mipiti-verify sites`` prints it.
+SITE = re.compile(r"[0-9a-f]{64}@[1-9]\d*\.\d+-[1-9]\d*\.\d+")
 FINGERPRINT_PREFIX = "hk1:"
 #: The assertion parameters that are one path, whatever the type.
 PATH_PARAMS = ("file", "scope_file", "manifest")
@@ -171,6 +175,14 @@ class PathKeys:
             raise RefError("lines are N or N-M")
         return self._seal_plain("line", lines)
 
+    def seal_site(self, site: str) -> str:
+        """The token of the call an exception names."""
+        text = str(site).strip()
+        if not is_token(text) and not SITE.fullmatch(text):
+            raise RefError("the site of an exception is what 'mipiti-verify sites' prints for "
+                           "the call, not a line number")
+        return self._seal_plain("site", text)
+
     # -- opening them
 
     def _open(self, kind: str, token: str) -> str:
@@ -209,7 +221,7 @@ class PathKeys:
         return self._open("hash", token)
 
     def open_text(self, token: str, kind: str) -> str:
-        """The value of a ``hash``, ``name`` or ``line`` token."""
+        """The value of a ``hash``, ``name``, ``line`` or ``site`` token."""
         return self._open(kind, token)
 
     def open_cite(self, token: str) -> dict[str, str]:
@@ -307,7 +319,8 @@ class PathKeys:
                 raise RefError("an allowlist is a list of objects, each naming file and site")
             out["allowlist"] = [
                 {**e, **({"file": path(e["file"])} if e.get("file") else {}),
-                 **({"site": plain(e["site"], "line")} if e.get("site") else {})}
+                 **({"site": self.seal_site(e["site"]) if seal else self._open("site", str(e["site"]))}
+                    if e.get("site") else {})}
                 for e in entries]
         return out
 
@@ -348,5 +361,5 @@ class PathKeys:
 
 
 __all__ = ["BLOCK", "FINGERPRINT_PREFIX", "KEY_BYTES", "KINDS", "MAX_KEYS", "PATH_KEY_FILE",
-           "PATH_PARAMS", "PREFIX", "TOKEN", "PathKey", "PathKeys", "RefError", "is_token",
+           "PATH_PARAMS", "PREFIX", "SITE", "TOKEN", "PathKey", "PathKeys", "RefError", "is_token",
            "normalise"]

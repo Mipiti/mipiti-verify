@@ -18,6 +18,7 @@ from .ecdsa_curves import ecdsa_for
 from .privacy_cli import COMMANDS as PRIVACY_COMMANDS
 from .privacy_cli import plain, say, show
 from .runner import Runner, BINDING_OTHER_REPO, BINDING_UNBOUND, model_binding, repo_slug
+from .verifiers import LIMIT_FILE_SIZE, LIMIT_FILES, LIMIT_TOTAL_SIZE
 
 # Force unbuffered output so CI and MCP tool runners see progress in real-time.
 # Python buffers stdout/stderr when not connected to a TTY (CI, pipes, subprocesses).
@@ -40,6 +41,43 @@ class _PrivateKeyParam(click.ParamType):
 
 
 PRIVATE_KEY = _PrivateKeyParam()
+
+
+def _scope_limit_option(limit, text: str):
+    """The option that sets one bound on a scope (``verifiers.ScopeLimit``)."""
+
+    def hold(ctx, param, value):
+        """Hold the bound for this command alone, where the checks read it."""
+        if value is None:
+            return
+        before = os.environ.get(limit.env)
+        os.environ[limit.env] = str(value)
+
+        def restore() -> None:
+            if before is None:
+                os.environ.pop(limit.env, None)
+            else:
+                os.environ[limit.env] = before
+
+        ctx.call_on_close(restore)
+
+    return click.option(
+        limit.option, type=click.IntRange(min=1), envvar=limit.env, default=None,
+        expose_value=False, callback=hold,
+        help=f"{text} (default {limit.default}). A scope past it is refused, never read in part.")
+
+
+def scope_limit_options(command):
+    """The three bounds on a scope, each set on its own."""
+    for option in (
+        _scope_limit_option(LIMIT_FILES, "The most files one assertion's scope may hold"),
+        _scope_limit_option(LIMIT_FILE_SIZE, "The largest file a scope may hold, in MiB"),
+        _scope_limit_option(
+            LIMIT_TOTAL_SIZE, "The most source one assertion's scope may hold in all, in MiB; a run "
+                              "holds about 40 times the size of the Python it reads"),
+    ):
+        command = option(command)
+    return command
 
 
 # SAN-prefix → OIDC-issuer registry. Maps the auditor-pinned SAN to
@@ -1284,6 +1322,7 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
     from pathlib import Path as _Path
 
     from .attestation import build_statement
+    from .code_refs import SITE
 
     root = _Path(project_root).resolve()
     resolved_commit = _resolved_commit(commit, root)
@@ -1305,17 +1344,14 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
         callee = str(item.get("callee") or "").strip()
         reason = str(item.get("reason") or "").strip()
         reviewer = str(item.get("reviewed_by") or "").strip()
-        try:
-            site = int(str(item.get("site") or "").strip())
-        except (TypeError, ValueError):
-            site = 0
-        if not (file_ and callee and reason and reviewer and site > 0):
+        site = str(item.get("site") or "").strip()
+        if not (file_ and callee and reason and reviewer and SITE.fullmatch(site)):
             click.echo(
-                f"Error: allowlist[{i}] must name file, site (a line number), callee, "
-                f"reason and reviewed_by.", err=True)
+                f"Error: allowlist[{i}] must name file, site (what 'mipiti-verify sites' prints "
+                f"for the call, not a line number), callee, reason and reviewed_by.", err=True)
             raise SystemExit(1)
         entries.append({
-            "name": f"{file_}:{site} {callee}",
+            "name": f"{file_} {callee} {site}",
             "file": file_, "site": site, "callee": callee,
             "reason": reason, "reviewed_by": reviewer, "status": "passed",
         })
@@ -1479,6 +1515,7 @@ def attest_allowlist_review(allowlist_path: str, project_root: str, commit: str,
                     "--changed-files; use this for tests that live outside the conventional "
                     "layouts, e.g. '^specs/'."))
 @click.option("--concurrency", default=1, type=int, help="Max concurrent Tier 2 LLM calls (default: 1, sequential). Tune based on your API rate limits.")
+@scope_limit_options
 @click.option("--tier2-consistency-n", default=None, type=int, help="Tier-2 self-consistency: number of judgments per fresh evidence; a PASS requires all N to agree (default 3, or MIPITI_TIER2_CONSISTENCY_N).")
 @click.option(
     "--rejudge", "rejudge", multiple=True, metavar="ASSERTION_ID",
@@ -1735,6 +1772,7 @@ def run(
     help="Output format",
 )
 @click.option("--verbose", is_flag=True, help="Show per-assertion detail")
+@scope_limit_options
 def check(
     assertions_file: str,
     project_root: str,
@@ -1838,6 +1876,7 @@ def check(
     default="text",
     help="Output format",
 )
+@scope_limit_options
 def verify(
     assertion_type: str,
     param: tuple[str, ...],
@@ -1897,6 +1936,53 @@ def verify(
 
 
 @main.command()
+@click.argument("assertion_file", type=click.Path(exists=True, dir_okay=False))
+@click.option("--project-root", type=click.Path(exists=True), default=".", help="Project root directory")
+@scope_limit_options
+def sites(assertion_file: str, project_root: str) -> None:
+    """List the sites that fail a sound witness, as exceptions to review.
+
+    ASSERTION_FILE is a JSON file holding one sink_default_deny or
+    typed_boundary assertion, with its paths written out. Prints a JSON array
+    of allowlist entries, one for each site its check flags that no entry
+    excepts, and on standard error where each stands and why it is flagged.
+    Runs here alone: no API key is needed and nothing is sent.
+
+    An entry comes without a reason and a reviewer, and is refused until it
+    has both. Its ``site`` is the digest of the function the call stands in
+    and the call's place in it: it stays right wherever that function moves,
+    and names nothing once the function is changed, when the call is to be
+    reviewed again.
+
+    Run it again with the reviewed entries in the assertion: where one excepts
+    a call that hands on its function's parameter, that function's callers are
+    judged in its place, and those flagged are listed then.
+    """
+    from pathlib import Path
+
+    from .verifiers.sound import SCOPE_TYPES, open_sites, run_engine
+
+    try:
+        held = json.loads(Path(assertion_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise click.ClickException(f"could not read the assertion: {e}")
+    if isinstance(held, list) and len(held) == 1:
+        held = held[0]
+    if not isinstance(held, dict) or held.get("type") not in SCOPE_TYPES or not isinstance(held.get("params"), dict):
+        raise click.ClickException(f"the file must hold one assertion of type {' or '.join(sorted(SCOPE_TYPES))}")
+    report = run_engine(held["params"], Path(project_root).resolve(), held["type"])
+    if not report.files:
+        raise click.ClickException("; ".join(report.problems))
+    found = open_sites(report)
+    for entry, line, why in found:
+        click.echo(f"{entry['file']}:{line} {entry['callee']}: {why}", err=True)
+    if report.facts["stale_allowlist"]:
+        click.echo(f"{report.facts['stale_allowlist']} entry(ies) of the allowlist match no site as the code "
+                   "stands; take them out.", err=True)
+    click.echo(json.dumps([entry for entry, _line, _why in found], indent=2, ensure_ascii=False))
+
+
+@main.command()
 @click.argument("spans", nargs=-1, required=True)
 @click.option("--project-root", type=click.Path(exists=True), default=".", help="Project root directory")
 def cite(spans: tuple[str, ...], project_root: str) -> None:
@@ -1932,6 +2018,52 @@ def cite(spans: tuple[str, ...], project_root: str) -> None:
             click.echo(f"Error: {e}", err=True)
             sys.exit(1)
     click.echo(json.dumps(out))
+
+
+@main.group(name="parsers")
+def parsers_group() -> None:
+    """The parsers that read languages other than Python.
+
+    They are files this release names by hash. ``install`` puts them on this
+    machine, once per release; every other command only reads them from
+    there, checking each file's hash, and never fetches one. The GitHub
+    Action and the published container image already hold them.
+    """
+
+
+@parsers_group.command(name="install")
+@click.option("--dir", "directory", type=click.Path(file_okay=False), default=None,
+              help="Where to put them (default: MIPITI_PARSERS_DIR, else the user's cache directory). "
+                   "Set MIPITI_PARSERS_DIR to the same directory for the runs that read them.")
+@click.option("--archive", type=click.Path(exists=True, dir_okay=False), default=None,
+              help="Install from this copy of the pinned archive instead of fetching it.")
+def parsers_install(directory: str | None, archive: str | None) -> None:
+    """Install this platform's parsers, each checked by hash."""
+    from pathlib import Path
+
+    from .languages import parsers
+
+    try:
+        placed = parsers.install(Path(directory) if directory else None,
+                                 Path(archive) if archive else None)
+    except parsers.InstallError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    click.echo(f"{len(parsers.languages())} parsers installed in {placed}")
+
+
+@parsers_group.command(name="check")
+def parsers_check() -> None:
+    """Load every parser from its installed file; fail if one does not load."""
+    from .languages import parsers
+
+    found = parsers.check()
+    for language, problem in found.items():
+        click.echo(f"{language}: {problem or 'ok'}")
+    if not found:
+        click.echo(f"Error: this release pins no parsers for {parsers.platform_name()}", err=True)
+    if not found or any(found.values()):
+        sys.exit(1)
 
 
 def _seen_label(component: str) -> str:

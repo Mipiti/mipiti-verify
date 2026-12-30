@@ -24,9 +24,17 @@ from .path_key import load_keys
 NOT_APPROVED = "not_approved"
 UNREADABLE = "unreadable_reference"
 
-#: The most source text one result's filter compares against. Past it the
-#: text is withheld rather than sent half checked.
-MAX_SOURCE = 16 * 1024 * 1024
+#: The least source text one result's filter compares against.
+MAX_SOURCE = 32 * 1024 * 1024
+
+
+def max_source() -> int:
+    """The most source text one result's filter compares against. Past it the
+    text is withheld rather than sent half checked. No less than a scope may
+    hold in this run, so a check that ran is explained."""
+    from .verifiers import LIMIT_TOTAL_SIZE
+
+    return max(MAX_SOURCE, LIMIT_TOTAL_SIZE.value())
 
 
 def committed_readers(root: Path) -> list[Reader]:
@@ -126,7 +134,7 @@ class Checkout:
         params = {k: v for k, v in (served.get("params") or {}).items()
                   if k != "target_content"}
         stated = [str(served.get("description") or ""), *(str(v) for v in params.values())]
-        if sum(len(text) for text, _ in sources) > MAX_SOURCE:
+        if sum(len(text) for text, _ in sources) > max_source():
             raise RefError("too much source to compare the text with")
         return Outbound(sources, stated=stated, files=self.files, hidden=self.hidden(served))
 
@@ -161,12 +169,12 @@ class Checkout:
                 paths += resolve_scope_files(root, [str(e) for e in entries])
         except (PathTraversalError, ValueError, OSError):
             pass  # The check itself refused the scope, so it read none of it.
-        out, size = [], 0
+        out, size, most = [], 0, max_source()
         for path in dict.fromkeys(paths):
             if not path.is_file():
                 continue
             size += path.stat().st_size
-            if size > MAX_SOURCE:
+            if size > most:
                 raise RefError("too much source to compare the text with")
             out.append((path.read_text(encoding="utf-8", errors="replace"),
                         is_config(path.name)))

@@ -16,14 +16,21 @@ params) are a CLAIM, not evidence — the inventory must back it.
 
 What the mechanical tier already did, and you must not redo: it resolved
 every file in `scope`, parsed each one, enumerated every call,
-construction, macro invocation, store to a named target and module
-instantiation whose name matches a declared sink (on any receiver),
+construction and macro invocation whose name matches a declared sink (on
+any receiver),
 followed import and assignment aliases, discovered in-scope wrappers that
-forward a parameter into a guarded position, and classified the static
+forward a parameter into a guarded position at a site a reviewed exception
+excuses, and classified the static
 form of every guarded argument. It failed the run on any file it could
 not read or parse, on a scope that matched nothing, and on any site it
 could not classify. Do not re-scan the code. Do not second-guess a form
 it recorded.
+Over a hardware description (sinks of kind `assign`) a sink is a signal or
+a port instead: every use of its name was read, under every condition and
+macro definition the files hold, and each value given to it is a site. The
+form `declared_sink` is what another declared sink holds, whose own sites
+are in the inventory. A signal of the same effect that is not declared is
+the gap to look for in criterion 1.
 
 Per-type criterion: answer YES only if ALL of the following hold in the
 inventory shown.

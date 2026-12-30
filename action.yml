@@ -56,6 +56,18 @@ inputs:
     description: Max concurrent Tier 2 LLM calls
     required: false
     default: "1"
+  scope-max-files:
+    description: "The most files one assertion's scope may hold (default 5000). A scope past it is refused, never read in part."
+    required: false
+    default: ""
+  scope-max-file-mib:
+    description: "The largest file a scope may hold, in MiB (default 2). A scope holding a larger one is refused."
+    required: false
+    default: ""
+  scope-max-total-mib:
+    description: "The most source one assertion's scope may hold in all, in MiB (default 32). A run holds about 40 times the size of the Python it reads, so raise it with the runner's memory in mind. A scope past it is refused, never read in part."
+    required: false
+    default: ""
   sigstore-tuf-url:
     description: Custom Sigstore TUF root URL for private deployments (default public sigstore.dev)
     required: false
@@ -139,6 +151,9 @@ runs:
     INPUT_REVERIFY: ${{ inputs.reverify }}
     INPUT_DRY_RUN: ${{ inputs.dry-run }}
     INPUT_CONCURRENCY: ${{ inputs.concurrency }}
+    INPUT_SCOPE_MAX_FILES: ${{ inputs.scope-max-files }}
+    INPUT_SCOPE_MAX_FILE_MIB: ${{ inputs.scope-max-file-mib }}
+    INPUT_SCOPE_MAX_TOTAL_MIB: ${{ inputs.scope-max-total-mib }}
     INPUT_SIGSTORE_TUF_URL: ${{ inputs.sigstore-tuf-url }}
     INPUT_SIGSTORE_TRUST_CONFIG: ${{ inputs.sigstore-trust-config }}
     INPUT_WORKSPACE_SIGNING_KEY: ${{ inputs.workspace-signing-key }}

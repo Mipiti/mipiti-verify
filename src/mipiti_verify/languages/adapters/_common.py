@@ -42,7 +42,7 @@ class DisableError(Exception):
 # the wrong block can still compile, which would attribute a test's outcome
 # to the wrong mechanism. Such a span is refused with this reason.
 REASON_NOT_ISOLATED = (
-    "definition not isolated exactly (install mipiti-verify[ast] or nominate a unique symbol)"
+    "definition not isolated exactly (install mipiti-verify[ast] and its parsers, or nominate a unique symbol)"
 )
 
 

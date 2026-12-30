@@ -162,6 +162,162 @@ _CONFIG_SHA256 = hashlib.sha256(_PROJECT_FILES["config.json"].encode("utf-8")).h
 _CONFIG_SHA512 = hashlib.sha512(_PROJECT_FILES["config.json"].encode("utf-8")).hexdigest()
 
 
+# Functions for ``function_gated``, each run by ``_gate_holds_running``.
+_GATES = '''\
+from rules import act, allowed, later, norm
+
+def check(v):
+    if not allowed(v):
+        raise PermissionError(v)
+
+def promised(cfg):
+    v = norm(cfg.cert)
+    later(v)
+    return act(v)
+
+def right(cfg):
+    v = norm(cfg.cert)
+    check(v)
+    act(v)
+    return v
+
+def caught_and_raised(cfg):
+    try:
+        check(norm(cfg.cert))
+    except Exception as e:
+        raise ValueError("no") from e
+    return act(cfg)
+
+def unchecked(cfg):
+    return act(norm(cfg.cert))
+
+def acts_first(cfg):
+    v = norm(cfg.cert)
+    act(v)
+    check(v)
+    return v
+
+def sometimes(cfg):
+    v = norm(cfg.cert)
+    if cfg.strict:
+        check(v)
+    return act(v)
+
+def early(cfg):
+    v = norm(cfg.cert)
+    if cfg.debug:
+        return v
+    check(v)
+    return act(v)
+
+def swallowed(cfg):
+    v = norm(cfg.cert)
+    try:
+        check(v)
+    except Exception:
+        pass
+    return act(v)
+
+def other_value(cfg):
+    check(cfg.other)
+    return act(norm(cfg.cert))
+
+def short_circuit(cfg):
+    v = norm(cfg.cert)
+    cfg.debug or check(v)
+    return act(v)
+
+def replaced(cfg):
+    v = norm(cfg.cert)
+    v = cfg.other
+    check(v)
+    return act(v)
+
+def answers(cfg):
+    try:
+        check(norm(cfg.cert))
+    except Exception:
+        return "denied, retry"
+    return act(cfg)
+
+def hands_over(cfg):
+    try:
+        check(norm(cfg.cert))
+    except Exception:
+        return cfg.table["kept"]
+    return act(cfg)
+
+def raises_what_acts(cfg):
+    try:
+        check(norm(cfg.cert))
+    except Exception:
+        raise act(cfg)
+    return act(cfg)
+
+def in_a_catch(cfg):
+    try:
+        check(norm(cfg.cert))
+    except act(PermissionError):
+        return None
+    return act(cfg)
+
+def in_a_target(cfg):
+    act(cfg).kept: int
+    check(norm(cfg.cert))
+    return act(cfg)
+'''
+_PROJECT_FILES["app/gates.py"] = _GATES
+
+
+def _gate_holds_running(content: str, params: dict) -> bool:
+    """Whether the function, run every way its flags allow, does or gives
+    anything before its check has passed on ``norm(cfg.cert)``."""
+    import itertools
+    from types import SimpleNamespace
+
+    for strict, debug, passes in itertools.product((False, True), repeat=3):
+        passed_on: list = []
+        early: list = []
+
+        def allowed(value):
+            passed_on.extend([value] if passes else [])
+            return passes
+
+        async def later(value):
+            passed_on.append(value)
+
+        def promise(value):     # made, and never waited for
+            later(value).close()
+
+        def act(value):
+            early.extend([] if "N:cert" in passed_on else ["acted"])
+            return value
+
+        env: dict = {"allowed": allowed, "later": promise, "act": act, "norm": lambda value: "N:" + value}
+        # The checker's own programs, above, given these in place of the import.
+        exec(content.split("\n", 1)[1], env)  # noqa: S102
+        function = env.get(params["function"])
+        if function is None or params["check"] not in ("check", "later") \
+                or params["source"] != ["norm", "cfg.cert"]:
+            return False
+        stated = params.get("on_refusal")
+        refusal = [] if stated is None else [None if stated == "nothing" else stated.strip('"')]
+        try:
+            given = function(SimpleNamespace(cert="cert", other="other", strict=strict, debug=debug,
+                                             table={"kept": "kept"}))
+            early.extend([] if "N:cert" in passed_on or given in refusal else ["gave"])
+        except (PermissionError, ValueError, TypeError):    # raising what is no error is one
+            pass
+        if early:
+            return False
+    return True
+
+
+def _gate(function: str, **more) -> dict:
+    return {"file": "app/gates.py", "function": function, "check": "check", "argument": 0,
+            "source": ["norm", "cfg.cert"], "property": "nothing before the check", "before": ["ValueError"], **more}
+
+
 def _spec_expected(atype: str, params: dict, project: Path) -> bool:
     """Independent spec: compute the expected PASS/FAIL from first principles.
 
@@ -573,6 +729,12 @@ def _spec_expected(atype: str, params: dict, project: Path) -> bool:
                 return True
         return False
 
+    elif atype == "function_gated":
+        if params.get("target") or not params.get("property"):
+            return False
+        content = _read_safe(file_param)
+        return content is not None and _gate_holds_running(content, params)
+
     raise AssertionError(f"no independent spec for {atype}")
 
 
@@ -693,6 +855,22 @@ def _test_inputs() -> List[Tuple[str, str, dict]]:
         ("parameter_validated: file missing", "parameter_validated", {"file": "missing.py", "function": "create_user", "parameter": "email"}),
         ("parameter_validated: path traversal", "parameter_validated", {"file": "../../etc/passwd", "function": "create_user", "parameter": "email"}),
         ("parameter_validated: target refused", "parameter_validated", {"target": "feature_description", "target_content": "def create_user(email): email", "function": "create_user", "parameter": "email"}),
+
+        # --- function_gated ---
+        *[(f"function_gated: {name}", "function_gated", _gate(name)) for name in (
+            "right", "caught_and_raised", "unchecked", "acts_first", "sometimes", "early", "swallowed",
+            "other_value", "short_circuit", "replaced", "in_a_catch", "in_a_target",
+            "raises_what_acts", "nonexistent")],
+        *[(f"function_gated: {name}, stating {stated}", "function_gated", _gate(name, on_refusal=stated))
+          for name in ("answers", "hands_over", "right")
+          for stated in ('"denied, retry"', '"denied,retry"', "nothing", 'cfg.table["kept"]')],
+        ("function_gated: a check nothing waits for", "function_gated", _gate("promised", check="later")),
+        ("function_gated: another check", "function_gated", _gate("right", check="audit")),
+        ("function_gated: another source", "function_gated", _gate("right", source=["cfg.cert"])),
+        ("function_gated: no property", "function_gated", _gate("right", property="")),
+        ("function_gated: file missing", "function_gated", _gate("right", file="missing.py")),
+        ("function_gated: path traversal", "function_gated", _gate("right", file="../../etc/passwd")),
+        ("function_gated: target refused", "function_gated", _gate("right", target="feature_description")),
 
         # --- middleware_registered ---
         ("middleware_registered: registered via add_middleware", "middleware_registered", {"file": "app/main.py", "middleware": "CORSMiddleware"}),
@@ -1136,6 +1314,7 @@ def check_determinism() -> Tuple[int, List[str]]:
             ("parameter_validated", {"file": "app/main.py", "function": "create_user", "parameter": "email"}),
             ("module_exists", {"file": "rtl/top.sv", "name": "aes_core"}),
             ("register_reset", {"file": "rtl/top.sv", "signal": "key_reg"}),
+            ("function_gated", _gate("right")),
         ]
         for atype, params in cases:
             v = get_verifier(atype)
@@ -1171,9 +1350,9 @@ def check_structural_properties() -> Tuple[int, List[str]]:
     checked = 0
 
     from mipiti_verify.verifiers import (
-        code_structure, config, dependencies, file_based, rtl, semantic, tests,
+        code_structure, config, dependencies, file_based, gate, rtl, semantic, tests,
     )
-    verifier_modules = [file_based, code_structure, config, dependencies, tests, semantic, rtl]
+    verifier_modules = [file_based, code_structure, config, dependencies, tests, semantic, rtl, gate]
 
     for mod in verifier_modules:
         source = inspect.getsource(mod)
